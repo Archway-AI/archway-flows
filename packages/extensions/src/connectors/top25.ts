@@ -58,6 +58,8 @@ interface RawToolSpec {
   readonly outputSchema: JsonSchema;
 }
 
+export const MAX_OPAQUE_CURSOR_BYTES = 4096;
+
 const str = (maxLength = 256): JsonSchema => ({ type: 'string', minLength: 1, maxLength });
 const nullableStr = (maxLength = 256): JsonSchema => ({ type: ['string', 'null'], maxLength });
 const int = (minimum = 0): JsonSchema => ({ type: 'integer', minimum });
@@ -178,7 +180,7 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       defaultRisk: 'low',
       inputSchema: obj(
         {
-          cursor: str(256),
+          cursor: str(MAX_OPAQUE_CURSOR_BYTES),
           limit: { type: 'integer', minimum: 1, maximum: 250 },
           status: str(32),
           financial_status: str(32),
@@ -196,7 +198,7 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
             ),
             250,
           ),
-          next_cursor: str(256),
+          next_cursor: str(MAX_OPAQUE_CURSOR_BYTES),
         },
         ['orders'],
       ),
@@ -733,8 +735,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ starting_after: str(128), limit: int(1) }, []),
-      outputSchema: obj({ disputes: arr(obj({ dispute_id: str(128), charge_id: str(128), amount_cents: int(0), reason: str(64), status: str(32) }, ['dispute_id', 'amount_cents', 'reason', 'status'])), next_cursor: str(128) }, ['disputes']),
+      inputSchema: obj({ starting_after: str(MAX_OPAQUE_CURSOR_BYTES), limit: int(1) }, []),
+      outputSchema: obj({ disputes: arr(obj({ dispute_id: str(128), charge_id: str(128), amount_cents: int(0), reason: str(64), status: str(32) }, ['dispute_id', 'amount_cents', 'reason', 'status'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['disputes']),
     },
     {
       name: 'stripe_create_refund',
@@ -775,8 +777,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ channel: str(64), cursor: str(128), limit: int(1) }, ['channel']),
-      outputSchema: obj({ messages: arr(obj({ ts: str(64), user_id: str(64), text: str(4000) }, ['ts', 'text'])), next_cursor: str(128) }, ['messages']),
+      inputSchema: obj({ channel: str(64), cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: int(1) }, ['channel']),
+      outputSchema: obj({ messages: arr(obj({ ts: str(64), user_id: str(64), text: str(4000) }, ['ts', 'text'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['messages']),
     },
   ]),
   connector('gorgias', 'Gorgias', 'support', 'api_key', 'Read support tickets, poll open queues, create tickets, and post internal notes.', true, [
@@ -797,8 +799,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ cursor: str(256), limit: int(1) }, []),
-      outputSchema: obj({ tickets: arr(obj({ ticket_id: str(64), subject: str(256), priority: str(32) }, ['ticket_id', 'subject'])), next_cursor: str(256) }, ['tickets']),
+      inputSchema: obj({ cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: int(1) }, []),
+      outputSchema: obj({ tickets: arr(obj({ ticket_id: str(64), subject: str(256), priority: str(32) }, ['ticket_id', 'subject'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['tickets']),
     },
     {
       name: 'gorgias_add_internal_note',
@@ -829,10 +831,10 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ cursor: str(256), limit: int(1) }, []),
+      inputSchema: obj({ cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: int(1) }, []),
       outputSchema: obj({
         tickets: arr(obj({ ticket_id: str(64), subject: str(256), status: str(32), priority: str(32) }, ['ticket_id', 'subject', 'status'])),
-        next_cursor: str(256),
+        next_cursor: str(MAX_OPAQUE_CURSOR_BYTES),
       }, ['tickets']),
     },
     {
@@ -978,8 +980,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ team_id: str(64), after: str(4096), limit: int(1) }, ['team_id']),
-      outputSchema: obj({ issues: arr(obj({ issue_id: str(64), identifier: str(32), title: str(200) }, ['issue_id', 'identifier', 'title'])), next_cursor: str(4096) }, ['issues']),
+      inputSchema: obj({ team_id: str(64), after: str(MAX_OPAQUE_CURSOR_BYTES), limit: int(1) }, ['team_id']),
+      outputSchema: obj({ issues: arr(obj({ issue_id: str(64), identifier: str(32), title: str(200) }, ['issue_id', 'identifier', 'title'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['issues']),
     },
   ]),
   connector('github', 'GitHub', 'engineering', 'oauth2', 'Poll open pull requests and open tracked issues.', true, [
@@ -1000,8 +1002,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ repo: str(128), cursor: str(128), limit: int(1) }, ['repo']),
-      outputSchema: obj({ pull_requests: arr(obj({ number: int(1), title: str(200), author: str(64) }, ['number', 'title'])), next_cursor: str(128) }, ['pull_requests']),
+      inputSchema: obj({ repo: str(128), cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: int(1) }, ['repo']),
+      outputSchema: obj({ pull_requests: arr(obj({ number: int(1), title: str(200), author: str(64) }, ['number', 'title'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['pull_requests']),
     },
   ]),
   connector('hubspot', 'HubSpot', 'crm', 'oauth2', 'Search contacts, list and upsert deals, log notes, and link CRM associations.', true, [
@@ -1022,8 +1024,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ query: str(200), email: str(254), lifecycle_stage: str(64), cursor: str(128), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []),
-      outputSchema: obj({ contacts: arr(obj({ contact_id: str(64), email: str(254), first_name: str(128), last_name: str(128), lifecycle_stage: str(64) }, ['contact_id', 'email'])), next_cursor: str(128) }, ['contacts']),
+      inputSchema: obj({ query: str(200), email: str(254), lifecycle_stage: str(64), cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []),
+      outputSchema: obj({ contacts: arr(obj({ contact_id: str(64), email: str(254), first_name: str(128), last_name: str(128), lifecycle_stage: str(64) }, ['contact_id', 'email'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['contacts']),
     },
     {
       name: 'hubspot_list_deals',
@@ -1032,8 +1034,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ pipeline: str(64), stage: str(64), cursor: str(128), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []),
-      outputSchema: obj({ deals: arr(obj({ deal_id: str(64), deal_name: str(200), stage: str(64), amount_cents: int(0) }, ['deal_id', 'deal_name', 'stage'])), next_cursor: str(128) }, ['deals']),
+      inputSchema: obj({ pipeline: str(64), stage: str(64), cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []),
+      outputSchema: obj({ deals: arr(obj({ deal_id: str(64), deal_name: str(200), stage: str(64), amount_cents: int(0) }, ['deal_id', 'deal_name', 'stage'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['deals']),
     },
     {
       name: 'hubspot_upsert_deal',
@@ -1096,8 +1098,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ view_name: str(64), cursor: str(4096), limit: int(1) }, ['view_name']),
-      outputSchema: obj({ rows: arr(obj({ id: str(4096), updated_at: str(64) }, ['id'])), next_cursor: str(4096) }, ['rows']),
+      inputSchema: obj({ view_name: str(64), cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: int(1) }, ['view_name']),
+      outputSchema: obj({ rows: arr(obj({ id: str(MAX_OPAQUE_CURSOR_BYTES), updated_at: str(64) }, ['id'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['rows']),
     },
   ]),
   connector('airtable', 'Airtable', 'data', 'api_key', 'Poll Airtable base views and create structured records.', true, [
@@ -1108,8 +1110,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ base_id: str(64), table_name: str(128), offset: str(4096) }, ['base_id', 'table_name']),
-      outputSchema: obj({ records: arr(obj({ record_id: str(64), title: str(256) }, ['record_id'])), next_offset: str(4096) }, ['records']),
+      inputSchema: obj({ base_id: str(64), table_name: str(128), offset: str(MAX_OPAQUE_CURSOR_BYTES) }, ['base_id', 'table_name']),
+      outputSchema: obj({ records: arr(obj({ record_id: str(64), title: str(256) }, ['record_id'])), next_offset: str(MAX_OPAQUE_CURSOR_BYTES) }, ['records']),
     },
     {
       name: 'airtable_create_record',
@@ -1174,8 +1176,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ database_id: str(64), start_cursor: str(4096) }, ['database_id']),
-      outputSchema: obj({ pages: arr(obj({ page_id: str(64), title: str(256) }, ['page_id', 'title'])), next_cursor: str(4096) }, ['pages']),
+      inputSchema: obj({ database_id: str(64), start_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['database_id']),
+      outputSchema: obj({ pages: arr(obj({ page_id: str(64), title: str(256) }, ['page_id', 'title'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['pages']),
     },
     {
       name: 'notion_create_page',
@@ -1196,8 +1198,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ project_key: str(32), next_page_token: str(4096) }, ['project_key']),
-      outputSchema: obj({ issues: arr(obj({ key: str(32), summary: str(256), status: str(64) }, ['key', 'summary'])), next_page_token: str(4096) }, ['issues']),
+      inputSchema: obj({ project_key: str(32), next_page_token: str(MAX_OPAQUE_CURSOR_BYTES) }, ['project_key']),
+      outputSchema: obj({ issues: arr(obj({ key: str(32), summary: str(256), status: str(64) }, ['key', 'summary'])), next_page_token: str(MAX_OPAQUE_CURSOR_BYTES) }, ['issues']),
     },
     {
       name: 'jira_create_issue',
@@ -1228,8 +1230,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ query: str(200), account_id: str(64), email: str(254), cursor: str(128), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []),
-      outputSchema: obj({ contacts: arr(obj({ contact_id: str(64), account_id: str(64), email: str(254), name: str(200) }, ['contact_id', 'email'])), next_cursor: str(128) }, ['contacts']),
+      inputSchema: obj({ query: str(200), account_id: str(64), email: str(254), cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []),
+      outputSchema: obj({ contacts: arr(obj({ contact_id: str(64), account_id: str(64), email: nullableStr(254), name: str(200) }, ['contact_id', 'email'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['contacts']),
     },
     {
       name: 'salesforce_list_opportunities',
@@ -1238,8 +1240,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ account_id: str(64), stage_name: str(64), is_closed: bool(), cursor: str(128), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []),
-      outputSchema: obj({ opportunities: arr(obj({ opportunity_id: str(64), account_id: str(64), name: str(200), stage_name: str(64), amount_cents: int(0) }, ['opportunity_id', 'name', 'stage_name'])), next_cursor: str(128) }, ['opportunities']),
+      inputSchema: obj({ account_id: str(64), stage_name: str(64), is_closed: bool(), cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []),
+      outputSchema: obj({ opportunities: arr(obj({ opportunity_id: str(64), account_id: str(64), name: str(200), stage_name: str(64), amount_cents: int(0) }, ['opportunity_id', 'name', 'stage_name'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['opportunities']),
     },
     {
       name: 'salesforce_upsert_case',
@@ -1290,8 +1292,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ cursor: str(128), limit: int(1) }, []),
-      outputSchema: obj({ shipments: arr(obj({ shipment_id: str(64), order_number: str(64), age_hours: int(0), warehouse: str(64) }, ['shipment_id', 'order_number', 'age_hours'])), next_cursor: str(128) }, ['shipments']),
+      inputSchema: obj({ cursor: str(MAX_OPAQUE_CURSOR_BYTES), limit: int(1) }, []),
+      outputSchema: obj({ shipments: arr(obj({ shipment_id: str(64), order_number: str(64), age_hours: int(0), warehouse: str(64) }, ['shipment_id', 'order_number', 'age_hours'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['shipments']),
     },
   ]),
   connector('recharge', 'Recharge', 'commerce', 'api_key', 'Read recurring subscriptions and skip upcoming charges.', false, [
@@ -1393,8 +1395,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ feed_id: str(64), cursor: str(4096) }, ['feed_id']),
-      outputSchema: obj({ items: arr(obj({ id: str(128), summary: str(512) }, ['id'])), next_cursor: str(4096) }, ['items']),
+      inputSchema: obj({ feed_id: str(64), cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['feed_id']),
+      outputSchema: obj({ items: arr(obj({ id: str(128), summary: str(512) }, ['id'])), next_cursor: str(MAX_OPAQUE_CURSOR_BYTES) }, ['items']),
     },
     {
       name: 'http_webhook_post_signed',

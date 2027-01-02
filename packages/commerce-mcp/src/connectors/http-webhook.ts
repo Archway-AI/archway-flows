@@ -3,6 +3,7 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorInputLength,
   assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
@@ -316,7 +317,9 @@ export function createHttpWebhookHandlers(cfg: HttpWebhookProviderConfig): Recor
   return {
     async http_webhook_fetch_feed(args, ctx) {
       const feedId = String(args.feed_id).trim();
-      const cursor = typeof args.cursor === 'string' && args.cursor.trim().length > 0 ? args.cursor : undefined;
+      const cursor = typeof args.cursor === 'string' && args.cursor.trim().length > 0
+        ? assertOpaqueCursorInputLength('http_webhook', 'cursor', args.cursor)
+        : undefined;
 
       const rawTarget = resolveTargetUrl('feed', feedId, cfg.feeds, cfg.feedBaseUrl);
       const targetUrl = await assertSafeOutboundWebhookUrl(rawTarget, {

@@ -1,5 +1,7 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
   boundedHttpFetch,
@@ -111,7 +113,7 @@ export function createHubSpotHandlers(cfg: HubSpotProviderConfig): Record<string
       const emailFilter = nonEmptyStr(args.email);
       const stageFilter = nonEmptyStr(args.lifecycle_stage);
       const query = nonEmptyStr(args.query);
-      const cursor = nonEmptyStr(args.cursor);
+      const cursor = assertOpaqueCursorInputLength('hubspot', 'cursor', nonEmptyStr(args.cursor));
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
         : 20;
@@ -163,14 +165,14 @@ export function createHubSpotHandlers(cfg: HubSpotProviderConfig): Record<string
         })
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
-      const nextCursor = extractNextCursor(data);
+      const nextCursor = assertOpaqueCursorLength('hubspot', 'next_cursor', extractNextCursor(data), response.status);
       return { contacts, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },
 
     async hubspot_list_deals(args, ctx) {
       const pipeline = nonEmptyStr(args.pipeline);
       const stage = nonEmptyStr(args.stage);
-      const cursor = nonEmptyStr(args.cursor);
+      const cursor = assertOpaqueCursorInputLength('hubspot', 'cursor', nonEmptyStr(args.cursor));
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
         : 20;
@@ -229,7 +231,7 @@ export function createHubSpotHandlers(cfg: HubSpotProviderConfig): Record<string
         })
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
-      const nextCursor = extractNextCursor(data);
+      const nextCursor = assertOpaqueCursorLength('hubspot', 'next_cursor', extractNextCursor(data), response.status);
       return { deals, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },
 

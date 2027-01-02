@@ -1,5 +1,10 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertOpaqueCursorLength, assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
+import {
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
+  assertUpstreamOk,
+  boundedHttpFetch,
+} from '../http-client.js';
 import { CommerceMcpError, type LinearProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
@@ -99,7 +104,9 @@ export function createLinearHandlers(cfg: LinearProviderConfig): Record<string, 
 
     async linear_list_triage_issues(args, ctx) {
       const teamId = String(args.team_id).trim();
-      const after = typeof args.after === 'string' && args.after.trim().length > 0 ? args.after : undefined;
+      const after = typeof args.after === 'string' && args.after.trim().length > 0
+        ? assertOpaqueCursorInputLength('linear', 'after', args.after)
+        : undefined;
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
         : 25;

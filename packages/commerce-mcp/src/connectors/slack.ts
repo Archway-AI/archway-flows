@@ -1,5 +1,10 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
+import {
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
+  assertUpstreamOk,
+  boundedHttpFetch,
+} from '../http-client.js';
 import { CommerceMcpError, type SlackProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
@@ -99,7 +104,9 @@ export function createSlackHandlers(cfg: SlackProviderConfig): Record<string, To
 
     async slack_list_channel_messages(args, ctx) {
       const qs = new URLSearchParams({ channel: String(args.channel) });
-      if (typeof args.cursor === 'string' && args.cursor) qs.set('cursor', args.cursor);
+      if (typeof args.cursor === 'string' && args.cursor) {
+        qs.set('cursor', assertOpaqueCursorInputLength('slack', 'cursor', args.cursor)!);
+      }
       if (typeof args.limit === 'number' && Number.isInteger(args.limit)) {
         qs.set('limit', String(Math.min(Math.max(args.limit, 1), 200)));
       }
@@ -132,9 +139,10 @@ export function createSlackHandlers(cfg: SlackProviderConfig): Record<string, To
           text: String(msg.text ?? ''),
         }));
       const metadata = isObject(response.json.response_metadata) ? response.json.response_metadata : {};
-      const nextCursor = typeof metadata.next_cursor === 'string' && metadata.next_cursor
+      const rawNextCursor = typeof metadata.next_cursor === 'string' && metadata.next_cursor
         ? metadata.next_cursor
         : undefined;
+      const nextCursor = assertOpaqueCursorLength('slack', 'next_cursor', rawNextCursor, response.status);
       return { messages, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },
   };

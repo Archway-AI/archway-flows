@@ -15,17 +15,22 @@ import {
 import {
   BUILTIN_COMMERCE_PROVIDERS,
   CommerceMcpError,
+  MAX_OPAQUE_CURSOR_BYTES,
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
   assertReadOnlySelectSql,
   assertSafeOutboundWebhookUrl,
   boundedHttpFetch,
   buildCommerceToolRegistry,
   computeShopifyThrottleWaitMs,
   createPostgresHandlers,
+  createShopifyHandlers,
   escapeSoqlLiteral,
   executeReadOnlySql,
   isToolConfigured,
   loadCommerceMcpConfigFromEnv,
   parseRetryAfterMs,
+  parseShopifyGraphqlCostEvidence,
   sealCredentials,
   signWebhookPayload,
   startCommerceMcpServer,
@@ -41,12 +46,14 @@ interface RecordedRequest {
   readonly body: string;
 }
 
+type StubHttpOutcome = {
+  readonly status?: number;
+  readonly headers?: Record<string, string>;
+  readonly body?: unknown;
+};
+
 async function startStubHttpServer(
-  handler: (req: RecordedRequest) => {
-    readonly status?: number;
-    readonly headers?: Record<string, string>;
-    readonly body?: unknown;
-  },
+  handler: (req: RecordedRequest) => StubHttpOutcome | Promise<StubHttpOutcome>,
 ): Promise<{ readonly url: string; readonly requests: RecordedRequest[]; readonly close: () => Promise<void> }> {
   const requests: RecordedRequest[] = [];
   const server = http.createServer(async (req, res) => {
@@ -59,7 +66,8 @@ async function startStubHttpServer(
       body: Buffer.concat(chunks).toString('utf8'),
     };
     requests.push(record);
-    const outcome = handler(record);
+    const outcome = await handler(record);
+    if (res.writableEnded || res.destroyed) return;
     const status = outcome.status ?? 200;
     const responseHeaders: Record<string, string> = {
       ...(status === 204 ? {} : { 'content-type': 'application/json' }),
@@ -1260,6 +1268,7 @@ test('postgres_query_readonly live PostgreSQL 18 integration (runs when TEST_POS
     POSTGRES_READONLY_URL: pgUrl,
     POSTGRES_READONLY_VIEWS_JSON: JSON.stringify({
       recent_orders_cte: 'WITH recent AS (SELECT id, updated_at FROM commerce_mcp_ro_test_items) SELECT id, updated_at FROM recent',
+      typed_ts_configured_view: 'SELECT id, updated_at FROM commerce_mcp_ro_typed_ts',
       evil_insert_view: "INSERT INTO commerce_mcp_ro_test_items (id, updated_at) VALUES ('ord_evil', now())",
       evil_drop_view: 'DROP TABLE commerce_mcp_ro_test_items',
       evil_multi_view: 'SELECT id, updated_at FROM commerce_mcp_ro_test_items; DROP TABLE commerce_mcp_ro_test_items',
@@ -1385,6 +1394,95 @@ test('postgres_query_readonly live PostgreSQL 18 integration (runs when TEST_POS
   } while (pgCursor !== undefined);
   assert.equal(pgPages, 3);
   assert.deepEqual(collectedLongIds, longIds);
+
+  // 7. V20-P2-06: Typed Postgres ID columns (timestamptz, uuid, bigint) paginate to exhaustion losslessly via id::text
+  await adminPool.query(`
+    CREATE TABLE IF NOT EXISTS commerce_mcp_ro_typed_ts (
+      id timestamptz PRIMARY KEY,
+      updated_at timestamptz NOT NULL
+    );
+    TRUNCATE commerce_mcp_ro_typed_ts;
+    INSERT INTO commerce_mcp_ro_typed_ts (id, updated_at) VALUES
+      ('2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z'),
+      ('2027-01-02T01:00:00Z', '2027-01-02T01:00:00Z'),
+      ('2027-01-02T02:00:00Z', '2027-01-02T02:00:00Z'),
+      ('2027-01-02T03:00:00Z', '2027-01-02T03:00:00Z'),
+      ('2027-01-02T04:00:00Z', '2027-01-02T04:00:00Z');
+    CREATE OR REPLACE VIEW commerce_mcp_ro_typed_ts_view AS
+    SELECT id, updated_at FROM commerce_mcp_ro_typed_ts;
+
+    CREATE TABLE IF NOT EXISTS commerce_mcp_ro_typed_uuid (
+      id uuid PRIMARY KEY,
+      updated_at timestamptz NOT NULL
+    );
+    TRUNCATE commerce_mcp_ro_typed_uuid;
+    INSERT INTO commerce_mcp_ro_typed_uuid (id, updated_at) VALUES
+      ('00000000-0000-4000-8000-000000000001', '2027-01-02T00:00:00Z'),
+      ('00000000-0000-4000-8000-000000000002', '2027-01-02T01:00:00Z'),
+      ('00000000-0000-4000-8000-000000000003', '2027-01-02T02:00:00Z'),
+      ('00000000-0000-4000-8000-000000000004', '2027-01-02T03:00:00Z'),
+      ('00000000-0000-4000-8000-000000000005', '2027-01-02T04:00:00Z');
+    CREATE OR REPLACE VIEW commerce_mcp_ro_typed_uuid_view AS
+    SELECT id, updated_at FROM commerce_mcp_ro_typed_uuid;
+
+    CREATE TABLE IF NOT EXISTS commerce_mcp_ro_typed_bigint (
+      id bigint PRIMARY KEY,
+      updated_at timestamptz NOT NULL
+    );
+    TRUNCATE commerce_mcp_ro_typed_bigint;
+    INSERT INTO commerce_mcp_ro_typed_bigint (id, updated_at) VALUES
+      (9007199254740993, '2027-01-02T00:00:00Z'),
+      (9007199254740994, '2027-01-02T01:00:00Z'),
+      (9007199254740995, '2027-01-02T02:00:00Z'),
+      (9007199254740996, '2027-01-02T03:00:00Z'),
+      (9007199254740997, '2027-01-02T04:00:00Z');
+    CREATE OR REPLACE VIEW commerce_mcp_ro_typed_bigint_view AS
+    SELECT id, updated_at FROM commerce_mcp_ro_typed_bigint;
+  `);
+
+  const expectedTs = (await adminPool.query('SELECT id::text AS id FROM commerce_mcp_ro_typed_ts ORDER BY id::text ASC')).rows.map(
+    (r: { id: string }) => r.id,
+  );
+  const expectedUuid = (await adminPool.query('SELECT id::text AS id FROM commerce_mcp_ro_typed_uuid ORDER BY id::text ASC')).rows.map(
+    (r: { id: string }) => r.id,
+  );
+  const expectedBigint = (await adminPool.query('SELECT id::text AS id FROM commerce_mcp_ro_typed_bigint ORDER BY id::text ASC')).rows.map(
+    (r: { id: string }) => r.id,
+  );
+
+  for (const [viewName, expectedIds] of [
+    ['commerce_mcp_ro_typed_ts_view', expectedTs],
+    ['typed_ts_configured_view', expectedTs],
+    ['commerce_mcp_ro_typed_uuid_view', expectedUuid],
+    ['commerce_mcp_ro_typed_bigint_view', expectedBigint],
+  ] as const) {
+    const collectedTyped: string[] = [];
+    let typedCursor: string | undefined;
+    let typedPages = 0;
+    do {
+      typedPages += 1;
+      assert.ok(typedPages <= 5, `${viewName}: typed ID pagination must not loop infinitely`);
+      const res = await mcpRpc(started.url, token, {
+        jsonrpc: '2.0',
+        id: `pg-typed-${viewName}-${typedPages}`,
+        method: 'tools/call',
+        params: {
+          name: 'postgres_query_readonly',
+          arguments: { view_name: viewName, limit: 2, ...(typedCursor ? { cursor: typedCursor } : {}) },
+        },
+      });
+      assert.equal(res.json.result.isError, false, `${viewName}: ${JSON.stringify(res.json.result)}`);
+      const pageOut = res.json.result.structuredContent as { rows: Array<Record<string, unknown>>; next_cursor?: string };
+      assert.equal(matchesJsonSchema(pageOut, top25ByName.get('postgres_query_readonly')!.outputSchema as JsonSchema), true, viewName);
+      for (const row of pageOut.rows) {
+        assert.equal('__archway_cursor_id' in row, false, `${viewName} must strip __archway_cursor_id`);
+      }
+      collectedTyped.push(...pageOut.rows.map(r => String(r.id)));
+      typedCursor = pageOut.next_cursor;
+    } while (typedCursor !== undefined);
+    assert.equal(typedPages, 3, viewName);
+    assert.deepEqual(collectedTyped, expectedIds, viewName);
+  }
 });
 
 // =============================================================================
@@ -2449,4 +2547,858 @@ test('P2-12: Shopify shares one request deadline across OAuth token acquisition/
   assert.equal(JSON.parse(res2.json.result.content[0].text).code, 'UPSTREAM_TIMEOUT');
   assert.equal(oauthCalls2, 2);
   assert.equal(graphqlCalls2, 1, 'second GraphQL attempt must NOT run after OAuth refresh exhausts shared deadline');
+});
+
+// =============================================================================
+// Part 4: Astra v20 Regression Coverage (V20-P1-09, V20-P1-10, V20-P2-05..09)
+// =============================================================================
+
+test('V20-P1-09: Shopify unified cost/execution-evidence parser blocks mutation retries on error-local actualQueryCost', async (t) => {
+  // 1. Direct unit checks on unified parser + backoff calculator
+  const errLocalExecuted = {
+    errors: [
+      {
+        message: 'Throttled',
+        extensions: {
+          code: 'THROTTLED',
+          cost: {
+            actualQueryCost: 5,
+            requestedQueryCost: 55,
+            throttleStatus: { maximumAvailable: 2000, currentlyAvailable: 50, restoreRate: 100 },
+          },
+        },
+      },
+    ],
+  };
+  const parsedExecuted = parseShopifyGraphqlCostEvidence(errLocalExecuted);
+  assert.equal(parsedExecuted.hasExecutionEvidence, true);
+  assert.equal(computeShopifyThrottleWaitMs(errLocalExecuted), 50);
+
+  const errLocalPreExec = {
+    errors: [
+      {
+        message: 'Throttled',
+        extensions: {
+          code: 'THROTTLED',
+          cost: {
+            actualQueryCost: null,
+            requestedQueryCost: 55,
+            throttleStatus: { maximumAvailable: 2000, currentlyAvailable: 50, restoreRate: 100 },
+          },
+        },
+      },
+    ],
+  };
+  const parsedPreExec = parseShopifyGraphqlCostEvidence(errLocalPreExec);
+  assert.equal(parsedPreExec.hasExecutionEvidence, false);
+  assert.equal(computeShopifyThrottleWaitMs(errLocalPreExec), 50);
+
+  // 2. Mutation MUST fail after 1 attempt when execution cost is reported on error.extensions.cost (or malformed)
+  const noRetryCases: ReadonlyArray<{ readonly name: string; readonly body: Record<string, unknown> }> = [
+    {
+      name: 'error-local-positive-actual-cost',
+      body: {
+        errors: [
+          {
+            message: 'Throttled',
+            extensions: { code: 'THROTTLED', cost: { actualQueryCost: 5 } },
+          },
+        ],
+      },
+    },
+    {
+      name: 'error-local-malformed-string-actual-cost',
+      body: {
+        errors: [
+          {
+            message: 'Throttled',
+            extensions: { code: 'THROTTLED', cost: { actualQueryCost: '5' } },
+          },
+        ],
+      },
+    },
+    {
+      name: 'error-local-malformed-non-object-cost',
+      body: {
+        errors: [
+          {
+            message: 'Throttled',
+            extensions: { code: 'THROTTLED', cost: 5 },
+          },
+        ],
+      },
+    },
+    {
+      name: 'top-level-null-with-error-local-positive-actual-cost',
+      body: {
+        errors: [
+          {
+            message: 'Throttled',
+            extensions: { code: 'THROTTLED', cost: { actualQueryCost: 5 } },
+          },
+        ],
+        extensions: {
+          cost: {
+            requestedQueryCost: 55,
+            actualQueryCost: null,
+            throttleStatus: { maximumAvailable: 2000, currentlyAvailable: 50, restoreRate: 100 },
+          },
+        },
+      },
+    },
+    {
+      name: 'second-error-positive-actual-cost',
+      body: {
+        errors: [
+          { message: 'Throttled', extensions: { code: 'THROTTLED', cost: { actualQueryCost: 0 } } },
+          { message: 'Throttled', extensions: { code: 'THROTTLED', cost: { actualQueryCost: 3 } } },
+        ],
+      },
+    },
+  ];
+
+  const token = 'v20-p109-shopify-err-cost-token-0123456789';
+  for (const testCase of noRetryCases) {
+    let fetchCalls = 0;
+    const stub = await startStubHttpServer(() => {
+      fetchCalls += 1;
+      return { status: 200, body: testCase.body };
+    });
+    t.after(() => stub.close());
+
+    const baseCfg = loadCommerceMcpConfigFromEnv({
+      HOST: '127.0.0.1',
+      PORT: '0',
+      COMMERCE_MCP_TOKEN: token,
+      SHOPIFY_SHOP_DOMAIN: `${testCase.name}.myshopify.com`,
+      SHOPIFY_ACCESS_TOKEN: 'shpat_v20_p109',
+      SHOPIFY_API_BASE_URL: stub.url,
+    });
+    const started = await startCommerceMcpServer({
+      ...baseCfg,
+      providers: {
+        ...baseCfg.providers,
+        shopify: { ...baseCfg.providers.shopify!, sleepMs: async () => {} },
+      },
+    });
+    t.after(() => started.close());
+
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: testCase.name,
+      method: 'tools/call',
+      params: { name: 'shopify_send_order_invoice', arguments: { order_id: '5001' } },
+    });
+    assert.equal(res.json.result.isError, true, testCase.name);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'UPSTREAM_GRAPHQL_ERROR', testCase.name);
+    assert.equal(fetchCalls, 1, `${testCase.name}: mutation must fail after 1 attempt`);
+  }
+
+  // 3. Positive control: error-local pre-execution cost with actualQueryCost: null still retries once with exact wait
+  let preExecCalls = 0;
+  const preExecSleeps: number[] = [];
+  const preExecStub = await startStubHttpServer(() => {
+    preExecCalls += 1;
+    if (preExecCalls === 1) {
+      return { status: 200, body: errLocalPreExec };
+    }
+    return {
+      status: 200,
+      body: {
+        data: { orderInvoiceSend: { order: { id: 'gid://shopify/Order/5001' }, userErrors: [] } },
+      },
+    };
+  });
+  t.after(() => preExecStub.close());
+
+  const preExecBaseCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'v20-p109-preexec.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_v20_p109_ok',
+    SHOPIFY_API_BASE_URL: preExecStub.url,
+  });
+  const preExecServer = await startCommerceMcpServer({
+    ...preExecBaseCfg,
+    providers: {
+      ...preExecBaseCfg.providers,
+      shopify: {
+        ...preExecBaseCfg.providers.shopify!,
+        sleepMs: async ms => {
+          preExecSleeps.push(ms);
+        },
+      },
+    },
+  });
+  t.after(() => preExecServer.close());
+
+  const preExecRes = await mcpRpc(preExecServer.url, token, {
+    jsonrpc: '2.0',
+    id: 'v20-p109-preexec-ok',
+    method: 'tools/call',
+    params: { name: 'shopify_send_order_invoice', arguments: { order_id: '5001' } },
+  });
+  assert.equal(preExecRes.json.result.isError, false, JSON.stringify(preExecRes.json.result));
+  assert.equal(preExecCalls, 2);
+  assert.deepEqual(preExecSleeps, [50]);
+});
+
+test('V20-P1-10 & V20-P2-07: UTF-8 byte-length cursor enforcement and GitHub safe-integer cursor validation', async (t) => {
+  assert.equal(MAX_OPAQUE_CURSOR_BYTES, 4096);
+
+  // 1. Multibyte UTF-8 cursor byte-length checks (<= 4096 bytes accepted, > 4096 bytes rejected even with < 4096 JS chars)
+  const emojiExact4096 = '🚀'.repeat(1024); // 2048 JS chars, 1024 code points, 4096 UTF-8 bytes
+  const emojiOver4096 = '🚀'.repeat(1025); // 2050 JS chars (< 4096!), 4100 UTF-8 bytes (> 4096)
+  const euroExact4095 = '€'.repeat(1365); // 1365 JS chars, 4095 UTF-8 bytes
+  const euroOver4096 = '€'.repeat(1366); // 1366 JS chars (< 4096!), 4098 UTF-8 bytes (> 4096)
+  assert.equal(Buffer.byteLength(emojiExact4096, 'utf8'), 4096);
+  assert.equal(Buffer.byteLength(emojiOver4096, 'utf8'), 4100);
+  assert.ok(emojiOver4096.length < 4096);
+  assert.equal(Buffer.byteLength(euroExact4095, 'utf8'), 4095);
+  assert.equal(Buffer.byteLength(euroOver4096, 'utf8'), 4098);
+  assert.ok(euroOver4096.length < 4096);
+
+  assert.equal(assertOpaqueCursorLength('jira', 'next_page_token', emojiExact4096), emojiExact4096);
+  assert.equal(assertOpaqueCursorLength('jira', 'next_page_token', euroExact4095), euroExact4095);
+  assert.equal(assertOpaqueCursorInputLength('jira', 'next_page_token', emojiExact4096), emojiExact4096);
+
+  for (const overCursor of [emojiOver4096, euroOver4096, 'a'.repeat(4097)]) {
+    assert.throws(
+      () => assertOpaqueCursorLength('jira', 'next_page_token', overCursor, 200),
+      (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_ERROR',
+    );
+    assert.throws(
+      () => assertOpaqueCursorInputLength('jira', 'next_page_token', overCursor),
+      (err: unknown) => err instanceof CommerceMcpError && err.code === 'INVALID_ARGUMENTS',
+    );
+  }
+
+  // 2. End-to-end MCP round-trip for multibyte UTF-8 cursors + GitHub safe-integer cursor validation
+  const stub = await startStubHttpServer(req => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    if (parsed.pathname === '/jira/rest/api/3/search/jql') {
+      const jql = parsed.searchParams.get('jql') ?? '';
+      if (jql.includes('"OKUTF8"')) {
+        return { body: { issues: [{ key: 'OKUTF8-1', fields: { summary: 'Valid UTF-8 cursor' } }], nextPageToken: emojiExact4096 } };
+      }
+      if (jql.includes('"OVERUTF8"')) {
+        return { body: { issues: [{ key: 'OVERUTF8-1', fields: { summary: 'Oversized UTF-8 cursor' } }], nextPageToken: euroOver4096 } };
+      }
+      return { body: { issues: [] } };
+    }
+    if (parsed.pathname === '/github/repos/archway/storefront/pulls') {
+      const page = parsed.searchParams.get('page') ?? '1';
+      if (page === '1') {
+        return {
+          headers: { link: '<https://api.github.com/repos/archway/storefront/pulls?state=open&page=2>; rel="next"' },
+          body: [{ number: 101, title: 'Page 1 PR', user: { login: 'octocat' } }],
+        };
+      }
+      if (page === '1000000') {
+        return {
+          body: [{ number: 102, title: 'Max Page PR', user: { login: 'octocat' } }],
+        };
+      }
+      return {
+        body: [{ number: 103, title: `Page ${page} PR`, user: { login: 'octocat' } }],
+      };
+    }
+    if (parsed.pathname === '/github/repos/archway/overflow-link/pulls') {
+      return {
+        headers: {
+          link: '<https://api.github.com/repos/archway/overflow-link/pulls?state=open&page=9007199254740993>; rel="next"',
+        },
+        body: [{ number: 201, title: 'Overflow Link PR', user: { login: 'octocat' } }],
+      };
+    }
+    if (parsed.pathname === '/github/repos/archway/leading-zero-link/pulls') {
+      return {
+        headers: {
+          link: '<https://api.github.com/repos/archway/leading-zero-link/pulls?state=open&page=02>; rel="next"',
+        },
+        body: [{ number: 202, title: 'Leading Zero Link PR', user: { login: 'octocat' } }],
+      };
+    }
+    throw new Error(`Unexpected URL: ${req.url}`);
+  });
+  t.after(() => stub.close());
+
+  const token = 'v20-p110-p207-cursor-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    JIRA_BASE_URL: `${stub.url}/jira`,
+    JIRA_API_TOKEN: 'jira_v20_tok',
+    GITHUB_TOKEN: 'ghp_v20_tok',
+    GITHUB_API_BASE_URL: `${stub.url}/github`,
+  }));
+  t.after(() => started.close());
+
+  // 4096-byte emoji cursor accepted on output AND accepted back on input
+  const jiraOk = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'jira-utf8-4096',
+    method: 'tools/call',
+    params: { name: 'jira_search_issues', arguments: { project_key: 'OKUTF8' } },
+  });
+  assert.equal(jiraOk.json.result.isError, false, JSON.stringify(jiraOk.json.result));
+  assert.equal(jiraOk.json.result.structuredContent.next_page_token, emojiExact4096);
+  const jiraInputOk = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'jira-utf8-input-4096',
+    method: 'tools/call',
+    params: { name: 'jira_search_issues', arguments: { project_key: 'OKUTF8', next_page_token: emojiExact4096 } },
+  });
+  assert.equal(jiraInputOk.json.result.isError, false, JSON.stringify(jiraInputOk.json.result));
+
+  // 4098-byte Euro cursor (< 4096 JS chars) rejected on output (UPSTREAM_ERROR) AND input (INVALID_ARGUMENTS)
+  const jiraOverOut = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'jira-utf8-over-out',
+    method: 'tools/call',
+    params: { name: 'jira_search_issues', arguments: { project_key: 'OVERUTF8' } },
+  });
+  assert.equal(jiraOverOut.json.result.isError, true);
+  assert.equal(JSON.parse(jiraOverOut.json.result.content[0].text).code, 'UPSTREAM_ERROR');
+
+  const reqsBeforeOverInput = stub.requests.length;
+  const jiraOverIn = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'jira-utf8-over-in',
+    method: 'tools/call',
+    params: { name: 'jira_search_issues', arguments: { project_key: 'OKUTF8', next_page_token: euroOver4096 } },
+  });
+  assert.equal(jiraOverIn.json.result.isError, true);
+  assert.equal(JSON.parse(jiraOverIn.json.result.content[0].text).code, 'INVALID_ARGUMENTS');
+  assert.equal(stub.requests.length, reqsBeforeOverInput, 'oversized UTF-8 input cursor must not hit upstream');
+
+  // GitHub schema limit parity: cursor & next_cursor maxLength === 4096
+  const ghSchema = top25ByName.get('github_list_pull_requests')!;
+  assert.equal(((ghSchema.inputSchema.properties as Record<string, { maxLength?: number }>).cursor)?.maxLength, 4096);
+  assert.equal(((ghSchema.outputSchema!.properties as Record<string, { maxLength?: number }>).next_cursor)?.maxLength, 4096);
+
+  // GitHub valid canonical positive integer cursors (1, 2, 1000000) succeed
+  const ghPage1 = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'gh-p1',
+    method: 'tools/call',
+    params: { name: 'github_list_pull_requests', arguments: { repo: 'archway/storefront', cursor: '1' } },
+  });
+  assert.equal(ghPage1.json.result.isError, false, JSON.stringify(ghPage1.json.result));
+  assert.equal(ghPage1.json.result.structuredContent.next_cursor, '2');
+
+  const ghMax = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'gh-max',
+    method: 'tools/call',
+    params: { name: 'github_list_pull_requests', arguments: { repo: 'archway/storefront', cursor: '1000000' } },
+  });
+  assert.equal(ghMax.json.result.isError, false, JSON.stringify(ghMax.json.result));
+  assert.equal(ghMax.json.result.structuredContent.pull_requests[0].number, 102);
+
+  // GitHub rejects precision-loss, overflow, leading-zero, zero, negative, whitespace, and non-numeric cursors BEFORE upstream fetch
+  const reqsBeforeBadGh = stub.requests.length;
+  for (const badCursor of [
+    '9007199254740993',
+    '9007199254740992',
+    '99999999999999999999',
+    '1000001',
+    '0',
+    '01',
+    '0002',
+    '-1',
+    ' 2 ',
+    '1e2',
+    'abc',
+  ]) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `gh-bad-${badCursor}`,
+      method: 'tools/call',
+      params: { name: 'github_list_pull_requests', arguments: { repo: 'archway/storefront', cursor: badCursor } },
+    });
+    assert.equal(res.json.result.isError, true, `expected error for cursor "${badCursor}"`);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'INVALID_ARGUMENTS', `cursor "${badCursor}"`);
+  }
+  assert.equal(stub.requests.length, reqsBeforeBadGh, 'invalid GitHub cursors must never reach upstream');
+
+  // GitHub rejects unsafe/non-canonical page numbers returned in upstream Link header
+  for (const badRepo of ['archway/overflow-link', 'archway/leading-zero-link']) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `gh-bad-link-${badRepo}`,
+      method: 'tools/call',
+      params: { name: 'github_list_pull_requests', arguments: { repo: badRepo } },
+    });
+    assert.equal(res.json.result.isError, true, badRepo);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'UPSTREAM_ERROR', badRepo);
+  }
+});
+
+test('V20-P2-05: Postgres cancellation during pool.connect() never executes queries and destroys late-resolving clients', async () => {
+  // 1. Abort while pool.connect() is in-flight -> UPSTREAM_TIMEOUT immediately, queryCalls === 0, late client release(true) once
+  let resolveConnect!: (client: pg.PoolClient) => void;
+  let queryCalls = 0;
+  const releaseArgs: Array<boolean | Error | undefined> = [];
+  const slowConnectPool = {
+    connect() {
+      return new Promise<pg.PoolClient>(resolve => {
+        resolveConnect = resolve;
+      });
+    },
+  } as unknown as pg.Pool;
+
+  const ac = new AbortController();
+  const promise = executeReadOnlySql(slowConnectPool, 'SELECT 1 AS id', [], {
+    signal: ac.signal,
+    timeoutMs: 5_000,
+    maxResponseBytes: 65_536,
+  });
+
+  // Abort while pool.connect() is still pending
+  ac.abort();
+  await assert.rejects(
+    () => promise,
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_TIMEOUT',
+  );
+
+  // Now resolve pool.connect() late and verify zero queries run and client is destroyed exactly once
+  resolveConnect({
+    async query() {
+      queryCalls += 1;
+      return { rows: [] };
+    },
+    release(destroy?: boolean | Error) {
+      releaseArgs.push(destroy);
+    },
+  } as unknown as pg.PoolClient);
+
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(queryCalls, 0, 'aborted pool.connect() must never execute BEGIN, SET LOCAL, or SELECT');
+  assert.deepEqual(releaseArgs, [true], 'late-resolving client must be destroyed via release(true) exactly once');
+
+  // 2. Abort while BEGIN TRANSACTION READ ONLY is in-flight -> SET LOCAL & SELECT never run, client destroyed via release(true)
+  const executedSql: string[] = [];
+  const beginAbortReleases: Array<boolean | Error | undefined> = [];
+  let rejectBegin!: (err: Error) => void;
+  const slowBeginPool = {
+    async connect() {
+      return {
+        query(sql: string) {
+          executedSql.push(sql);
+          if (sql === 'BEGIN TRANSACTION READ ONLY') {
+            return new Promise((_, reject) => {
+              rejectBegin = reject;
+            });
+          }
+          return Promise.resolve({ rows: [] });
+        },
+        release(destroy?: boolean | Error) {
+          beginAbortReleases.push(destroy);
+          rejectBegin?.(new Error('destroyed'));
+        },
+      };
+    },
+  } as unknown as pg.Pool;
+
+  const ac2 = new AbortController();
+  const beginPromise = executeReadOnlySql(slowBeginPool, 'SELECT 1 AS id', [], {
+    signal: ac2.signal,
+    timeoutMs: 5_000,
+    maxResponseBytes: 65_536,
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  ac2.abort();
+  await assert.rejects(
+    () => beginPromise,
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_TIMEOUT',
+  );
+  assert.deepEqual(executedSql, ['BEGIN TRANSACTION READ ONLY']);
+  assert.deepEqual(beginAbortReleases, [true]);
+});
+
+test('V20-P2-06: Typed Postgres Date IDs paginate losslessly using SQL id::text (__archway_cursor_id) without leaking internal columns', async () => {
+  const typedDataset = [
+    {
+      id: new Date('2027-01-02T00:00:00.000Z'),
+      __archway_cursor_id: '2027-01-02 00:00:00+00',
+      updated_at: new Date('2027-01-02T00:00:00.000Z'),
+    },
+    {
+      id: new Date('2027-01-02T01:00:00.000Z'),
+      __archway_cursor_id: '2027-01-02 01:00:00+00',
+      updated_at: new Date('2027-01-02T01:00:00.000Z'),
+    },
+    {
+      id: new Date('2027-01-02T02:00:00.000Z'),
+      __archway_cursor_id: '2027-01-02 02:00:00+00',
+      updated_at: new Date('2027-01-02T02:00:00.000Z'),
+    },
+  ];
+
+  const seenSql: string[] = [];
+  const typedPool = {
+    async connect() {
+      return {
+        async query(sql: string, params?: unknown[]) {
+          if (sql.startsWith('BEGIN') || sql.startsWith('SET LOCAL') || sql === 'ROLLBACK') {
+            return { rows: [] };
+          }
+          seenSql.push(sql);
+          const [cursor, limit] = (params ?? []) as [string | null, number];
+          const filtered = cursor === null
+            ? typedDataset
+            : typedDataset.filter(r => r.__archway_cursor_id > cursor);
+          return { rows: filtered.slice(0, limit) };
+        },
+        release() {},
+      };
+    },
+  } as unknown as pg.Pool;
+
+  const pgHandlers = createPostgresHandlers({ connectionString: 'postgres://mock/ro' }, typedPool);
+  const collectedIds: string[] = [];
+  let cursor: string | undefined;
+  let pages = 0;
+  do {
+    pages += 1;
+    assert.ok(pages <= 4, 'typed Date ID pagination must terminate cleanly');
+    const out = await pgHandlers.postgres_query_readonly!(
+      { view_name: 'events_by_ts', limit: 2, ...(cursor !== undefined ? { cursor } : {}) },
+      makeToolCtx(fetch),
+    ) as { rows: Array<Record<string, unknown>>; next_cursor?: string };
+    assert.equal(matchesJsonSchema(out, top25ByName.get('postgres_query_readonly')!.outputSchema as JsonSchema), true);
+    for (const row of out.rows) {
+      assert.equal('__archway_cursor_id' in row, false, '__archway_cursor_id must be stripped from output rows');
+      assert.ok(!String(row.id).includes('GMT'), `row.id must not be JS Date.toString(): ${String(row.id)}`);
+    }
+    collectedIds.push(...out.rows.map(r => String(r.id)));
+    cursor = out.next_cursor;
+  } while (cursor !== undefined);
+
+  assert.equal(pages, 2);
+  assert.deepEqual(collectedIds, [
+    '2027-01-02 00:00:00+00',
+    '2027-01-02 01:00:00+00',
+    '2027-01-02 02:00:00+00',
+  ]);
+  assert.ok(seenSql[0]!.includes('AS __archway_cursor_id'));
+
+  // Also verify multibyte UTF-8 (>4096 bytes, <4096 chars) cursor input & row ID are rejected by postgres_query_readonly
+  const euroOver = '€'.repeat(1366);
+  await assert.rejects(
+    () => pgHandlers.postgres_query_readonly!({ view_name: 'events_by_ts', cursor: euroOver }, makeToolCtx(fetch)),
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'INVALID_ARGUMENTS',
+  );
+  const multibyteIdPool = {
+    async connect() {
+      return {
+        async query(sql: string) {
+          if (sql.startsWith('BEGIN') || sql.startsWith('SET LOCAL') || sql === 'ROLLBACK') return { rows: [] };
+          return { rows: [{ id: euroOver, __archway_cursor_id: euroOver }] };
+        },
+        release() {},
+      };
+    },
+  } as unknown as pg.Pool;
+  const mbHandlers = createPostgresHandlers({ connectionString: 'postgres://mock/ro' }, multibyteIdPool);
+  await assert.rejects(
+    () => mbHandlers.postgres_query_readonly!({ view_name: 'events_by_ts', limit: 2 }, makeToolCtx(fetch)),
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_ERROR',
+  );
+});
+
+test('V20-P2-08: Shopify shares one tool-level deadline across multi-operation calls and bounds shared in-flight OAuth wait', async (t) => {
+  // 1. Astra counterexample: 100ms budget on 3-operation shopify_add_order_line_item where each operation takes 60ms
+  //    -> must abort with UPSTREAM_TIMEOUT before starting 3rd operation (orderEditCommit NEVER sent)
+  const opsSeen: string[] = [];
+  const slowMultiOpStub = await startStubHttpServer(async req => {
+    const parsed = JSON.parse(req.body) as { query: string };
+    await new Promise(resolve => setTimeout(resolve, 60));
+    if (parsed.query.includes('orderEditBegin')) {
+      opsSeen.push('orderEditBegin');
+      return {
+        body: {
+          data: { orderEditBegin: { calculatedOrder: { id: 'gid://shopify/CalculatedOrder/77' }, userErrors: [] } },
+        },
+      };
+    }
+    if (parsed.query.includes('orderEditAddVariant')) {
+      opsSeen.push('orderEditAddVariant');
+      return {
+        body: {
+          data: {
+            orderEditAddVariant: {
+              calculatedLineItem: { id: 'gid://shopify/CalculatedLineItem/88', quantity: 1 },
+              calculatedOrder: { id: 'gid://shopify/CalculatedOrder/77' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (parsed.query.includes('orderEditCommit')) {
+      opsSeen.push('orderEditCommit');
+      return {
+        body: {
+          data: { orderEditCommit: { order: { id: 'gid://shopify/Order/5001' }, userErrors: [] } },
+        },
+      };
+    }
+    throw new Error(`Unexpected Shopify query: ${parsed.query}`);
+  });
+  t.after(() => slowMultiOpStub.close());
+
+  const token = 'v20-p208-shopify-deadline-token-0123456789';
+  const multiOpServer = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_TIMEOUT_MS: '100',
+    SHOPIFY_SHOP_DOMAIN: 'v20-p208-multiop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_v20_p208',
+    SHOPIFY_API_BASE_URL: slowMultiOpStub.url,
+  }));
+  t.after(() => multiOpServer.close());
+
+  const startedAt = Date.now();
+  const multiOpRes = await mcpRpc(multiOpServer.url, token, {
+    jsonrpc: '2.0',
+    id: 'v20-p208-add-line',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_add_order_line_item',
+      arguments: { order_id: '5001', variant_id: '9002', quantity: 1 },
+    },
+  });
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(multiOpRes.json.result.isError, true);
+  assert.equal(JSON.parse(multiOpRes.json.result.content[0].text).code, 'UPSTREAM_TIMEOUT');
+  assert.equal(opsSeen.includes('orderEditCommit'), false, '3rd mutation (orderEditCommit) must NEVER be sent after budget expiry');
+  assert.ok(slowMultiOpStub.requests.length <= 2, `expected <= 2 GraphQL requests, saw ${slowMultiOpStub.requests.length}`);
+  assert.ok(elapsedMs < 175, `multi-operation call must abort near 100ms budget (elapsed=${elapsedMs}ms)`);
+
+  // 2. Deterministic clock test on shopify_capture_payment: lookup consumes full 100ms -> orderCapture NEVER sent
+  let fakeClock = 1_770_000_500_000;
+  let captureMutationSent = false;
+  const captureStub = await startStubHttpServer(req => {
+    const parsed = JSON.parse(req.body) as { query: string };
+    if (parsed.query.includes('GetOrderTransactions')) {
+      fakeClock += 100;
+      return {
+        body: {
+          data: {
+            order: {
+              id: 'gid://shopify/Order/5001',
+              currencyCode: 'USD',
+              presentmentCurrencyCode: 'USD',
+              totalCapturableSet: { presentmentMoney: { amount: '50.00', currencyCode: 'USD' } },
+              totalOutstandingSet: { presentmentMoney: { amount: '50.00', currencyCode: 'USD' } },
+              transactionsCount: { count: 1, precision: 'EXACT' },
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/7001',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: { presentmentMoney: { amount: '50.00', currencyCode: 'USD' } },
+                  totalUnsettledSet: { presentmentMoney: { amount: '50.00', currencyCode: 'USD' } },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+    if (parsed.query.includes('orderCapture')) {
+      captureMutationSent = true;
+      return { body: { data: { orderCapture: { transaction: { id: 'gid://shopify/OrderTransaction/7002', status: 'SUCCESS' }, userErrors: [] } } } };
+    }
+    throw new Error(`Unexpected query: ${parsed.query}`);
+  });
+  t.after(() => captureStub.close());
+
+  const captureHandlers = createShopifyHandlers({
+    shopDomain: 'v20-p208-capture.myshopify.com',
+    accessToken: 'shpat_v20_p208_cap',
+    apiVersion: '2026-10',
+    baseUrl: captureStub.url,
+    nowMs: () => fakeClock,
+  });
+  await assert.rejects(
+    () =>
+      captureHandlers.shopify_capture_payment!(
+        { order_id: '5001', amount: '50.00', currency: 'USD' },
+        makeToolCtx(fetch, { timeoutMs: 100 }),
+      ),
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_TIMEOUT',
+  );
+  assert.equal(captureMutationSent, false, 'orderCapture mutation must NEVER be sent after lookup exhausts deadline');
+
+  // 3. shopify_cancel_order fails fast when poll delay exceeds remaining deadline instead of oversleeping
+  let cancelClock = 1_770_000_600_000;
+  let pollQueryCount = 0;
+  const cancelStub = await startStubHttpServer(req => {
+    const parsed = JSON.parse(req.body) as { query: string };
+    if (parsed.query.includes('orderCancel')) {
+      cancelClock += 70;
+      return {
+        body: {
+          data: { orderCancel: { job: { id: 'gid://shopify/Job/901', done: false }, orderCancelUserErrors: [] } },
+        },
+      };
+    }
+    pollQueryCount += 1;
+    return { body: { data: { job: { id: 'gid://shopify/Job/901', done: true } } } };
+  });
+  t.after(() => cancelStub.close());
+
+  const cancelHandlers = createShopifyHandlers({
+    shopDomain: 'v20-p208-cancel.myshopify.com',
+    accessToken: 'shpat_v20_p208_cancel',
+    apiVersion: '2026-10',
+    baseUrl: cancelStub.url,
+    jobPollDelayMs: 250,
+    nowMs: () => cancelClock,
+  });
+  const cancelStart = Date.now();
+  await assert.rejects(
+    () =>
+      cancelHandlers.shopify_cancel_order!(
+        { order_id: '5001', reason: 'CUSTOMER' },
+        makeToolCtx(fetch, { timeoutMs: 100 }),
+      ),
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_TIMEOUT',
+  );
+  assert.equal(pollQueryCount, 0);
+  assert.ok(Date.now() - cancelStart < 150, 'cancel poll must fail fast instead of sleeping 250ms past deadline');
+
+  // 4. Shared in-flight OAuth wait: caller B with 50ms budget rejects promptly with UPSTREAM_TIMEOUT without cancelling caller A's 220ms OAuth refresh
+  let sharedOauthCalls = 0;
+  const sharedOauthStub = await startStubHttpServer(async req => {
+    if (req.url === '/admin/oauth/access_token') {
+      sharedOauthCalls += 1;
+      await new Promise(resolve => setTimeout(resolve, 220));
+      return { body: { access_token: 'shpat_shared_oauth_ok', expires_in: 86_399 } };
+    }
+    if (req.url === '/admin/api/2026-10/graphql.json') {
+      return {
+        body: {
+          data: {
+            product: { id: 'gid://shopify/Product/42', title: 'Widget', handle: 'widget', status: 'ACTIVE', tags: [] },
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected URL: ${req.url}`);
+  });
+  t.after(() => sharedOauthStub.close());
+
+  const sharedHandlers = createShopifyHandlers({
+    shopDomain: 'v20-p208-shared-oauth.myshopify.com',
+    clientId: 'cid_v20',
+    clientSecret: 'csec_v20',
+    apiVersion: '2026-10',
+    baseUrl: sharedOauthStub.url,
+  });
+
+  // Caller A starts the shared OAuth exchange with a 1500ms budget
+  const callerAPromise = sharedHandlers.shopify_get_product!(
+    { product_id: '42' },
+    makeToolCtx(fetch, { timeoutMs: 1_500 }),
+  );
+  await new Promise(resolve => setTimeout(resolve, 15));
+
+  // Caller B joins the in-flight OAuth promise with only a 50ms budget
+  const callerBStart = Date.now();
+  await assert.rejects(
+    () =>
+      sharedHandlers.shopify_get_product!(
+        { product_id: '42' },
+        makeToolCtx(fetch, { timeoutMs: 50 }),
+      ),
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_TIMEOUT',
+  );
+  const callerBElapsed = Date.now() - callerBStart;
+  assert.ok(callerBElapsed < 160, `caller B must time out promptly at ~50ms budget (elapsed=${callerBElapsed}ms)`);
+
+  // Caller A still finishes cleanly using the single shared OAuth exchange
+  const callerAResult = await callerAPromise;
+  assert.equal(callerAResult.product_id, '42');
+  assert.equal(sharedOauthCalls, 1, 'shared OAuth exchange must run once and stay intact for longer-budget callers');
+});
+
+test('V20-P2-09: salesforce_search_contacts preserves email-less contacts with email: null without empty pages or drops', async (t) => {
+  const allContacts = [
+    { Id: '003000000000001AAA', AccountId: '001000000000001AAA', Email: null, Name: 'No Email First' },
+    { Id: '003000000000002AAA', AccountId: '001000000000001AAA', Email: 'ada@acme.test', Name: 'Ada Lovelace' },
+    { Id: '003000000000003AAA', AccountId: '001000000000001AAA', Email: '   ', Name: 'Blank Email Third' },
+  ];
+
+  const sfStub = await startStubHttpServer(req => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const q = parsed.searchParams.get('q') ?? '';
+    const limitMatch = /\bLIMIT\s+(\d+)\b/i.exec(q);
+    assert.ok(limitMatch, `expected LIMIT in SOQL: ${q}`);
+    const soqlLimit = Number(limitMatch[1]);
+    const idGtMatch = /\bId > '([A-Za-z0-9]{15,18})'/.exec(q);
+    const idGt = idGtMatch?.[1];
+    const rows = allContacts
+      .filter(r => !idGt || r.Id > idGt)
+      .slice(0, soqlLimit);
+    return { body: { done: true, records: rows } };
+  });
+  t.after(() => sfStub.close());
+
+  const token = 'v20-p209-sf-null-email-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SALESFORCE_INSTANCE_URL: sfStub.url,
+    SALESFORCE_ACCESS_TOKEN: 'sf_v20_p209',
+  }));
+  t.after(() => started.close());
+
+  const collected: Array<{ contact_id: string; account_id?: string; email: string | null; name?: string }> = [];
+  let cursor: string | undefined;
+  let pages = 0;
+  do {
+    pages += 1;
+    assert.ok(pages <= 4, 'pagination must terminate');
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `sf-null-email-${pages}`,
+      method: 'tools/call',
+      params: {
+        name: 'salesforce_search_contacts',
+        arguments: {
+          account_id: '001000000000001AAA',
+          limit: 1,
+          ...(cursor ? { cursor } : {}),
+        },
+      },
+    });
+    assert.equal(res.json.result.isError, false, JSON.stringify(res.json.result));
+    const out = res.json.result.structuredContent as {
+      contacts: Array<{ contact_id: string; account_id?: string; email: string | null; name?: string }>;
+      next_cursor?: string;
+    };
+    assert.equal(
+      matchesJsonSchema(out, top25ByName.get('salesforce_search_contacts')!.outputSchema as JsonSchema),
+      true,
+      `page ${pages} outputSchema validation`,
+    );
+    assert.equal(out.contacts.length, 1, `page ${pages} must not be empty`);
+    collected.push(...out.contacts);
+    cursor = out.next_cursor;
+  } while (cursor !== undefined);
+
+  assert.equal(pages, 3);
+  assert.deepEqual(collected, [
+    { contact_id: '003000000000001AAA', account_id: '001000000000001AAA', email: null, name: 'No Email First' },
+    { contact_id: '003000000000002AAA', account_id: '001000000000001AAA', email: 'ada@acme.test', name: 'Ada Lovelace' },
+    { contact_id: '003000000000003AAA', account_id: '001000000000001AAA', email: null, name: 'Blank Email Third' },
+  ]);
 });

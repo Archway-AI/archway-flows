@@ -9,7 +9,12 @@ export { startCommerceMcpServer, type StartedCommerceMcpServer } from './main.js
 export { runSealCli, type SealCliResult } from './seal-cli.js';
 export { registerOpenApiPackTools } from './connectors/openapi-runtime.js';
 export { executeDemoToolFixture } from './demo-fixtures.js';
-export { computeShopifyThrottleWaitMs } from './connectors/shopify.js';
+export {
+  computeShopifyThrottleWaitMs,
+  createShopifyHandlers,
+  parseShopifyGraphqlCostEvidence,
+  type ShopifyGraphqlCostEvidence,
+} from './connectors/shopify.js';
 export { assertReadOnlySelectSql, createPostgresHandlers, executeReadOnlySql } from './connectors/postgres.js';
 export {
   assertSafeOutboundWebhookUrl,

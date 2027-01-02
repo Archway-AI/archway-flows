@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorInputLength,
   assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
@@ -48,7 +49,9 @@ export function createNotionHandlers(cfg: NotionProviderConfig): Record<string, 
     async notion_query_database(args, ctx) {
       const encodedDbId = encodeSafePathSegment('notion', 'database_id', args.database_id);
       const startCursor =
-        typeof args.start_cursor === 'string' && args.start_cursor.trim().length > 0 ? args.start_cursor : undefined;
+        typeof args.start_cursor === 'string' && args.start_cursor.trim().length > 0
+          ? assertOpaqueCursorInputLength('notion', 'start_cursor', args.start_cursor)
+          : undefined;
       const url = new URL(`${cfg.baseUrl}/v1/databases/${encodedDbId}/query`);
       assertUrlWithinBase('notion', cfg.baseUrl, url);
 

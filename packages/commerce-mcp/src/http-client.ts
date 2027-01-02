@@ -1,3 +1,4 @@
+import { MAX_OPAQUE_CURSOR_BYTES } from '@archwayai/flows-extensions';
 import { CommerceMcpError, type ProviderName, type ToolCallContext } from './types.js';
 
 const MIN_SAFE_INTEGER_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
@@ -443,7 +444,8 @@ export function encodeSafePathSegment(
   return encodeURIComponent(raw);
 }
 
-export const MAX_OPAQUE_CURSOR_LENGTH = 4096;
+export { MAX_OPAQUE_CURSOR_BYTES };
+export const MAX_OPAQUE_CURSOR_LENGTH = MAX_OPAQUE_CURSOR_BYTES;
 
 export function assertOpaqueCursorLength(
   provider: ProviderName,
@@ -452,11 +454,27 @@ export function assertOpaqueCursorLength(
   status?: number,
 ): string | undefined {
   if (token === undefined) return undefined;
-  if (token.length > MAX_OPAQUE_CURSOR_LENGTH) {
+  if (Buffer.byteLength(token, 'utf8') > MAX_OPAQUE_CURSOR_BYTES) {
     throw new CommerceMcpError(
       'UPSTREAM_ERROR',
-      `${provider} ${fieldName} exceeded maximum length of ${MAX_OPAQUE_CURSOR_LENGTH} characters`,
+      `${provider} ${fieldName} exceeded maximum length of ${MAX_OPAQUE_CURSOR_BYTES} UTF-8 bytes`,
       { provider, ...(status !== undefined ? { status } : {}) },
+    );
+  }
+  return token;
+}
+
+export function assertOpaqueCursorInputLength(
+  provider: ProviderName,
+  fieldName: string,
+  token: string | undefined,
+): string | undefined {
+  if (token === undefined) return undefined;
+  if (Buffer.byteLength(token, 'utf8') > MAX_OPAQUE_CURSOR_BYTES) {
+    throw new CommerceMcpError(
+      'INVALID_ARGUMENTS',
+      `${provider} ${fieldName} exceeded maximum length of ${MAX_OPAQUE_CURSOR_BYTES} UTF-8 bytes`,
+      { provider },
     );
   }
   return token;

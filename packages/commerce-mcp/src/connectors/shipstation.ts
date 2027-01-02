@@ -1,5 +1,7 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
   boundedHttpFetch,
@@ -81,6 +83,7 @@ export function createShipStationHandlers(cfg: ShipStationProviderConfig): Recor
     async shipstation_list_awaiting_shipments(args, ctx) {
       let page = 1;
       if (typeof args.cursor === 'string' && args.cursor.trim()) {
+        assertOpaqueCursorInputLength('shipstation', 'cursor', args.cursor);
         const trimmed = args.cursor.trim();
         if (!/^\d+$/.test(trimmed) || Number(trimmed) < 1) {
           throw new CommerceMcpError('INVALID_ARGUMENTS', 'ShipStation cursor must be a positive integer page number', {
@@ -142,7 +145,8 @@ export function createShipStationHandlers(cfg: ShipStationProviderConfig): Recor
       const totalPages = typeof response.json.pages === 'number' && Number.isSafeInteger(response.json.pages)
         ? response.json.pages
         : currentPage;
-      const nextCursor = currentPage < totalPages ? String(currentPage + 1) : undefined;
+      const rawNextCursor = currentPage < totalPages ? String(currentPage + 1) : undefined;
+      const nextCursor = assertOpaqueCursorLength('shipstation', 'next_cursor', rawNextCursor, response.status);
       return { shipments, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },
   };

@@ -1,5 +1,10 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
+import {
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
+  assertUpstreamOk,
+  boundedHttpFetch,
+} from '../http-client.js';
 import { CommerceMcpError, type ZendeskProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
@@ -15,7 +20,9 @@ export function createZendeskHandlers(cfg: ZendeskProviderConfig): Record<string
   return {
     async zendesk_list_tickets(args, ctx) {
       const qs = new URLSearchParams();
-      if (typeof args.cursor === 'string' && args.cursor) qs.set('page[after]', args.cursor);
+      if (typeof args.cursor === 'string' && args.cursor) {
+        qs.set('page[after]', assertOpaqueCursorInputLength('zendesk', 'cursor', args.cursor)!);
+      }
       if (typeof args.limit === 'number' && Number.isInteger(args.limit)) {
         qs.set('page[size]', String(Math.min(Math.max(args.limit, 1), 100)));
       }
@@ -41,9 +48,10 @@ export function createZendeskHandlers(cfg: ZendeskProviderConfig): Record<string
         ...(typeof row.priority === 'string' && row.priority ? { priority: row.priority } : {}),
       }));
       const meta = isObject(response.json.meta) ? response.json.meta : {};
-      const nextCursor = meta.has_more === true && typeof meta.after_cursor === 'string' && meta.after_cursor
+      const rawNextCursor = meta.has_more === true && typeof meta.after_cursor === 'string' && meta.after_cursor
         ? meta.after_cursor
         : undefined;
+      const nextCursor = assertOpaqueCursorLength('zendesk', 'next_cursor', rawNextCursor, response.status);
       return { tickets, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },
 

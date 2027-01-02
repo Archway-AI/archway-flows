@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorInputLength,
   assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
@@ -8,6 +9,10 @@ import {
 } from '../http-client.js';
 import { CommerceMcpError, type GitHubProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
+
+const MAX_GITHUB_PAGE = 1_000_000;
+const MAX_GITHUB_PAGE_BIGINT = BigInt(MAX_GITHUB_PAGE);
+const CANONICAL_POSITIVE_INT_RE = /^[1-9]\d*$/;
 
 function nonEmptyStr(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -33,18 +38,52 @@ function parseRepoOwnerAndName(rawRepo: unknown): { readonly owner: string; read
   return { owner, name };
 }
 
-function extractNextPageCursor(linkHeader: string | null): string | undefined {
+function parseGitHubPageCursor(
+  raw: string,
+  errorCode: 'INVALID_ARGUMENTS' | 'UPSTREAM_ERROR',
+  status?: number,
+): number {
+  if (!CANONICAL_POSITIVE_INT_RE.test(raw) || raw.length > 16) {
+    throw new CommerceMcpError(
+      errorCode,
+      `github cursor must be a canonical positive integer page number between 1 and ${MAX_GITHUB_PAGE}`,
+      { provider: 'github', ...(status !== undefined ? { status } : {}) },
+    );
+  }
+  const big = BigInt(raw);
+  if (big < 1n || big > MAX_GITHUB_PAGE_BIGINT) {
+    throw new CommerceMcpError(
+      errorCode,
+      `github cursor must be a canonical positive integer page number between 1 and ${MAX_GITHUB_PAGE}`,
+      { provider: 'github', ...(status !== undefined ? { status } : {}) },
+    );
+  }
+  const page = Number(big);
+  if (!Number.isSafeInteger(page) || page < 1 || page > MAX_GITHUB_PAGE) {
+    throw new CommerceMcpError(
+      errorCode,
+      `github cursor must be a canonical positive integer page number between 1 and ${MAX_GITHUB_PAGE}`,
+      { provider: 'github', ...(status !== undefined ? { status } : {}) },
+    );
+  }
+  return page;
+}
+
+function extractNextPageCursor(linkHeader: string | null, status: number): string | undefined {
   if (!linkHeader) return undefined;
   for (const part of linkHeader.split(',')) {
     if (!/rel\s*=\s*"next"/i.test(part)) continue;
     const match = /<([^>]+)>/.exec(part);
     if (!match) continue;
+    let nextUrl: URL;
     try {
-      const nextUrl = new URL(match[1]!);
-      const page = nextUrl.searchParams.get('page');
-      if (page && /^\d+$/.test(page)) return page;
+      nextUrl = new URL(match[1]!);
     } catch {
-      // Ignore malformed link header segment
+      continue;
+    }
+    const page = nextUrl.searchParams.get('page');
+    if (page !== null) {
+      return String(parseGitHubPageCursor(page, 'UPSTREAM_ERROR', status));
     }
   }
   return undefined;
@@ -110,14 +149,16 @@ export function createGitHubHandlers(cfg: GitHubProviderConfig): Record<string, 
         ? Math.min(Math.max(args.limit, 1), 100)
         : 30;
       let page = 1;
-      if (typeof args.cursor === 'string' && args.cursor.trim()) {
-        const rawCursor = args.cursor.trim();
-        if (!/^\d+$/.test(rawCursor) || Number(rawCursor) < 1) {
-          throw new CommerceMcpError('INVALID_ARGUMENTS', 'github cursor must be a positive page number', {
-            provider: 'github',
-          });
+      if (args.cursor !== undefined) {
+        if (typeof args.cursor !== 'string') {
+          throw new CommerceMcpError(
+            'INVALID_ARGUMENTS',
+            `github cursor must be a canonical positive integer page number between 1 and ${MAX_GITHUB_PAGE}`,
+            { provider: 'github' },
+          );
         }
-        page = Number(rawCursor);
+        assertOpaqueCursorInputLength('github', 'cursor', args.cursor);
+        page = parseGitHubPageCursor(args.cursor, 'INVALID_ARGUMENTS');
       }
 
       const url = new URL(`${cfg.baseUrl}/repos/${owner}/${name}/pulls`);
@@ -161,7 +202,7 @@ export function createGitHubHandlers(cfg: GitHubProviderConfig): Record<string, 
       const nextCursor = assertOpaqueCursorLength(
         'github',
         'next_cursor',
-        extractNextPageCursor(response.headers.get('link')),
+        extractNextPageCursor(response.headers.get('link'), response.status),
         response.status,
       );
       return {

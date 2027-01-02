@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorInputLength,
   assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
@@ -44,7 +45,7 @@ export function createJiraHandlers(cfg: JiraProviderConfig): Record<string, Tool
       const projectKey = validateProjectKey(args.project_key);
       const nextPageToken =
         typeof args.next_page_token === 'string' && args.next_page_token.trim().length > 0
-          ? args.next_page_token
+          ? assertOpaqueCursorInputLength('jira', 'next_page_token', args.next_page_token)
           : undefined;
 
       const url = new URL(`${cfg.baseUrl}/rest/api/3/search/jql`);
