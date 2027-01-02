@@ -110,21 +110,30 @@ export function resolveCommitSha({
   return resolveCommitBinding({ explicitCommit, allowCommitOverride, env, root }).commitSha;
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function buildPinnedDescriptors(exportTop25ConnectTools) {
   const tools = exportTop25ConnectTools();
   return new Map(
     tools.map((tool) => {
-      const readOnly = tool.sideEffects === 'none';
-      const idempotent = tool.sideEffects === 'idempotent' || readOnly;
+      const readOnly = tool.sideEffects === 'none' && tool.annotations?.destructiveHint !== true;
+      const nonIdempotent =
+        tool.sideEffects === 'non_idempotent' ||
+        tool.annotations?.destructiveHint === true ||
+        tool.annotations?.idempotentHint === false;
+      const idempotent = !nonIdempotent && (tool.sideEffects === 'idempotent' || readOnly);
       return [
         tool.name,
         {
           name: tool.name,
           schemaHash: tool.schemaHash,
-          inputSchema: tool.inputSchema ?? {},
+          inputSchema: isRecord(tool.inputSchema) ? tool.inputSchema : {},
+          ...(isRecord(tool.outputSchema) ? { outputSchema: tool.outputSchema } : {}),
           readOnly,
           idempotent,
-          nonIdempotent: tool.sideEffects === 'non_idempotent',
+          nonIdempotent,
         },
       ];
     }),
