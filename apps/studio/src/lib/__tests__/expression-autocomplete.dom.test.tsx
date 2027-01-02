@@ -1397,4 +1397,81 @@ describe('Astra v20 Studio authoring, preview, envelope, and round-trip parity (
     expect(getInput().value).toBe('{{ trigger.payload.name }}');
     expect(host.querySelector('[data-template-error="true"]')).toBeNull();
   });
+
+  it('V22-P2-08: preserves invalid template draft across stored $expr -> Template -> $expr -> Literal (no edit) -> Template and clears it only on active edit', async () => {
+    let stored: string | { readonly $expr: string } | undefined = { $expr: 'trigger.payload.id' };
+
+    function Harness() {
+      const [val, setVal] = useState<string | { readonly $expr: string } | undefined>(stored);
+      return (
+        <TemplateExpressionField
+          fieldKey="v22-step-tag"
+          label="Order tag"
+          ariaLabel="Order tag"
+          value={val}
+          suggestions={[]}
+          dataAttribute="v22-3mode-draft"
+          onChange={next => {
+            stored = next;
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    const host = await mountNode(<Harness />);
+    const clickMode = async (label: 'Template' | '$expr' | 'Literal') => {
+      const btn = Array.from(
+        host.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="Order tag mode"] button'),
+      ).find(b => b.textContent?.trim() === label)!;
+      await act(async () => {
+        btn.click();
+      });
+    };
+    const getInput = () => host.querySelector<HTMLInputElement>('[data-expression-input="v22-3mode-draft"]')!;
+
+    // 1. Start from stored $expr
+    expect(getInput().value).toBe('trigger.payload.id');
+
+    // 2. Switch to Template and type invalid draft 'vip-{{ trigger.'
+    await clickMode('Template');
+    await setControlValue(getInput(), 'vip-{{ trigger.');
+    expect(getInput().value).toBe('vip-{{ trigger.');
+    expect(host.querySelector('[data-template-error="true"]')).not.toBeNull();
+    expect(stored).toEqual({ $expr: 'trigger.payload.id' });
+
+    // 3. Switch to $expr (no edit)
+    await clickMode('$expr');
+    expect(getInput().value).toBe('trigger.payload.id');
+    expect(host.querySelector('[data-template-error="true"]')).toBeNull();
+
+    // 4. Switch to Literal (no edit)
+    await clickMode('Literal');
+    expect(getInput().value).toBe('{{ trigger.payload.id }}');
+    expect(host.querySelector('[data-template-error="true"]')).toBeNull();
+
+    // 5. Return to Template -> invalid draft and error MUST still be intact and stored $expr preserved
+    await clickMode('Template');
+    expect(getInput().value).toBe('vip-{{ trigger.');
+    expect(host.querySelector('[data-template-error="true"]')).not.toBeNull();
+    expect(stored).toEqual({ $expr: 'trigger.payload.id' });
+
+    // Another passive 3-mode cycle ($expr -> Literal -> Template) still preserves the invalid draft
+    await clickMode('$expr');
+    expect(getInput().value).toBe('trigger.payload.id');
+    await clickMode('Literal');
+    await clickMode('Template');
+    expect(getInput().value).toBe('vip-{{ trigger.');
+    expect(host.querySelector('[data-template-error="true"]')).not.toBeNull();
+    expect(stored).toEqual({ $expr: 'trigger.payload.id' });
+
+    // Actively editing in Literal clears the dirty template draft
+    await clickMode('$expr');
+    await clickMode('Literal');
+    await setControlValue(getInput(), 'plain-vip-tag');
+    expect(stored).toBe('plain-vip-tag');
+    await clickMode('Template');
+    expect(getInput().value).toBe('plain-vip-tag');
+    expect(host.querySelector('[data-template-error="true"]')).toBeNull();
+  });
 });

@@ -881,10 +881,10 @@ const WEBHOOK_ENVELOPE_MARKER_KEYS = new Set([
   'eventType',
   'deliveryId',
   'shopDomain',
+  'apiVersion',
+  'triggeredAt',
   'receivedAt',
   'verified',
-  'headers',
-  'rawTopic',
 ]);
 
 const BASE_WEBHOOK_ENVELOPE_ROOT_KEYS = [
@@ -893,12 +893,12 @@ const BASE_WEBHOOK_ENVELOPE_ROOT_KEYS = [
   'receivedAt',
   'verified',
   'payload',
+] as const;
+
+const SHOPIFY_WEBHOOK_ENVELOPE_ROOT_KEYS = [
+  'shopDomain',
   'apiVersion',
   'triggeredAt',
-  'headers',
-  'rawTopic',
-  'event_id',
-  'topic',
 ] as const;
 
 function allowedWebhookEnvelopeRootKeys(
@@ -907,7 +907,9 @@ function allowedWebhookEnvelopeRootKeys(
 ): Set<string> {
   const keys = new Set<string>(BASE_WEBHOOK_ENVELOPE_ROOT_KEYS);
   if (supportsDeliveryId) keys.add('deliveryId');
-  if (providerId === 'shopify') keys.add('shopDomain');
+  if (providerId === 'shopify') {
+    for (const key of SHOPIFY_WEBHOOK_ENVELOPE_ROOT_KEYS) keys.add(key);
+  }
   return keys;
 }
 
