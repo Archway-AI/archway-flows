@@ -755,7 +755,6 @@ async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> Workflo
     let mut results = Vec::with_capacity(items.len());
     let mut data = input.data;
     let body_has_external = body_has_external_capable_nodes(&body.nodes);
-    let mut child_provenance = ChildProvenance::default();
     for (local_idx, item) in items.into_iter().enumerate() {
         let index = input
             .start_index
@@ -771,14 +770,12 @@ async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> Workflo
         let steps = data["steps"]
             .as_object_mut()
             .ok_or_else(|| termination(INVALID))?;
-        if body_has_external {
-            record_iteration_provenance(&body.nodes, steps, &mut child_provenance);
-        }
         for node in &body.nodes {
             steps.remove(&node.id);
         }
         ctx.state_mut(|s| s.flow_mut().finish_loop_item());
     }
+    let child_provenance = graph.take_provenance();
     let items = exec
         .child_value(Value::Array(results))
         .await
@@ -816,7 +813,7 @@ pub(super) struct ChildProvenance {
 }
 
 impl ChildProvenance {
-    fn merge(&mut self, other: Self) {
+    pub(super) fn merge(&mut self, other: Self) {
         self.simulated_count = self.simulated_count.saturating_add(other.simulated_count);
         self.live_count = self.live_count.saturating_add(other.live_count);
         self.unattested_count = self.unattested_count.saturating_add(other.unattested_count);
@@ -885,7 +882,7 @@ fn json_nodes_have_external_capable(nodes: &[Value], depth: usize) -> bool {
     false
 }
 
-fn node_is_external_capable(node: &NodeSpec, depth: usize) -> bool {
+pub(super) fn node_is_external_capable(node: &NodeSpec, depth: usize) -> bool {
     if depth > 8 {
         return true;
     }
@@ -927,75 +924,6 @@ fn node_is_external_capable(node: &NodeSpec, depth: usize) -> bool {
 
 fn body_has_external_capable_nodes(nodes: &[NodeSpec]) -> bool {
     nodes.iter().any(|node| node_is_external_capable(node, 0))
-}
-
-fn is_simulated_runtime_mode(value: Option<&Value>) -> bool {
-    value.and_then(Value::as_str).is_some_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "demo" | "simulated" | "dry_run" | "shadow"
-        )
-    })
-}
-
-fn is_simulated_output_value(value: Option<&Value>) -> bool {
-    let Some(Value::Object(map)) = value else {
-        return false;
-    };
-    if map.get("simulated") == Some(&Value::Bool(true))
-        || map.get("shadow") == Some(&Value::Bool(true))
-        || map.get("dryRun") == Some(&Value::Bool(true))
-        || is_simulated_runtime_mode(map.get("runtimeMode"))
-        || is_simulated_runtime_mode(map.get("runtime_mode"))
-    {
-        return true;
-    }
-    for meta_key in ["_meta", "meta"] {
-        if let Some(Value::Object(meta)) = map.get(meta_key)
-            && (meta.get("simulated") == Some(&Value::Bool(true))
-                || is_simulated_runtime_mode(meta.get("runtimeMode"))
-                || is_simulated_runtime_mode(meta.get("runtime_mode")))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn record_iteration_provenance(
-    nodes: &[NodeSpec],
-    steps: &serde_json::Map<String, Value>,
-    provenance: &mut ChildProvenance,
-) {
-    for node in nodes {
-        let Some(entry) = steps.get(&node.id) else {
-            continue;
-        };
-        if !node_is_external_capable(node, 0) {
-            continue;
-        }
-        if matches!(node.kind, NodeKind::ForEach { .. } | NodeKind::Subflow(_)) {
-            provenance.unattested_count = provenance.unattested_count.saturating_add(1);
-            continue;
-        }
-        if entry.get("error").is_some() {
-            provenance.unattested_count = provenance.unattested_count.saturating_add(1);
-            continue;
-        }
-        let out = entry.get("output");
-        if out
-            .and_then(Value::as_object)
-            .is_some_and(|obj| obj.contains_key("$blobRef"))
-        {
-            provenance.unattested_count = provenance.unattested_count.saturating_add(1);
-        } else if is_simulated_output_value(out) {
-            provenance.simulated_count = provenance.simulated_count.saturating_add(1);
-        } else if out.is_some_and(|v| !v.is_null()) {
-            provenance.live_count = provenance.live_count.saturating_add(1);
-        } else {
-            provenance.unattested_count = provenance.unattested_count.saturating_add(1);
-        }
-    }
 }
 
 fn seal_batch(items: Value, completed: &ActionIds) -> Value {
@@ -2287,34 +2215,122 @@ mod child_provenance_tests {
         assert_eq!(mixed_agg, None);
     }
 
+    fn test_run_input() -> FlowRunInput {
+        serde_json::from_value(json!({
+            "org_id": "org_1",
+            "flow_slug": "loop-demo",
+            "flow_version_id": "ver_1",
+            "run_record_id": "run_1",
+            "definition": {},
+            "trigger_event": {}
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn iteration_provenance_distinguishes_simulated_live_unattested_and_internal_nodes() {
+    fn loop_step_provenance_records_mcp_simulated_without_meta_in_structured_content() {
         let nodes = parse_nodes(json!([
             {"id": "shape", "type": "transform", "output": {"x": 1}},
-            {"id": "sim_call", "type": "connect_tool", "tool": "shop_tag", "schemaHash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
-            {"id": "live_http", "type": "http_request", "method": "POST", "url": "https://api.example.test/write"},
-            {"id": "blob_http", "type": "http_request", "method": "GET", "url": "https://api.example.test/big"},
-            {"id": "routed_err", "type": "http_request", "method": "POST", "url": "https://api.example.test/fail"},
-            {"id": "nested_sub", "type": "subflow", "flowSlug": "child-writer", "flowVersionId": "v1"}
+            {"id": "sim_call", "type": "connect_tool", "tool": "shop_tag", "schemaHash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
         ]));
         assert!(body_has_external_capable_nodes(&nodes));
+        let graph = Graph::new("loop_entry", &nodes, &[], "primary").expect("graph");
+        let run = test_run_input();
 
-        let mut prov = ChildProvenance::default();
-        let steps_map = json!({
-            "shape": {"output": {"x": 1}},
-            "sim_call": {"output": {"_meta": {"simulated": true}, "ok": true}},
-            "live_http": {"output": {"status": 200, "body": {"id": "ch_1"}}},
-            "blob_http": {"output": {"$blobRef": {"sha256": "abc", "bytes": 999999, "orgId": "org_1", "storageKey": "k"}}},
-            "routed_err": {"error": {"code": "HTTP_ERROR", "message": "boom"}},
-            "nested_sub": {"output": {"status": "succeeded", "output": {"ok": true}}}
-        });
-        record_iteration_provenance(&nodes, steps_map.as_object().unwrap(), &mut prov);
+        // Simulate MCP CallToolResult where `_meta.simulated` lives beside `structuredContent`
+        // and the extracted business JSON output has NO `_meta` field.
+        let mcp_result: rmcp::model::CallToolResult = serde_json::from_value(json!({
+            "content": [{"type": "text", "text": "{\"ok\":true}"}],
+            "structuredContent": {"order_id": "ord_123", "tagged": true},
+            "_meta": {"simulated": true, "mode": "demo"}
+        }))
+        .expect("mcp result");
+        let extracted = crate::connect::extract_tool_output_with_meta("shop_tag", mcp_result)
+            .expect("extracted tool output");
+        assert!(extracted.simulated);
+        assert!(
+            extracted.value.get("_meta").is_none(),
+            "structuredContent business output has no _meta key"
+        );
+
+        let shape_step = Step::new(&run, "shape", WorkflowCancellationToken::new());
+        graph.record_step_provenance(&nodes[0], &shape_step, None);
+
+        let mut sim_step = Step::new(&run, "sim_call", WorkflowCancellationToken::new());
+        sim_step.set_simulated(extracted.simulated);
+        graph.record_step_provenance(&nodes[1], &sim_step, None);
+
         assert_eq!(
-            prov,
+            graph.take_provenance(),
             ChildProvenance {
                 simulated_count: 1,
+                live_count: 0,
+                unattested_count: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn loop_step_provenance_ignores_draft_skipped_external_steps_and_counts_live_and_errors() {
+        let nodes = parse_nodes(json!([
+            {"id": "draft_write", "type": "http_request", "method": "POST", "url": "https://api.example.test/write", "runMode": "draft"},
+            {"id": "live_http", "type": "http_request", "method": "POST", "url": "https://api.example.test/live"},
+            {"id": "routed_err", "type": "http_request", "method": "POST", "url": "https://api.example.test/fail"},
+            {"id": "nested_sub", "type": "subflow", "flowSlug": "child-writer", "flowVersionId": "v1"},
+            {"id": "nested_loop", "type": "for_each", "items": {"$expr": "loop.item.children"}, "body": [{"id": "inner_tool", "type": "connect_tool", "tool": "shop_tag", "schemaHash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}
+        ]));
+        assert!(body_has_external_capable_nodes(&nodes));
+        let run = test_run_input();
+
+        // (a) Draft-skipped external step (`runMode: "draft"`) records live_count: 0.
+        let draft_graph = Graph::new("loop_entry", &nodes[..1], &[], "primary").expect("graph");
+        let mut draft_step = Step::new(&run, "draft_write", WorkflowCancellationToken::new());
+        draft_step.skipped = true;
+        draft_graph.record_step_provenance(&nodes[0], &draft_step, None);
+        assert_eq!(
+            draft_graph.take_provenance(),
+            ChildProvenance {
+                simulated_count: 0,
+                live_count: 0,
+                unattested_count: 0,
+            }
+        );
+
+        // (b) Real live external step records live_count: 1 (even if business output contains spoofed fields,
+        // because provenance comes strictly from Step execution state, never business output JSON).
+        let live_graph = Graph::new("loop_entry", &nodes[1..2], &[], "primary").expect("graph");
+        let live_step = Step::new(&run, "live_http", WorkflowCancellationToken::new());
+        live_graph.record_step_provenance(&nodes[1], &live_step, None);
+        assert_eq!(
+            live_graph.take_provenance(),
+            ChildProvenance {
+                simulated_count: 0,
                 live_count: 1,
-                unattested_count: 3,
+                unattested_count: 0,
+            }
+        );
+
+        // (c) Routed errors, unattested nested subflows, and attested nested for_each roll up accurately.
+        let full_graph = Graph::new("loop_entry", &nodes, &[], "primary").expect("graph");
+        full_graph.record_step_provenance(&nodes[0], &draft_step, None);
+        full_graph.record_step_provenance(&nodes[1], &live_step, None);
+        let err_step = Step::new(&run, "routed_err", WorkflowCancellationToken::new());
+        full_graph.record_step_provenance(&nodes[2], &err_step, Some("HTTP_ERROR"));
+        let sub_step = Step::new(&run, "nested_sub", WorkflowCancellationToken::new());
+        full_graph.record_step_provenance(&nodes[3], &sub_step, None);
+        let mut nested_loop_step = Step::new(&run, "nested_loop", WorkflowCancellationToken::new());
+        nested_loop_step.child_provenance = Some(ChildProvenance {
+            simulated_count: 2,
+            live_count: 0,
+            unattested_count: 0,
+        });
+        full_graph.record_step_provenance(&nodes[4], &nested_loop_step, None);
+        assert_eq!(
+            full_graph.take_provenance(),
+            ChildProvenance {
+                simulated_count: 2,
+                live_count: 1,
+                unattested_count: 2,
             }
         );
 

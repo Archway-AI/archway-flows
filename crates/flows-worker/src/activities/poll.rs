@@ -19,7 +19,7 @@ const DEFAULT_MAX_ITEMS: usize = 50;
 const MAX_ALLOWED_ITEMS: usize = 100;
 const MAX_PAGE_ITEMS: usize = 500;
 const MAX_BATCH_BYTES: usize = 512 * 1024;
-const MAX_CURSOR_LEN: usize = 512;
+const MAX_CURSOR_LEN: usize = 4096;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PollTickInput {
@@ -78,6 +78,24 @@ fn scalar_string(value: &Value) -> Option<String> {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+fn extract_candidate_cursor(
+    raw_response: &Value,
+    cursor_path: Option<&str>,
+) -> Result<Option<String>, ActivityError> {
+    let Some(cp) = cursor_path else {
+        return Ok(None);
+    };
+    match extract_path(raw_response, cp) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let cur = scalar_string(v)
+                .filter(|s| s.len() <= MAX_CURSOR_LEN)
+                .ok_or_else(|| failure("POLL_INVALID_RESPONSE", true))?;
+            Ok(Some(cur))
+        }
     }
 }
 
@@ -295,19 +313,7 @@ impl FlowActivities {
         }
         let items_fetched = raw_items.len();
 
-        let candidate_cursor = if let Some(cp) = cursor_path {
-            match extract_path(&raw_response, cp) {
-                None | Some(Value::Null) => None,
-                Some(v) => {
-                    let cur = scalar_string(v)
-                        .filter(|s| s.len() <= MAX_CURSOR_LEN)
-                        .ok_or_else(|| failure("POLL_INVALID_RESPONSE", true))?;
-                    Some(cur)
-                }
-            }
-        } else {
-            None
-        };
+        let candidate_cursor = extract_candidate_cursor(&raw_response, cursor_path)?;
 
         let mut batch_items = Vec::with_capacity(items_fetched);
         let mut items_skipped = 0usize;
@@ -363,7 +369,7 @@ impl FlowActivities {
                 "items": [],
                 "nextCursor": next,
             }))
-            .map_or(base_envelope_bytes + 600, |v| v.len());
+            .map_or(base_envelope_bytes + MAX_CURSOR_LEN + 64, |v| v.len());
             with_cursor.saturating_sub(base_envelope_bytes)
         } else {
             0
@@ -617,8 +623,54 @@ mod tests {
     }
 
     #[test]
+    fn poll_cursor_enforces_4096_utf8_byte_limit() {
+        let cur_513 = "a".repeat(513);
+        assert_eq!(
+            extract_candidate_cursor(&json!({"nextCursor": cur_513}), Some("nextCursor")).unwrap(),
+            Some(cur_513)
+        );
+
+        let cur_4096 = "a".repeat(4096);
+        assert_eq!(
+            extract_candidate_cursor(&json!({"nextCursor": cur_4096}), Some("nextCursor")).unwrap(),
+            Some(cur_4096)
+        );
+
+        let cur_4097 = "a".repeat(4097);
+        assert!(
+            extract_candidate_cursor(&json!({"nextCursor": cur_4097}), Some("nextCursor")).is_err()
+        );
+
+        // 2048 2-byte UTF-8 chars == 4096 bytes -> accepted
+        let utf8_4096 = "é".repeat(2048);
+        assert_eq!(utf8_4096.len(), 4096);
+        assert_eq!(
+            extract_candidate_cursor(&json!({"nextCursor": utf8_4096}), Some("nextCursor"))
+                .unwrap(),
+            Some(utf8_4096)
+        );
+
+        // 2049 2-byte UTF-8 chars == 4098 bytes (< 4096 chars, > 4096 bytes) -> rejected
+        let utf8_4098 = "é".repeat(2049);
+        assert_eq!(utf8_4098.chars().count(), 2049);
+        assert_eq!(utf8_4098.len(), 4098);
+        assert!(
+            extract_candidate_cursor(&json!({"nextCursor": utf8_4098}), Some("nextCursor"))
+                .is_err()
+        );
+
+        // 1025 4-byte emoji == 4100 bytes (< 4096 UTF-16 code units, > 4096 UTF-8 bytes) -> rejected
+        let emoji_4100 = "🚀".repeat(1025);
+        assert_eq!(emoji_4100.len(), 4100);
+        assert!(
+            extract_candidate_cursor(&json!({"nextCursor": emoji_4100}), Some("nextCursor"))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn partition_batches_splits_by_both_count_and_byte_budget() {
-        let cursor = "c".repeat(512);
+        let cursor = "c".repeat(MAX_CURSOR_LEN);
         let base_envelope = serde_json::to_vec(&json!({
             "flowId": "flow_1234567890",
             "flowVersionId": "ver_1234567890",

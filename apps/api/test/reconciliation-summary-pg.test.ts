@@ -8,6 +8,7 @@ import {
   classifyPersistedStepProvenance,
   createApp,
   createStaticTokenAuthResolver,
+  signInternalOrgRequest,
   signInternalRequest,
   summarizeRunReconciliation,
 } from '../dist/index.js';
@@ -2613,6 +2614,464 @@ test('P1-13: loop and subflow child provenance safety across /internal/runs/:id/
     assert.equal(reconIds.has('run_p113_live_loop'), true);
     assert.equal(reconIds.has('run_p113_mixed_loop'), true);
     assert.equal(reconIds.has('run_p113_sim_loop'), false);
+  } finally {
+    await close();
+  }
+});
+
+test('V20-P1-04 + V20-P1-05 + V20-P1-03: SSE/REST loop parity, unattested composite discovery, and spoof rejection on Postgres 18', async t => {
+  const pools = await openIsolatedPools(t);
+  if (!pools) return;
+  const { pool, close } = pools;
+
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12);
+  const orgA = `v20_a_${suffix}`;
+  const flowLoopId = `flow_v20_loop_${suffix}`;
+  const verLoopId = `ver_v20_loop_${suffix}`;
+  const flowSubId = `flow_v20_sub_${suffix}`;
+  const verSubId = `ver_v20_sub_${suffix}`;
+  const internalSecret = 'test-internal-secret-v20';
+  const fixedNowSec = Math.floor(Date.UTC(2027, 4, 1, 10, 0, 0) / 1000);
+
+  const loopDef: Json = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v20-loop-parity',
+    title: 'V20 Loop Parity',
+    trigger: { id: 'on_order', type: 'webhook', provider: 'shopify' },
+    nodes: [
+      {
+        id: 'sync_each',
+        type: 'for_each',
+        items: { $expr: 'trigger.payload.items' },
+        body: {
+          nodes: [
+            { id: 'post_erp', type: 'http_request', method: 'POST', url: 'https://erp.example.test/sync' },
+          ],
+        },
+      },
+    ],
+    edges: [{ from: 'on_order', port: 'out', to: 'sync_each' }],
+  };
+
+  const subDef: Json = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v20-subflow-spoof',
+    title: 'V20 Subflow Spoof Guard',
+    trigger: { id: 'on_order', type: 'webhook', provider: 'shopify' },
+    nodes: [
+      {
+        id: 'invoke_child',
+        type: 'subflow',
+        definition: {
+          nodes: [
+            { id: 'child_write', type: 'http_request', method: 'POST', url: 'https://erp.example.test/write' },
+            { id: 'shape', type: 'transform' },
+          ],
+        },
+      },
+    ],
+    edges: [{ from: 'on_order', port: 'out', to: 'invoke_child' }],
+  };
+
+  const parseSseEvents = (rawText: string): Array<{ event: string; data: unknown }> => {
+    const out: Array<{ event: string; data: unknown }> = [];
+    for (const block of rawText.split(/\r?\n\r?\n/)) {
+      let event = 'message';
+      const dataLines: string[] = [];
+      for (const line of block.split(/\r?\n/)) {
+        if (!line || line.startsWith(':')) continue;
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+      }
+      if (dataLines.length > 0) {
+        out.push({ event, data: JSON.parse(dataLines.join('\n')) });
+      }
+    }
+    return out;
+  };
+
+  try {
+    await withOrgTx(pool, orgA, async client => {
+      await client.query(
+        `INSERT INTO fl_flows (id, org_id, slug, title, status)
+         VALUES ($1, $2, 'v20-loop-parity', 'V20 Loop Parity', 'active'),
+                ($3, $2, 'v20-subflow-spoof', 'V20 Subflow Spoof Guard', 'active')`,
+        [flowLoopId, orgA, flowSubId],
+      );
+      await client.query(
+        `INSERT INTO fl_flow_versions (id, org_id, flow_id, version_num, definition_json, content_sha256, published_by)
+         VALUES ($1, $2, $3, 1, $4, 'sha_v20_loop', 'tester'),
+                ($5, $2, $6, 1, $7, 'sha_v20_sub', 'tester')`,
+        [verLoopId, orgA, flowLoopId, JSON.stringify(loopDef), verSubId, flowSubId, JSON.stringify(subDef)],
+      );
+
+      const runs: Array<[string, string, string, string, number]> = [
+        ['run_v20_sim', flowLoopId, verLoopId, 'succeeded', 10],
+        ['run_v20_unattested', flowLoopId, verLoopId, 'succeeded', 11],
+        ['run_v20_mixed', flowLoopId, verLoopId, 'succeeded', 12],
+        ['run_v20_live_stream', flowLoopId, verLoopId, 'running', 13],
+        ['run_v20_spoof_sub', flowSubId, verSubId, 'succeeded', 14],
+      ];
+      for (const [id, fid, vid, status, sec] of runs) {
+        const ts = new Date(Date.UTC(2027, 4, 1, 10, 0, sec));
+        await client.query(
+          `INSERT INTO fl_runs (id, org_id, flow_id, flow_version_id, workflow_id, run_id, status, started_at, finished_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [id, orgA, fid, vid, `wf_${id}`, `temporal_${id}`, status, ts, status === 'running' ? null : ts],
+        );
+      }
+    });
+
+    const app = createApp({
+      pool,
+      authResolver: createStaticTokenAuthResolver({
+        orgA: { orgId: orgA, actorId: 'op_v20', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      ledgerWebhookResolver: () => null,
+      internalAuthSecret: internalSecret,
+      nowSec: () => fixedNowSec,
+      ssePollIntervalMs: 25,
+      sseMaxDurationMs: 5000,
+      workflowStarter: {
+        async startWorkflow() {
+          throw new Error('unused');
+        },
+        async signalDecision() {
+          throw new Error('unused');
+        },
+      },
+    });
+
+    const postStep = async (runId: string, body: Json) => {
+      const path = `/internal/runs/${runId}/steps`;
+      const raw = JSON.stringify({ org_id: orgA, run_id: runId, ...body });
+      const res = await app.request(path, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-archway-org-id': orgA,
+          'x-archway-internal-signature': signInternalRequest('POST', path, raw, internalSecret, fixedNowSec),
+        },
+        body: raw,
+      });
+      assert.equal(res.status, 200, `POST ${path} failed: ${await res.clone().text()}`);
+      return (await res.json()) as Json;
+    };
+
+    // Seed terminal runs: simulated-children, unattested-children (ONLY trigger + for_each, NO simulated sibling, NO failed step!), and mixed-children.
+    await postStep('run_v20_sim', {
+      node_id: 'on_order',
+      status: 'succeeded',
+      run_status: 'running',
+      output_json: { items: [1, 2] },
+    });
+    await postStep('run_v20_sim', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ ok: true }, { ok: true }],
+      child_provenance: { simulated_count: 2, live_count: 0, unattested_count: 0 },
+    });
+
+    await postStep('run_v20_unattested', {
+      node_id: 'on_order',
+      status: 'succeeded',
+      run_status: 'running',
+      output_json: { items: [1] },
+    });
+    await postStep('run_v20_unattested', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ ok: true }],
+      // NO child_provenance sidecar!
+    });
+
+    await postStep('run_v20_mixed', {
+      node_id: 'on_order',
+      status: 'succeeded',
+      run_status: 'running',
+      output_json: { items: [1, 2] },
+    });
+    await postStep('run_v20_mixed', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ ok: true }, { ok: true }],
+      child_provenance: { simulated_count: 1, live_count: 1, unattested_count: 0 },
+    });
+
+    // V20-P1-03 + V20-P1-05: completed subflow with NO sidecar whose business output tries to spoof childProvenance.
+    await postStep('run_v20_spoof_sub', {
+      node_id: 'on_order',
+      status: 'succeeded',
+      run_status: 'running',
+      output_json: { id: 'ord_1' },
+    });
+    await postStep('run_v20_spoof_sub', {
+      node_id: 'invoke_child',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { childProvenance: { simulatedCount: 1, liveCount: 0, unattestedCount: 0 } },
+    });
+
+    // V20-P1-04: Assert REST /steps and SSE snapshot produce IDENTICAL provenance & child_provenance across all 3 loop runs!
+    for (const [runId, expectedProv, expectedSim, expectedChildProv] of [
+      ['run_v20_sim', 'simulated', true, { simulated_count: 2, live_count: 0, unattested_count: 0 }],
+      ['run_v20_unattested', 'unattested', undefined, undefined],
+      ['run_v20_mixed', 'live', false, { simulated_count: 1, live_count: 1, unattested_count: 0 }],
+    ] as const) {
+      const restBody = (await (await app.request(`/v1/runs/${runId}/steps`, {
+        headers: { authorization: 'Bearer orgA' },
+      })).json()) as { steps: Json[] };
+      const sseRes = await app.request(`/v1/runs/${runId}/stream`, {
+        headers: { authorization: 'Bearer orgA' },
+      });
+      assert.equal(sseRes.status, 200);
+      const sseEvents = parseSseEvents(await sseRes.text());
+      const snapshot = sseEvents.find(ev => ev.event === 'snapshot')?.data as { steps: Json[] };
+      assert.ok(snapshot, `missing SSE snapshot for ${runId}`);
+
+      const restLoop = restBody.steps.find(s => s.node_id === 'sync_each')!;
+      const sseLoop = snapshot.steps.find(s => s.node_id === 'sync_each')!;
+      assert.equal(restLoop.provenance, expectedProv, `REST provenance for ${runId}`);
+      assert.equal(sseLoop.provenance, expectedProv, `SSE provenance for ${runId}`);
+      assert.equal(restLoop.simulated, expectedSim, `REST simulated for ${runId}`);
+      assert.equal(sseLoop.simulated, expectedSim, `SSE simulated for ${runId}`);
+      assert.deepEqual(restLoop.child_provenance, expectedChildProv, `REST child_provenance for ${runId}`);
+      assert.deepEqual(sseLoop.child_provenance, expectedChildProv, `SSE child_provenance for ${runId}`);
+    }
+
+    // V20-P1-04 (live incremental SSE update): stream opens while running, then loop completes with simulated-only provenance!
+    await postStep('run_v20_live_stream', {
+      node_id: 'on_order',
+      status: 'succeeded',
+      run_status: 'running',
+      output_json: { items: [1, 2] },
+    });
+    const liveSseRes = await app.request('/v1/runs/run_v20_live_stream/stream', {
+      headers: { authorization: 'Bearer orgA' },
+    });
+    assert.equal(liveSseRes.status, 200);
+    const liveTextPromise = liveSseRes.text();
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await postStep('run_v20_live_stream', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ ok: true }, { ok: true }],
+      child_provenance: { simulated_count: 1, live_count: 1, unattested_count: 0 },
+    });
+    const liveEvents = parseSseEvents(await liveTextPromise);
+    const liveStepEvents = liveEvents
+      .filter(ev => ev.event === 'step')
+      .map(ev => ev.data as Json)
+      .filter(s => s.node_id === 'sync_each');
+    assert.ok(liveStepEvents.length >= 1, 'SSE must emit incremental step update for sync_each');
+    const incrementalLoop = liveStepEvents.at(-1)!;
+    const restLiveSteps = ((await (await app.request('/v1/runs/run_v20_live_stream/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    const restLiveLoop = restLiveSteps.find(s => s.node_id === 'sync_each')!;
+    assert.equal(incrementalLoop.provenance, restLiveLoop.provenance);
+    assert.equal(incrementalLoop.simulated, restLiveLoop.simulated);
+    assert.deepEqual(incrementalLoop.child_provenance, restLiveLoop.child_provenance);
+    assert.deepEqual(incrementalLoop.child_provenance, { simulated_count: 1, live_count: 1, unattested_count: 0 });
+
+    // V20-P1-05: Reconciliation discovery MUST surface the successful unattested loop run (NO simulated sibling, NO failed step)
+    // AND the spoofed-output subflow run with `unknown_provenance_run`!
+    const reconAll = (await (await app.request('/v1/runs/reconciliation', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[] };
+    const reconById = new Map(reconAll.runs.map(r => [String(r.id), r]));
+
+    const discoveredUnattested = reconById.get('run_v20_unattested');
+    assert.ok(discoveredUnattested, 'reconciliation discovery must include successful unattested for_each run');
+    assert.equal(discoveredUnattested!.provenance_mode, 'unknown');
+    assert.equal(
+      ((discoveredUnattested!.reconciliation_summary as Json).unresolved_items as Json[]).some(
+        i => i.category === 'unknown_provenance_run' && i.node_id === 'sync_each',
+      ),
+      true,
+    );
+
+    const discoveredSpoof = reconById.get('run_v20_spoof_sub');
+    assert.ok(discoveredSpoof, 'reconciliation discovery must include unattested subflow even with spoofed childProvenance output');
+    assert.equal(discoveredSpoof!.provenance_mode, 'unknown');
+    assert.equal(
+      ((discoveredSpoof!.reconciliation_summary as Json).unresolved_items as Json[]).some(
+        i => i.category === 'unknown_provenance_run' && i.node_id === 'invoke_child',
+      ),
+      true,
+    );
+    assert.equal(reconById.has('run_v20_sim'), false, 'fully simulated loop must remain excluded from attention queue');
+  } finally {
+    await close();
+  }
+});
+
+test('V20-P1-10: poll cursor API endpoints enforce unified 4096 UTF-8 byte limit (including multibyte UTF-8)', async t => {
+  const pools = await openIsolatedPools(t);
+  if (!pools) return;
+  const { pool, close } = pools;
+
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12);
+  const orgA = `v20_poll_${suffix}`;
+  const flowId = `flow_v20_poll_${suffix}`;
+  const verId = `ver_v20_poll_${suffix}`;
+  const subId = `sub_v20_poll_${suffix}`;
+  const internalSecret = 'test-internal-secret-v20-poll';
+  const fixedNowSec = Math.floor(Date.UTC(2027, 4, 2, 10, 0, 0) / 1000);
+
+  const pollDef: Json = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v20-poll-cursor',
+    title: 'V20 Poll Cursor Contract',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: {
+      id: 'poll_orders',
+      type: 'poll',
+      intervalSec: 60,
+      itemsPath: 'items',
+      dedupeKeyPath: 'id',
+      cursorPath: 'nextCursor',
+      source: {
+        kind: 'http_request',
+        method: 'GET',
+        url: 'https://api.example.test/orders',
+        cursorQueryParam: 'cursor',
+      },
+    },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'poll_orders', port: 'out', to: 'done' }],
+  };
+
+  try {
+    await withOrgTx(pool, orgA, async client => {
+      await client.query(
+        `INSERT INTO fl_flows (id, org_id, slug, title, status, active_version_id)
+         VALUES ($1, $2, 'v20-poll-cursor', 'V20 Poll Cursor Contract', 'active', NULL)`,
+        [flowId, orgA],
+      );
+      await client.query(
+        `INSERT INTO fl_flow_versions (id, org_id, flow_id, version_num, definition_json, content_sha256, published_by)
+         VALUES ($1, $2, $3, 1, $4, 'sha_v20_poll', 'tester')`,
+        [verId, orgA, flowId, JSON.stringify(pollDef)],
+      );
+      await client.query(
+        `UPDATE fl_flows SET active_version_id = $1 WHERE id = $2`,
+        [verId, flowId],
+      );
+      await client.query(
+        `INSERT INTO fl_trigger_subscriptions (id, org_id, flow_id, flow_version_id, trigger_kind, enabled)
+         VALUES ($1, $2, $3, $4, 'poll', TRUE)`,
+        [subId, orgA, flowId, verId],
+      );
+    });
+
+    const app = createApp({
+      pool,
+      authResolver: createStaticTokenAuthResolver({
+        orgA: { orgId: orgA, actorId: 'op_poll', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      ledgerWebhookResolver: () => null,
+      internalAuthSecret: internalSecret,
+      nowSec: () => fixedNowSec,
+      workflowStarter: {
+        async startWorkflow() {
+          return { workflowId: 'wf_poll', runId: 'run_poll' };
+        },
+        async signalDecision() {
+          throw new Error('unused');
+        },
+      },
+    });
+
+    const postPublicPoll = (payload: Json) =>
+      app.request('/v1/triggers/poll/v20-poll-cursor', {
+        method: 'POST',
+        headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+    const postInternalPoll = (payload: Json) => {
+      const path = `/internal/triggers/poll/${orgA}/v20-poll-cursor`;
+      const raw = JSON.stringify(payload);
+      return app.request(path, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-archway-org-id': orgA,
+          'x-archway-internal-signature': signInternalOrgRequest('POST', path, raw, internalSecret, orgA, fixedNowSec),
+        },
+        body: raw,
+      });
+    };
+
+    const ascii513 = 'a'.repeat(513);
+    const ascii4096 = 'b'.repeat(4096);
+    const ascii4097 = 'c'.repeat(4097);
+    const utf8Exact4096 = 'é'.repeat(2048); // 2048 JS chars, 4096 UTF-8 bytes
+    const utf8Over4098 = 'é'.repeat(2049);  // 2049 JS chars (< 4096!), 4098 UTF-8 bytes
+    const emojiOver4100 = '🚀'.repeat(1025); // 2050 JS UTF-16 code units (< 4096!), 4100 UTF-8 bytes
+
+    assert.equal(Buffer.byteLength(utf8Exact4096, 'utf8'), 4096);
+    assert.equal(Buffer.byteLength(utf8Over4098, 'utf8'), 4098);
+    assert.ok(utf8Over4098.length < 4096);
+    assert.equal(Buffer.byteLength(emojiOver4100, 'utf8'), 4100);
+    assert.ok(emojiOver4100.length < 4096);
+
+    // 1. Public endpoint cursorOverride + nextCursor
+    let res = await postPublicPoll({ cursorOverride: ascii513 });
+    assert.equal(res.status, 202, '513-byte ASCII cursorOverride must be accepted');
+    let body = (await res.json()) as Json;
+    assert.equal(body.cursor, ascii513);
+    let rev = Number(body.revision);
+
+    res = await postPublicPoll({ cursorOverride: ascii4096 });
+    assert.equal(res.status, 202, '4096-byte ASCII cursorOverride must be accepted');
+    body = (await res.json()) as Json;
+    assert.equal(body.cursor, ascii4096);
+    rev = Number(body.revision);
+
+    res = await postPublicPoll({ cursorOverride: ascii4097 });
+    assert.equal(res.status, 400, '4097-byte ASCII cursorOverride must be rejected');
+
+    res = await postPublicPoll({ cursorOverride: utf8Exact4096 });
+    assert.equal(res.status, 202, '4096-byte multibyte UTF-8 cursorOverride must be accepted');
+    body = (await res.json()) as Json;
+    assert.equal(body.cursor, utf8Exact4096);
+    rev = Number(body.revision);
+
+    res = await postPublicPoll({ cursorOverride: utf8Over4098 });
+    assert.equal(res.status, 400, '4098-byte multibyte UTF-8 cursorOverride (<4096 chars) must be rejected');
+
+    res = await postPublicPoll({ cursorOverride: emojiOver4100 });
+    assert.equal(res.status, 400, '4100-byte emoji UTF-8 cursorOverride (<4096 code units) must be rejected');
+
+    // 2. Internal worker poll batch admission endpoint
+    res = await postInternalPoll({ flowId, flowVersionId: verId, expectedRevision: rev, items: [], nextCursor: ascii513 });
+    assert.equal(res.status, 202, '513-byte ASCII internal nextCursor must be accepted');
+    rev = Number(((await res.json()) as Json).revision);
+
+    res = await postInternalPoll({ flowId, flowVersionId: verId, expectedRevision: rev, items: [], nextCursor: ascii4096 });
+    assert.equal(res.status, 202, '4096-byte ASCII internal nextCursor must be accepted');
+    rev = Number(((await res.json()) as Json).revision);
+
+    res = await postInternalPoll({ flowId, flowVersionId: verId, expectedRevision: rev, items: [], nextCursor: ascii4097 });
+    assert.equal(res.status, 400, '4097-byte ASCII internal nextCursor must be rejected');
+
+    res = await postInternalPoll({ flowId, flowVersionId: verId, expectedRevision: rev, items: [], nextCursor: utf8Exact4096 });
+    assert.equal(res.status, 202, '4096-byte multibyte UTF-8 internal nextCursor must be accepted');
+    rev = Number(((await res.json()) as Json).revision);
+
+    res = await postInternalPoll({ flowId, flowVersionId: verId, expectedRevision: rev, items: [], nextCursor: utf8Over4098 });
+    assert.equal(res.status, 400, '4098-byte multibyte UTF-8 internal nextCursor must be rejected');
+
+    res = await postInternalPoll({ flowId, flowVersionId: verId, expectedRevision: rev, items: [], nextCursor: emojiOver4100 });
+    assert.equal(res.status, 400, '4100-byte emoji UTF-8 internal nextCursor must be rejected');
   } finally {
     await close();
   }

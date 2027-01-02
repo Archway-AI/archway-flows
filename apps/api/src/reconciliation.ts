@@ -36,29 +36,6 @@ export function parseStepChildProvenance(value: unknown): StepChildProvenance | 
   return { simulatedCount, liveCount, unattestedCount };
 }
 
-export function extractOutputChildProvenance(value: unknown): StepChildProvenance | null {
-  if (!object(value)) return null;
-  const direct =
-    parseStepChildProvenance(value.$childProvenance) ??
-    parseStepChildProvenance(value._child_provenance) ??
-    parseStepChildProvenance(value.child_provenance) ??
-    parseStepChildProvenance(value.childProvenance);
-  if (direct) return direct;
-  if (object(value._meta)) {
-    const fromUnderscoreMeta =
-      parseStepChildProvenance(value._meta.childProvenance) ??
-      parseStepChildProvenance(value._meta.child_provenance);
-    if (fromUnderscoreMeta) return fromUnderscoreMeta;
-  }
-  if (object(value.meta)) {
-    const fromMeta =
-      parseStepChildProvenance(value.meta.childProvenance) ??
-      parseStepChildProvenance(value.meta.child_provenance);
-    if (fromMeta) return fromMeta;
-  }
-  return null;
-}
-
 export function extractStepChildProvenanceMap(value: unknown): Map<string, StepChildProvenance> {
   const out = new Map<string, StepChildProvenance>();
   if (!object(value)) return out;
@@ -69,19 +46,6 @@ export function extractStepChildProvenanceMap(value: unknown): Map<string, StepC
     if (parsed) out.set(stepId, parsed);
   }
   return out;
-}
-
-export function outputChildProvenanceSql(column = 'output_json'): string {
-  return `CASE WHEN jsonb_typeof(${column}) = 'object' THEN COALESCE(
-    ${column}->'$childProvenance',
-    ${column}->'_child_provenance',
-    ${column}->'child_provenance',
-    ${column}->'childProvenance',
-    ${column}->'_meta'->'childProvenance',
-    ${column}->'_meta'->'child_provenance',
-    ${column}->'meta'->'childProvenance',
-    ${column}->'meta'->'child_provenance'
-  ) ELSE NULL::jsonb END`;
 }
 
 function isSimulatedRuntimeMode(value: unknown): boolean {
@@ -210,6 +174,9 @@ export function classifyPersistedStepProvenance(
     if (NON_EXECUTED_EXTERNAL_STEP_STATUSES.has(input.status)) return 'internal';
     const child = input.childProvenance ?? null;
     if (!child) return 'unattested';
+    if (child.simulatedCount === 0 && child.liveCount === 0 && child.unattestedCount === 0) {
+      return 'internal';
+    }
     if (child.liveCount === 0 && child.unattestedCount === 0 && child.simulatedCount > 0) {
       return 'simulated';
     }
@@ -316,9 +283,7 @@ export function normalizeStepRow(
   const childProvenance =
     options?.childProvenance !== undefined
       ? options.childProvenance
-      : parseStepChildProvenance(row.output_child_provenance) ??
-        parseStepChildProvenance(row.child_provenance ?? row.childProvenance) ??
-        extractOutputChildProvenance(clean.output_json);
+      : parseStepChildProvenance(row.child_provenance ?? row.childProvenance);
   const provenance = classifyPersistedStepProvenance({
     status,
     isInternalOnly: options?.isInternalOnly === true,
@@ -737,31 +702,61 @@ export function collectDefinitionGraphFacts(definition: unknown): DefinitionGrap
     });
   }
 
-  const recordEdges = (rawEdges: unknown) => {
-    if (!Array.isArray(rawEdges)) return;
-    for (const rawEdge of rawEdges) {
-      if (!object(rawEdge)) continue;
-      if (rawEdge.port !== 'error') continue;
-      if (typeof rawEdge.from !== 'string' || typeof rawEdge.to !== 'string' || !rawEdge.from || !rawEdge.to) continue;
-      let targets = errorEdgesByFrom.get(rawEdge.from);
-      if (!targets) {
-        targets = new Set<string>();
-        errorEdgesByFrom.set(rawEdge.from, targets);
-      }
-      targets.add(rawEdge.to);
-    }
-  };
-
   const isDirectExternal = (nodeType: string, tool: string | null): boolean =>
     (nodeType !== 'subflow' && RECONCILIATION_EXTERNAL_STEP_TYPES.has(nodeType)) || tool !== null;
 
-  const visitGraph = (
+  const extractNodeTool = (rawNode: ObjectValue): string | null =>
+    typeof rawNode.tool === 'string' && rawNode.tool.trim().length > 0 ? rawNode.tool.trim() : null;
+
+  const indexLevelEdges = (
+    rawEdges: unknown,
+    recordErrorEdges: boolean,
+  ): {
+    readonly outgoing: Map<string, Set<string>>;
+    readonly itemTargets: Map<string, Set<string>>;
+  } => {
+    const outgoing = new Map<string, Set<string>>();
+    const itemTargets = new Map<string, Set<string>>();
+    if (!Array.isArray(rawEdges)) return { outgoing, itemTargets };
+    for (const rawEdge of rawEdges) {
+      if (!object(rawEdge)) continue;
+      if (typeof rawEdge.from !== 'string' || typeof rawEdge.to !== 'string' || !rawEdge.from || !rawEdge.to) {
+        continue;
+      }
+      if (recordErrorEdges && rawEdge.port === 'error') {
+        let targets = errorEdgesByFrom.get(rawEdge.from);
+        if (!targets) {
+          targets = new Set<string>();
+          errorEdgesByFrom.set(rawEdge.from, targets);
+        }
+        targets.add(rawEdge.to);
+      }
+      let next = outgoing.get(rawEdge.from);
+      if (!next) {
+        next = new Set<string>();
+        outgoing.set(rawEdge.from, next);
+      }
+      next.add(rawEdge.to);
+      if (rawEdge.port === 'item') {
+        let targets = itemTargets.get(rawEdge.from);
+        if (!targets) {
+          targets = new Set<string>();
+          itemTargets.set(rawEdge.from, targets);
+        }
+        targets.add(rawEdge.to);
+      }
+    }
+    return { outgoing, itemTargets };
+  };
+
+  // Pure recursive descendant analysis for nested `for_each.body` / `subflow.definition` graphs.
+  // NEVER mutates parent-scope `nodesById`, `errorEdgesByFrom`, or `externalCapableCompositeNodeIds`,
+  // so nested child node IDs can never shadow or overwrite top-level parent nodes.
+  const hasNestedExternalCapableNodes = (
     rawNodes: unknown,
     rawEdges: unknown,
-    insideForEach: boolean,
     depth: number,
   ): boolean => {
-    recordEdges(rawEdges);
     if (depth > 16) return true;
     if (!Array.isArray(rawNodes)) return false;
 
@@ -770,71 +765,28 @@ export function collectDefinitionGraphFacts(definition: unknown): DefinitionGrap
       if (!object(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id) continue;
       if (!levelNodes.has(rawNode.id)) levelNodes.set(rawNode.id, rawNode);
     }
+    const { outgoing, itemTargets } = indexLevelEdges(rawEdges, false);
+    const cache = new Map<string, boolean>();
+    const active = new Set<string>();
 
-    const levelOutgoing = new Map<string, Set<string>>();
-    const levelItemTargets = new Map<string, Set<string>>();
-    if (Array.isArray(rawEdges)) {
-      for (const rawEdge of rawEdges) {
-        if (!object(rawEdge)) continue;
-        if (typeof rawEdge.from !== 'string' || typeof rawEdge.to !== 'string' || !rawEdge.from || !rawEdge.to) {
-          continue;
-        }
-        let outgoing = levelOutgoing.get(rawEdge.from);
-        if (!outgoing) {
-          outgoing = new Set<string>();
-          levelOutgoing.set(rawEdge.from, outgoing);
-        }
-        outgoing.add(rawEdge.to);
-        if (rawEdge.port === 'item') {
-          let targets = levelItemTargets.get(rawEdge.from);
-          if (!targets) {
-            targets = new Set<string>();
-            levelItemTargets.set(rawEdge.from, targets);
-          }
-          targets.add(rawEdge.to);
-        }
-      }
-    }
-
-    const nodeExternalCache = new Map<string, boolean>();
-    const activeNodes = new Set<string>();
-
-    const evaluateNode = (rawNode: ObjectValue, currentInsideForEach: boolean): boolean => {
+    const evaluateNested = (rawNode: ObjectValue): boolean => {
       const nodeId = String(rawNode.id);
+      if (cache.has(nodeId)) return cache.get(nodeId)!;
+      if (active.has(nodeId)) return false;
+      active.add(nodeId);
+
       const nodeType = typeof rawNode.type === 'string' ? rawNode.type : '';
-      const tool =
-        typeof rawNode.tool === 'string' && rawNode.tool.trim().length > 0
-          ? rawNode.tool.trim()
-          : null;
-      const existing = nodesById.get(nodeId);
-      if (!existing) {
-        nodesById.set(nodeId, {
-          type: nodeType,
-          tool,
-          onError: rawNode.onError,
-          insideForEach: currentInsideForEach,
-        });
-      } else if (currentInsideForEach && !existing.insideForEach) {
-        existing.insideForEach = true;
-      }
-
-      if (nodeExternalCache.has(nodeId)) {
-        return nodeExternalCache.get(nodeId)!;
-      }
-      if (activeNodes.has(nodeId)) {
-        return false;
-      }
-      activeNodes.add(nodeId);
-
+      const tool = extractNodeTool(rawNode);
       let externalCapable = false;
+
       if (nodeType === 'for_each') {
         let bodyHasExternal = false;
         if (object(rawNode.body)) {
-          bodyHasExternal = visitGraph(rawNode.body.nodes, rawNode.body.edges, true, depth + 1);
+          bodyHasExternal = hasNestedExternalCapableNodes(rawNode.body.nodes, rawNode.body.edges, depth + 1);
         } else if (Array.isArray(rawNode.body)) {
-          bodyHasExternal = visitGraph(rawNode.body, undefined, true, depth + 1);
+          bodyHasExternal = hasNestedExternalCapableNodes(rawNode.body, undefined, depth + 1);
         } else {
-          const seeds = levelItemTargets.get(nodeId);
+          const seeds = itemTargets.get(nodeId);
           if (seeds && seeds.size > 0) {
             const visited = new Set<string>();
             const queue = [...seeds];
@@ -844,10 +796,112 @@ export function collectDefinitionGraphFacts(definition: unknown): DefinitionGrap
               const targetNode = levelNodes.get(targetId);
               if (!targetNode) continue;
               visited.add(targetId);
-              if (evaluateNode(targetNode, true)) {
+              if (evaluateNested(targetNode)) bodyHasExternal = true;
+              const nextTargets = outgoing.get(targetId);
+              if (nextTargets) {
+                for (const nextId of nextTargets) {
+                  if (!visited.has(nextId)) queue.push(nextId);
+                }
+              }
+            }
+          }
+        }
+        externalCapable = bodyHasExternal || tool !== null;
+      } else if (nodeType === 'subflow') {
+        const inlineDef =
+          object(rawNode.definition) && Array.isArray(rawNode.definition.nodes)
+            ? rawNode.definition
+            : object(rawNode.subflow) && Array.isArray(rawNode.subflow.nodes)
+              ? rawNode.subflow
+              : null;
+        if (inlineDef !== null) {
+          const subflowHasExternal = hasNestedExternalCapableNodes(
+            inlineDef.nodes,
+            inlineDef.edges,
+            depth + 1,
+          );
+          externalCapable = subflowHasExternal || tool !== null;
+        } else {
+          externalCapable = true;
+        }
+      } else {
+        externalCapable = isDirectExternal(nodeType, tool);
+      }
+
+      active.delete(nodeId);
+      cache.set(nodeId, externalCapable);
+      return externalCapable;
+    };
+
+    let anyExternal = false;
+    for (const rawNode of levelNodes.values()) {
+      if (evaluateNested(rawNode)) anyExternal = true;
+    }
+    return anyExternal;
+  };
+
+  // Top-level (parent execution scope) indexing and composite capability evaluation.
+  const { outgoing: topOutgoing, itemTargets: topItemTargets } = indexLevelEdges(definition.edges, true);
+  if (Array.isArray(definition.nodes)) {
+    const topLevelNodes = new Map<string, ObjectValue>();
+    for (const rawNode of definition.nodes) {
+      if (!object(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id) continue;
+      if (!topLevelNodes.has(rawNode.id)) {
+        topLevelNodes.set(rawNode.id, rawNode);
+        const nodeType = typeof rawNode.type === 'string' ? rawNode.type : '';
+        if (!nodesById.has(rawNode.id)) {
+          nodesById.set(rawNode.id, {
+            type: nodeType,
+            tool: extractNodeTool(rawNode),
+            onError: rawNode.onError,
+            insideForEach: false,
+          });
+        }
+      }
+    }
+
+    const topExternalCache = new Map<string, boolean>();
+    const topActive = new Set<string>();
+
+    const evaluateTopLevelNode = (rawNode: ObjectValue, markInsideForEach: boolean): boolean => {
+      const nodeId = String(rawNode.id);
+      if (markInsideForEach) {
+        const fact = nodesById.get(nodeId);
+        if (fact) fact.insideForEach = true;
+      }
+      if (topExternalCache.has(nodeId)) {
+        return topExternalCache.get(nodeId)!;
+      }
+      if (topActive.has(nodeId)) {
+        return false;
+      }
+      topActive.add(nodeId);
+
+      const nodeType = typeof rawNode.type === 'string' ? rawNode.type : '';
+      const tool = extractNodeTool(rawNode);
+      let externalCapable = false;
+
+      if (nodeType === 'for_each') {
+        let bodyHasExternal = false;
+        if (object(rawNode.body)) {
+          bodyHasExternal = hasNestedExternalCapableNodes(rawNode.body.nodes, rawNode.body.edges, 1);
+        } else if (Array.isArray(rawNode.body)) {
+          bodyHasExternal = hasNestedExternalCapableNodes(rawNode.body, undefined, 1);
+        } else {
+          const seeds = topItemTargets.get(nodeId);
+          if (seeds && seeds.size > 0) {
+            const visited = new Set<string>();
+            const queue = [...seeds];
+            while (queue.length > 0) {
+              const targetId = queue.shift()!;
+              if (targetId === nodeId || visited.has(targetId)) continue;
+              const targetNode = topLevelNodes.get(targetId);
+              if (!targetNode) continue;
+              visited.add(targetId);
+              if (evaluateTopLevelNode(targetNode, true)) {
                 bodyHasExternal = true;
               }
-              const nextTargets = levelOutgoing.get(targetId);
+              const nextTargets = topOutgoing.get(targetId);
               if (nextTargets) {
                 for (const nextId of nextTargets) {
                   if (!visited.has(nextId)) queue.push(nextId);
@@ -868,11 +922,10 @@ export function collectDefinitionGraphFacts(definition: unknown): DefinitionGrap
               ? rawNode.subflow
               : null;
         if (inlineDef !== null) {
-          const subflowHasExternal = visitGraph(
+          const subflowHasExternal = hasNestedExternalCapableNodes(
             inlineDef.nodes,
             inlineDef.edges,
-            currentInsideForEach,
-            depth + 1,
+            1,
           );
           if (subflowHasExternal) {
             externalCapableCompositeNodeIds.add(nodeId);
@@ -884,35 +937,18 @@ export function collectDefinitionGraphFacts(definition: unknown): DefinitionGrap
           externalCapable = true;
         }
       } else {
-        if (object(rawNode.body)) {
-          visitGraph(rawNode.body.nodes, rawNode.body.edges, currentInsideForEach, depth + 1);
-        } else if (Array.isArray(rawNode.body)) {
-          visitGraph(rawNode.body, undefined, currentInsideForEach, depth + 1);
-        }
-        if (object(rawNode.subflow)) {
-          visitGraph(rawNode.subflow.nodes, rawNode.subflow.edges, currentInsideForEach, depth + 1);
-        }
-        if (object(rawNode.definition) && Array.isArray(rawNode.definition.nodes)) {
-          visitGraph(rawNode.definition.nodes, rawNode.definition.edges, currentInsideForEach, depth + 1);
-        }
         externalCapable = isDirectExternal(nodeType, tool);
       }
 
-      activeNodes.delete(nodeId);
-      nodeExternalCache.set(nodeId, externalCapable);
+      topActive.delete(nodeId);
+      topExternalCache.set(nodeId, externalCapable);
       return externalCapable;
     };
 
-    let anyExternal = false;
-    for (const rawNode of levelNodes.values()) {
-      if (evaluateNode(rawNode, insideForEach)) {
-        anyExternal = true;
-      }
+    for (const rawNode of topLevelNodes.values()) {
+      evaluateTopLevelNode(rawNode, false);
     }
-    return anyExternal;
-  };
-
-  visitGraph(definition.nodes, definition.edges, false, 0);
+  }
   return { triggerId, nodesById, errorEdgesByFrom, externalCapableCompositeNodeIds };
 }
 
@@ -1300,9 +1336,7 @@ export function summarizeRunReconciliation(
     const childProvenance =
       (stepRowId.length > 0 ? stepChildProvenanceMap.get(stepRowId) : undefined) ??
       (!anyChildProvMatchedByRowId && nodeId.length > 0 ? stepChildProvenanceMap.get(nodeId) : undefined) ??
-      parseStepChildProvenance(step.out_child_provenance) ??
-      parseStepChildProvenance(step.child_provenance ?? step.childProvenance) ??
-      extractOutputChildProvenance(step.output_json ?? step.output);
+      null;
 
     const provenance = classifyPersistedStepProvenance({
       status,
