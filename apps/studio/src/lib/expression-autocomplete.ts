@@ -7,6 +7,11 @@ import {
 } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import type { ExtensionManifest, StudioEdge, StudioFlow, StudioNode } from './types';
+import {
+  allowedWebhookEnvelopeKeys,
+  normalizeExplicitProviderWebhookSample,
+  normalizedWebhookProvider,
+} from './webhook-envelope';
 
 export type ExpressionSuggestionSource = 'trigger' | 'step' | 'var' | 'loop' | 'fn';
 
@@ -875,48 +880,6 @@ function collectUpstreamScopeData(
   return { upstreamSteps, enclosingLoops, nodeById };
 }
 
-const WEBHOOK_ENVELOPE_MARKER_KEYS = new Set([
-  'payload',
-  'provider',
-  'eventType',
-  'deliveryId',
-  'shopDomain',
-  'apiVersion',
-  'triggeredAt',
-  'receivedAt',
-  'verified',
-]);
-
-const BASE_WEBHOOK_ENVELOPE_ROOT_KEYS = [
-  'provider',
-  'eventType',
-  'receivedAt',
-  'verified',
-  'payload',
-] as const;
-
-const SHOPIFY_WEBHOOK_ENVELOPE_ROOT_KEYS = [
-  'shopDomain',
-  'apiVersion',
-  'triggeredAt',
-] as const;
-
-function allowedWebhookEnvelopeRootKeys(
-  providerId: string,
-  supportsDeliveryId: boolean,
-): Set<string> {
-  const keys = new Set<string>(BASE_WEBHOOK_ENVELOPE_ROOT_KEYS);
-  if (supportsDeliveryId) keys.add('deliveryId');
-  if (providerId === 'shopify') {
-    for (const key of SHOPIFY_WEBHOOK_ENVELOPE_ROOT_KEYS) keys.add(key);
-  }
-  return keys;
-}
-
-function normalizedTriggerProvider(trigger: StudioNode): string {
-  return typeof trigger.provider === 'string' ? trigger.provider.trim().toLowerCase() : '';
-}
-
 function triggerEventMarkers(trigger: StudioNode): string[] {
   const markers: string[] = [];
   for (const field of ['eventType', 'eventName', 'topic', 'event']) {
@@ -932,14 +895,14 @@ function triggerEventMarkers(trigger: StudioNode): string[] {
 }
 
 function isShopifyCustomerTrigger(trigger: StudioNode): boolean {
-  const provider = normalizedTriggerProvider(trigger);
+  const provider = normalizedWebhookProvider(trigger);
   if (provider && provider !== 'shopify') return false;
   const markers = triggerEventMarkers(trigger);
   return markers.some(marker => marker.startsWith('customers/') || marker.startsWith('customer.') || marker.startsWith('customer_'));
 }
 
 function isShopifyProductTrigger(trigger: StudioNode): boolean {
-  const provider = normalizedTriggerProvider(trigger);
+  const provider = normalizedWebhookProvider(trigger);
   if (provider && provider !== 'shopify') return false;
   const markers = triggerEventMarkers(trigger);
   return markers.some(
@@ -952,7 +915,7 @@ function isShopifyProductTrigger(trigger: StudioNode): boolean {
 }
 
 function isShopifyOrderTrigger(trigger: StudioNode): boolean {
-  const provider = normalizedTriggerProvider(trigger);
+  const provider = normalizedWebhookProvider(trigger);
   if (provider && provider !== 'shopify') return false;
   const markers = triggerEventMarkers(trigger);
   if (markers.some(marker => marker.startsWith('orders/') || marker.startsWith('order.') || marker.startsWith('order_'))) {
@@ -1002,10 +965,12 @@ function resolveLoopSampleItems(
     let fromPin = false;
     if (lastExprRef) {
       if (lastExprRef === 'trigger') {
-        resolved = flow.pinData?.[flow.trigger.id];
+        const rawPinned = flow.pinData?.[flow.trigger.id];
+        resolved = rawPinned !== undefined ? normalizeExplicitProviderWebhookSample(flow.trigger, rawPinned) : undefined;
         fromPin = resolved !== undefined;
       } else if (lastExprRef.startsWith('trigger.')) {
-        const pinned = flow.pinData?.[flow.trigger.id];
+        const rawPinned = flow.pinData?.[flow.trigger.id];
+        const pinned = rawPinned !== undefined ? normalizeExplicitProviderWebhookSample(flow.trigger, rawPinned) : undefined;
         if (pinned !== undefined) {
           resolved = readNestedValue(pinned, lastExprRef.slice('trigger.'.length));
           fromPin = resolved !== undefined;
@@ -1182,62 +1147,36 @@ export function collectExpressionSuggestions(
   const triggerLabel = stepLabelOf(flow.trigger, true);
   const hasPinnedTrigger = Boolean(flow.pinData && Object.hasOwn(flow.pinData, flow.trigger.id));
   const rawPinnedTrigger = hasPinnedTrigger ? flow.pinData![flow.trigger.id] : undefined;
-  const providerId = normalizedTriggerProvider(flow.trigger);
-  const isExplicitWebhookProvider = flow.trigger.type === 'webhook' && providerId.length > 0;
+  const providerId = normalizedWebhookProvider(flow.trigger);
+  const isExplicitWebhookProvider = providerId.length > 0;
   const providerMeta = isExplicitWebhookProvider ? getWebhookProvider(providerId) : undefined;
   const webhookSourceLabel = providerMeta ? `${providerMeta.name} webhook` : triggerLabel;
 
-  let pinnedTrigger = rawPinnedTrigger;
-  let pinnedWebhookPayload: unknown = undefined;
+  const pinnedTrigger = hasPinnedTrigger
+    ? normalizeExplicitProviderWebhookSample(flow.trigger, rawPinnedTrigger)
+    : undefined;
+  const pinnedWebhookPayload =
+    isExplicitWebhookProvider && pinnedTrigger !== undefined
+      ? readNestedValue(pinnedTrigger, 'payload')
+      : undefined;
 
-  if (isExplicitWebhookProvider) {
-    const supportsDeliveryId = !providerMeta || providerMeta.supportsDeliveryId;
-    const allowedRootKeys = allowedWebhookEnvelopeRootKeys(providerId, supportsDeliveryId);
-    if (isPlainRecord(rawPinnedTrigger)) {
-      const hasEnvelopeMarker = Object.keys(rawPinnedTrigger).some(key => WEBHOOK_ENVELOPE_MARKER_KEYS.has(key));
-      if (hasEnvelopeMarker) {
-        const sanitizedEnvelope: Record<string, unknown> = {};
-        for (const [key, val] of Object.entries(rawPinnedTrigger)) {
-          if (allowedRootKeys.has(key)) sanitizedEnvelope[key] = val;
-        }
-        pinnedTrigger = sanitizedEnvelope;
-        pinnedWebhookPayload = readNestedValue(sanitizedEnvelope, 'payload');
-        if (hasPinnedTrigger) {
-          walkObjectValue(sanitizedEnvelope, 'trigger', {
-            source: 'trigger',
-            sourceLabel: webhookSourceLabel,
-            fromPinData: true,
-          });
-        }
-      } else {
-        pinnedTrigger = undefined;
-        pinnedWebhookPayload = rawPinnedTrigger;
-        if (hasPinnedTrigger) {
-          walkObjectValue(rawPinnedTrigger, 'trigger.payload', {
-            source: 'trigger',
-            sourceLabel: webhookSourceLabel,
-            fromPinData: true,
-          });
-        }
-      }
-    }
-  } else if (hasPinnedTrigger) {
+  if (hasPinnedTrigger) {
     walkObjectValue(pinnedTrigger, 'trigger', {
       source: 'trigger',
-      sourceLabel: triggerLabel,
+      sourceLabel: isExplicitWebhookProvider ? webhookSourceLabel : triggerLabel,
       fromPinData: true,
     });
   }
 
   if (flow.trigger.type === 'webhook') {
     if (isExplicitWebhookProvider) {
-      const supportsDeliveryId = !providerMeta || providerMeta.supportsDeliveryId;
+      const allowedRootKeys = allowedWebhookEnvelopeKeys(providerMeta ?? providerId);
       addFieldSpecs(
         [
           { relPath: 'provider', type: 'string', detail: 'Webhook provider' },
           { relPath: 'eventType', type: 'string', detail: 'Webhook event type' },
-          ...(supportsDeliveryId ? [{ relPath: 'deliveryId', type: 'string', detail: 'Delivery ID' }] : []),
-          ...(providerId === 'shopify'
+          ...(allowedRootKeys.has('deliveryId') ? [{ relPath: 'deliveryId', type: 'string', detail: 'Delivery ID' }] : []),
+          ...(allowedRootKeys.has('shopDomain')
             ? [{ relPath: 'shopDomain', type: 'string', detail: 'Shopify shop domain' }]
             : []),
           { relPath: 'receivedAt', type: 'string', detail: 'Receipt timestamp' },

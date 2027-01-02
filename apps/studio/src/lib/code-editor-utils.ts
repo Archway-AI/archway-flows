@@ -1,6 +1,7 @@
 import { evaluateKernelExpr, parseKernelExpr, type ParsedKernelExpr } from '@archwayai/flows-config';
 import { isCodeInputExpr } from './code-input-draft';
 import type { StudioFlow, StudioNode } from './types';
+import { normalizeExplicitProviderWebhookSample } from './webhook-envelope';
 
 export type CodeLanguage = 'javascript' | 'typescript';
 
@@ -1194,7 +1195,9 @@ function buildPinnedStepsForNode(
 function buildPreviewScope(flow: StudioFlow, graph: ExpandedFlowGraph, nodeId: string): PreviewScope {
   const pins = flow.pinData ?? {};
   const hasPinnedTrigger = Object.hasOwn(pins, flow.trigger.id);
-  const triggerValue = hasPinnedTrigger ? pins[flow.trigger.id] : undefined;
+  const triggerValue = hasPinnedTrigger
+    ? normalizeExplicitProviderWebhookSample(flow.trigger, pins[flow.trigger.id])
+    : undefined;
   const vars: Record<string, unknown> = {};
 
   const enclosingLoops = findEnclosingLoopsInGraph(flow, graph, nodeId);

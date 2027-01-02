@@ -738,4 +738,65 @@ describe('V22-P2-07 nested-loop Code preview preserves outer-to-inner loop conte
       value: 10,
     });
   });
+
+  it('normalizes explicit-provider webhook pins in Code preview so stripped root keys never leak into input bindings', () => {
+    const baseTrigger = {
+      id: 'start',
+      type: 'webhook' as const,
+      provider: 'stripe',
+      eventTypes: ['customer.subscription.deleted'],
+    };
+    const pollutedPin = {
+      shopDomain: 'leak.myshopify.com',
+      headers: { x: 1 },
+      provider: 'stripe',
+      eventType: 'customer.subscription.deleted',
+      payload: { data: { object: { id: 'sub_1' } } },
+    };
+
+    const makeFlow = (input: unknown): StudioFlow => ({
+      schema: 'archway.flows.definition.v1',
+      slug: 'stripe-code-preview-envelope',
+      title: 'Stripe code preview envelope',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: baseTrigger,
+      nodes: [
+        {
+          id: 'inspect',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input,
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'inspect' }],
+      pinData: { start: structuredClone(pollutedPin) },
+    });
+
+    expect(resolveCodePreviewInput(makeFlow({ $expr: 'trigger.payload.data.object.id' }), 'inspect')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.data.object.id',
+      value: 'sub_1',
+    });
+    expect(resolveCodePreviewInput(makeFlow({ $expr: 'trigger.shopDomain' }), 'inspect')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.shopDomain',
+      value: null,
+    });
+    expect(resolveCodePreviewInput(makeFlow({ $expr: 'trigger.headers' }), 'inspect')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.headers',
+      value: null,
+    });
+    expect(resolveCodePreviewInput(makeFlow({ $expr: 'trigger' }), 'inspect')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger',
+      value: {
+        provider: 'stripe',
+        eventType: 'customer.subscription.deleted',
+        payload: { data: { object: { id: 'sub_1' } } },
+      },
+    });
+  });
 });

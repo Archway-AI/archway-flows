@@ -17,6 +17,7 @@ import {
   upstreamIds,
   validateExpressionPreview,
 } from './upstream-schema';
+import { normalizeExplicitProviderWebhookSample, normalizedWebhookProvider } from './webhook-envelope';
 
 const MAX_WASM_INPUT_BYTES = 16 * 1024 * 1024;
 
@@ -463,20 +464,9 @@ export function buildPreviewContext(
 
   let triggerPayload: unknown = {};
   if (Object.hasOwn(flow.pinData ?? {}, flow.trigger.id)) {
-    triggerPayload = structuredClone(flow.pinData![flow.trigger.id]);
-    if (
-      flow.trigger.type === 'webhook' &&
-      typeof flow.trigger.provider === 'string' &&
-      triggerPayload &&
-      typeof triggerPayload === 'object' &&
-      !Array.isArray(triggerPayload) &&
-      Object.hasOwn(triggerPayload, 'deliveryId')
-    ) {
-      const providerMeta = getWebhookProvider(flow.trigger.provider);
-      if (providerMeta && !providerMeta.supportsDeliveryId) {
-        delete (triggerPayload as Record<string, unknown>).deliveryId;
-      }
-    }
+    triggerPayload = structuredClone(
+      normalizeExplicitProviderWebhookSample(flow.trigger, flow.pinData![flow.trigger.id]),
+    );
     sources[flow.trigger.id] = 'pinned';
   } else if (flow.trigger.type === 'connections_event') {
     let propsSample: unknown = {};
@@ -495,7 +485,8 @@ export function buildPreviewContext(
     };
     sources[flow.trigger.id] = 'schema';
   } else if (flow.trigger.type === 'webhook') {
-    const providerMeta = typeof flow.trigger.provider === 'string' ? getWebhookProvider(flow.trigger.provider) : undefined;
+    const providerId = normalizedWebhookProvider(flow.trigger);
+    const providerMeta = providerId ? getWebhookProvider(providerId) : undefined;
     triggerPayload = providerMeta
       ? buildWebhookProviderSampleEnvelope(providerMeta)
       : { body: {}, headers: {}, query: {} };
