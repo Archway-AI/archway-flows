@@ -28,6 +28,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -486,11 +487,130 @@ async function verifyInstalledTarballBins(packedItems, errors) {
   }
 }
 
+/**
+ * Independent clean-consumer installation test using real `npm install --ignore-scripts
+ * --no-audit --no-fund --prefer-offline` against the 4 packed `.tgz` tarballs in a brand-new
+ * temp directory with zero workspace references. Fails closed unless the caller explicitly
+ * opts out via FLOWS_NPM_PACK_OFFLINE_ONLY=1.
+ */
+async function verifyRealNpmInstallConsumer(packedItems, errors) {
+  if (process.env.FLOWS_NPM_PACK_OFFLINE_ONLY === '1') {
+    return { ran: false };
+  }
+
+  const consumerDir = mkdtempSync(path.join(tmpdir(), 'flows-real-npm-consumer-'));
+  try {
+    const tgzByName = new Map();
+    const versionByName = new Map();
+
+    for (const item of packedItems) {
+      if (!item.tgzPath || !item.packedPkg) {
+        errors.push(`[real-npm-install] Missing packed tarball for ${item.spec.name}.`);
+        return { ran: false };
+      }
+      tgzByName.set(item.spec.name, item.tgzPath);
+      versionByName.set(item.spec.name, item.packedPkg.version);
+    }
+
+    // Declare the 4 packed .tgz tarballs as direct dependencies and bind transitive
+    // @archwayai/* references via npm's "$<pkg>" override syntax so external deps (zod, pg)
+    // resolve through real npm without contacting npmjs.org for unpublished @archwayai/* versions.
+    const dependencies = {};
+    const overrides = {};
+    for (const [pkgName, tgzPath] of tgzByName.entries()) {
+      dependencies[pkgName] = `file:${tgzPath}`;
+      overrides[pkgName] = `$${pkgName}`;
+    }
+    writeFileSync(
+      path.join(consumerDir, 'package.json'),
+      `${JSON.stringify({ name: 'archway-flows-clean-npm-consumer', private: true, type: 'module', dependencies, overrides }, null, 2)}\n`,
+      'utf8',
+    );
+
+    try {
+      execFileSync(
+        'npm',
+        ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline'],
+        {
+          cwd: consumerDir,
+          encoding: 'utf8',
+          timeout: 120_000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+    } catch (err) {
+      const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '').trim() : '';
+      errors.push(
+        `[real-npm-install] npm install failed in clean consumer directory: ${err instanceof Error ? err.message : String(err)}${stderr ? ` (${stderr})` : ''}`,
+      );
+      return { ran: true };
+    }
+
+    // Confirm installed packages are real unpacked directories (not workspace symlinks)
+    for (const pkgSpec of PUBLISHABLE_PACKAGES) {
+      const installedDir = path.join(consumerDir, 'node_modules', pkgSpec.name);
+      if (!existsSync(installedDir) || lstatSync(installedDir).isSymbolicLink()) {
+        errors.push(`[real-npm-install] Expected real unpacked directory at node_modules/${pkgSpec.name}.`);
+      }
+    }
+
+    const binDir = path.join(consumerDir, 'node_modules', '.bin');
+    const flowsBin = path.join(binDir, 'archway-flows');
+    const sealBin = path.join(binDir, 'archway-commerce-mcp-seal');
+    const mcpBin = path.join(binDir, 'archway-commerce-mcp');
+
+    for (const [name, binPath] of [
+      ['archway-flows', flowsBin],
+      ['archway-commerce-mcp-seal', sealBin],
+      ['archway-commerce-mcp', mcpBin],
+    ]) {
+      if (!existsSync(binPath)) {
+        errors.push(`[real-npm-install:bin:${name}] Missing npm-installed bin at ${binPath}.`);
+      }
+    }
+    if (errors.length > 0) return { ran: true };
+
+    try {
+      const versionOut = runSymlinkedBinCommand(flowsBin, ['--version'], consumerDir).trim();
+      const expectedVersion = versionByName.get('@archwayai/flows-cli');
+      if (!versionOut || !/^\d+\.\d+\.\d+/.test(versionOut) || (expectedVersion && !versionOut.includes(expectedVersion))) {
+        errors.push(`[real-npm-install:bin:archway-flows] Expected version containing "${expectedVersion}", got ${JSON.stringify(versionOut)}.`);
+      }
+    } catch (err) {
+      errors.push(`[real-npm-install:bin:archway-flows] --version failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    try {
+      const sealHelp = runSymlinkedBinCommand(sealBin, ['--help'], consumerDir).trim();
+      if (!sealHelp || !sealHelp.includes('Usage:') || !sealHelp.includes('archway-commerce-mcp-seal')) {
+        errors.push(`[real-npm-install:bin:archway-commerce-mcp-seal] --help returned unexpected output: ${JSON.stringify(sealHelp)}.`);
+      }
+    } catch (err) {
+      errors.push(`[real-npm-install:bin:archway-commerce-mcp-seal] --help failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    try {
+      const mcpHelp = runSymlinkedBinCommand(mcpBin, ['--help'], consumerDir).trim();
+      if (!mcpHelp || !mcpHelp.includes('Usage:') || !mcpHelp.includes('archway-commerce-mcp')) {
+        errors.push(`[real-npm-install:bin:archway-commerce-mcp] --help returned unexpected output: ${JSON.stringify(mcpHelp)}.`);
+      }
+    } catch (err) {
+      errors.push(`[real-npm-install:bin:archway-commerce-mcp] --help failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    await verifyCommerceMcpServerViaSymlink(mcpBin, consumerDir, errors);
+    return { ran: true };
+  } finally {
+    rmSync(consumerDir, { recursive: true, force: true });
+  }
+}
+
 export async function checkNpmPublishReadiness(root = REPO_ROOT) {
   const errors = [];
   const summary = [];
   const packRoot = mkdtempSync(path.join(tmpdir(), 'flows-npm-pack-'));
   const packedItems = [];
+  let realNpmInstallRan = false;
 
   try {
     for (const pkgSpec of PUBLISHABLE_PACKAGES) {
@@ -522,15 +642,19 @@ export async function checkNpmPublishReadiness(root = REPO_ROOT) {
     if (errors.length === 0) {
       await verifyInstalledTarballBins(packedItems, errors);
     }
+    if (errors.length === 0) {
+      const res = await verifyRealNpmInstallConsumer(packedItems, errors);
+      realNpmInstallRan = res.ran;
+    }
   } finally {
     rmSync(packRoot, { recursive: true, force: true });
   }
 
-  return { errors, summary };
+  return { errors, summary, realNpmInstallRan };
 }
 
 if (isDirectExecution(process.argv[1], import.meta.url)) {
-  const { errors, summary } = await checkNpmPublishReadiness(REPO_ROOT);
+  const { errors, summary, realNpmInstallRan } = await checkNpmPublishReadiness(REPO_ROOT);
   if (errors.length > 0) {
     for (const msg of errors) console.error(msg);
     process.exit(1);
@@ -538,7 +662,10 @@ if (isDirectExecution(process.argv[1], import.meta.url)) {
   const detail = summary
     .map(item => `${item.name}@${item.version} (${item.files} files, ${(item.bytes / 1024).toFixed(1)} KiB)`)
     .join(', ');
+  const installMode = realNpmInstallRan
+    ? 'synthetic symlink + real npm install consumer verified'
+    : 'synthetic symlink verified (FLOWS_NPM_PACK_OFFLINE_ONLY=1 skipped real npm install)';
   console.log(
-    `npm publish readiness OK (${summary.length}/4 packages verified + 3 symlinked bins + commerce-mcp /healthz 88 tools): ${detail}.`,
+    `npm publish readiness OK (${summary.length}/4 packages, 3 bins + commerce-mcp /healthz 88 tools, ${installMode}): ${detail}.`,
   );
 }

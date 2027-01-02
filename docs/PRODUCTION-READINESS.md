@@ -82,12 +82,13 @@ pnpm run demo:durable-recovery
 
 When `temporal` CLI and `cargo` are installed, `pnpm run demo:durable-recovery` executes the live Rust Temporal test `merchant_post_wait_refresh_worker_restart_version_pin_e2e`. Pass `--offline` on machines without Temporal to run the deterministic version-pin contract preview. See [docs/OPERATIONS-AUTOSCALING.md](OPERATIONS-AUTOSCALING.md) for worker sizing, PostgreSQL connection pooling, and rolling upgrades.
 
-## 5. Local source builds versus GHCR container images
+## 5. Prebuilt GHCR container images versus local source builds
 
-Self-hosted deployments support two container workflows:
+Self-hosted Docker deployments support three explicit modes via `./deploy/single-host/up.sh` (using canonical [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml), with `compose.ghcr.yml` as a thin `include:` compatibility alias, and [`compose.quickstart.yml`](../compose.quickstart.yml) for local builds):
 
-- **Local source build (default, no registry auth required):** `./deploy/single-host/up.sh` and `docker compose -f compose.quickstart.yml up -d --build` build `flows-api`, `flows-worker`, `flows-studio`, and `commerce-mcp` directly from the checked-out repository. Use this path when anonymous GHCR access is not enabled or when deploying pinned local patches.
-- **Prebuilt GHCR images (requires `docker login ghcr.io`):** Multi-arch images (`linux/amd64` and `linux/arm64`) are published as `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, and `ghcr.io/archway-ai/flows-worker`. These packages currently require authenticated GHCR access until public anonymous visibility is enabled.
+- **Auto-probe default (`./deploy/single-host/up.sh`):** Probes whether prebuilt multi-arch (`linux/amd64` and `linux/arm64`) GHCR images for the selected tag (`FLOWS_IMAGE_TAG` / `ARCHWAY_FLOWS_IMAGE_TAG`, defaulting to `latest`; supports `v0.2.0+` release tags and `sha-<40-hex>` main commit builds) are pullable. When available, pulls via `docker-compose.prebuilt.yml` and starts with `--no-build`; falls back to local `--build` (`compose.quickstart.yml`) only if manifest inspection or image pull fails. Once images pull cleanly, any startup or migration failure exits non-zero immediately with container log hints rather than silently falling back to a local build.
+- **Explicit prebuilt GHCR pull (`./deploy/single-host/up.sh --prebuilt [--tag <tag>]`):** Pulls all five published multi-arch targets (`ghcr.io/archway-ai/flows-api`, `flows-studio`, `flows-worker`, `flows-commerce-mcp`, and optional `flows-agent-worker` under `--profile agents`) via `docker-compose.prebuilt.yml`. Note that `v0.1.0` predates `flows-commerce-mcp` and `flows-agent-worker`, so prebuilt pulls require a 5-image tag (`latest`, `v0.2.0+`, or `sha-<40-hex>`). If GHCR visibility requires authentication on your host, run `docker login ghcr.io` first.
+- **Explicit local source build (`./deploy/single-host/up.sh --build` or `docker compose -f compose.quickstart.yml up -d --build`):** Builds all containers directly from the checked-out repository with zero registry dependency. Use this path for air-gapped hosts or pinned local patches.
 
 ## 6. Gate D controlled merchant pilot and 30-day live production soak (Developer preview)
 

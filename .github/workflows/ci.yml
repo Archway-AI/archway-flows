@@ -233,6 +233,19 @@ jobs:
           node scripts/qualify-live-shopify.mjs --plan
           node scripts/generate-compatibility-matrix.mjs --check
           node scripts/check-doc-drift.mjs
+      - name: Verify release contracts, docs examples, cloud manifests, diff guard, and npm packaging
+        shell: bash
+        env:
+          FLOWS_REQUIRE_WASM: "1"
+        run: |
+          set -euo pipefail
+          docs_out="$(node scripts/test-docs-examples.mjs)"
+          echo "$docs_out"
+          [[ "$docs_out" == *"+ WASM"* ]] || { echo "Expected WASM validation in test-docs-examples.mjs" >&2; exit 1; }
+          node scripts/test-cloud-manifests.mjs
+          node scripts/test-flow-diff-guard-action.mjs
+          pnpm run check:npm-pack
+          bash scripts/image-tags.test.sh
       - name: Live Flows Studio Next.js SSR smoke check
         run: |
           tmp_dir=$(mktemp -d)
@@ -352,9 +365,153 @@ jobs:
           docker compose -f compose.quickstart.yml up --build --wait --wait-timeout 240
           node scripts/smoke-standalone.mjs
 
+  flow-diff-guard-consumer-smoke:
+    name: Clean-consumer flow-diff-guard composite Action bootstrap smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare clean consumer Git repo (no workspace node_modules or prebuilt dist)
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          consumer="${RUNNER_TEMP}/flow-diff-guard-consumer"
+          rm -rf "$consumer"
+          mkdir -p "$consumer/flows"
+          git -C "$consumer" init -b main
+          git -C "$consumer" config user.name "CI Smoke"
+          git -C "$consumer" config user.email "ci@archwayai.local"
+          cat > "$consumer/flows/hold.flow.json" <<'JSON'
+          {
+            "schema": "archway.flows.definition.v1",
+            "slug": "ci-guard-smoke",
+            "title": "CI Guard Smoke",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [
+              { "id": "approve_hold", "type": "approval", "title": "Approve hold", "ui": { "x": 100, "y": 80 } },
+              {
+                "id": "apply_hold",
+                "type": "connect_tool",
+                "tool": "shopify_hold_fulfillment_order",
+                "sideEffects": "non_idempotent",
+                "runMode": "draft",
+                "schemaHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "ui": { "x": 360, "y": 80 },
+                "input": { "fulfillment_order_id": { "$expr": "trigger.fulfillmentOrderId" } }
+              }
+            ],
+            "edges": [
+              { "from": "start", "port": "out", "to": "approve_hold" },
+              { "from": "approve_hold", "port": "approved", "to": "apply_hold" }
+            ]
+          }
+          JSON
+          git -C "$consumer" add flows/hold.flow.json
+          git -C "$consumer" commit -m "chore: baseline governed flow"
+          base_sha="$(git -C "$consumer" rev-parse HEAD)"
+
+          cat > "$consumer/flows/hold.flow.json" <<'JSON'
+          {
+            "schema": "archway.flows.definition.v1",
+            "slug": "ci-guard-smoke",
+            "title": "CI Guard Smoke",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [
+              { "id": "approve_hold", "type": "approval", "title": "Approve hold", "ui": { "x": 240, "y": 140 } },
+              {
+                "id": "apply_hold",
+                "type": "connect_tool",
+                "tool": "shopify_hold_fulfillment_order",
+                "sideEffects": "non_idempotent",
+                "runMode": "draft",
+                "schemaHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "ui": { "x": 520, "y": 140 },
+                "input": { "fulfillment_order_id": { "$expr": "trigger.fulfillmentOrderId" } }
+              }
+            ],
+            "edges": [
+              { "from": "start", "port": "out", "to": "approve_hold" },
+              { "from": "approve_hold", "port": "approved", "to": "apply_hold" }
+            ]
+          }
+          JSON
+          git -C "$consumer" add flows/hold.flow.json
+          git -C "$consumer" commit -m "style: move studio layout coordinates only"
+          safe_sha="$(git -C "$consumer" rev-parse HEAD)"
+
+          cat > "$consumer/flows/hold.flow.json" <<'JSON'
+          {
+            "schema": "archway.flows.definition.v1",
+            "slug": "ci-guard-smoke",
+            "title": "CI Guard Smoke",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [
+              {
+                "id": "apply_hold",
+                "type": "connect_tool",
+                "tool": "shopify_hold_fulfillment_order",
+                "sideEffects": "non_idempotent",
+                "runMode": "live",
+                "schemaHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "input": { "fulfillment_order_id": { "$expr": "trigger.fulfillmentOrderId" } }
+              }
+            ],
+            "edges": [
+              { "from": "start", "port": "out", "to": "apply_hold" }
+            ]
+          }
+          JSON
+          git -C "$consumer" add flows/hold.flow.json
+          git -C "$consumer" commit -m "feat: remove approval gate and activate write"
+          risky_sha="$(git -C "$consumer" rev-parse HEAD)"
+
+          echo "dir=$consumer" >> "$GITHUB_OUTPUT"
+          echo "base-sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "safe-sha=$safe_sha" >> "$GITHUB_OUTPUT"
+          echo "risky-sha=$risky_sha" >> "$GITHUB_OUTPUT"
+      - name: Run flow-diff-guard composite Action on cosmetic diff (cold bootstrap)
+        id: guard-safe
+        uses: ./.github/actions/flow-diff-guard
+        with:
+          working-directory: ${{ steps.prepare.outputs.dir }}
+          base-ref: ${{ steps.prepare.outputs.base-sha }}
+          head-ref: ${{ steps.prepare.outputs.safe-sha }}
+          fail-on-risk: 'true'
+          comment-pr: 'false'
+      - name: Run flow-diff-guard composite Action on risky diff (warn mode)
+        id: guard-risky
+        uses: ./.github/actions/flow-diff-guard
+        with:
+          working-directory: ${{ steps.prepare.outputs.dir }}
+          base-ref: ${{ steps.prepare.outputs.safe-sha }}
+          head-ref: ${{ steps.prepare.outputs.risky-sha }}
+          fail-on-risk: 'false'
+          comment-pr: 'false'
+      - name: Assert composite Action outputs
+        shell: bash
+        env:
+          SAFE_CHANGED: ${{ steps.guard-safe.outputs.changed-count }}
+          SAFE_RISKS: ${{ steps.guard-safe.outputs.risk-count }}
+          SAFE_FLAG: ${{ steps.guard-safe.outputs.has-risk-flags }}
+          RISKY_CHANGED: ${{ steps.guard-risky.outputs.changed-count }}
+          RISKY_RISKS: ${{ steps.guard-risky.outputs.risk-count }}
+          RISKY_FLAG: ${{ steps.guard-risky.outputs.has-risk-flags }}
+        run: |
+          set -euo pipefail
+          test "$SAFE_CHANGED" = "1"
+          test "$SAFE_RISKS" = "0"
+          test "$SAFE_FLAG" = "false"
+          test "$RISKY_CHANGED" = "1"
+          test "$RISKY_FLAG" = "true"
+          test "$RISKY_RISKS" -ge 2
+
   publish:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [rust-and-linux-sandbox, typescript-postgres-and-studio, temporal-e2e-integration, standalone]
+    needs: [rust-and-linux-sandbox, typescript-postgres-and-studio, temporal-e2e-integration, standalone, flow-diff-guard-consumer-smoke]
     permissions:
       contents: read
       packages: write

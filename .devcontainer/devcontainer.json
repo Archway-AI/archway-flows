@@ -5,19 +5,27 @@
     "ghcr.io/devcontainers/features/docker-in-docker:2": {},
     "ghcr.io/devcontainers/features/rust:1": {}
   },
-  "postCreateCommand": "rustup target add wasm32-unknown-unknown && (corepack enable || sudo corepack enable) && pnpm install --frozen-lockfile",
-  "forwardPorts": [3000, 4102, 4105],
+  "postCreateCommand": "rustup target add wasm32-unknown-unknown && (corepack enable || sudo corepack enable) && pnpm install --frozen-lockfile && pnpm run build:js",
+  "forwardPorts": [3000, 4101, 4102, 4105, 8233],
   "portsAttributes": {
     "3000": {
-      "label": "Archway Flows API",
+      "label": "Archway Flows API (native dev)",
+      "onAutoForward": "notify"
+    },
+    "4101": {
+      "label": "Archway Flows API (Compose)",
       "onAutoForward": "notify"
     },
     "4102": {
-      "label": "Archway Flows Studio",
+      "label": "Flows Studio",
       "onAutoForward": "openPreview"
     },
     "4105": {
       "label": "Commerce MCP Sidecar",
+      "onAutoForward": "silent"
+    },
+    "8233": {
+      "label": "Temporal UI",
       "onAutoForward": "silent"
     }
   },
