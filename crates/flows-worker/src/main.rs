@@ -26,6 +26,7 @@ fn setting(name: &str, fallback: &str) -> String {
     env::var(name).unwrap_or_else(|_| fallback.to_owned())
 }
 
+const DEFAULT_TEMPORAL_TASK_QUEUE: &str = "archway-flows";
 const DEFAULT_TEMPORAL_CONNECT_TIMEOUT_SEC: u64 = 15;
 const MAX_TEMPORAL_CONNECT_TIMEOUT_SEC: u64 = 300;
 
@@ -320,18 +321,63 @@ fn configure_standalone_approvals(
     Ok(())
 }
 
-fn parse_drain_unpatched_0b082ad0_live_attested(raw: Option<&str>) -> Result<bool, Error> {
+fn parse_bool_env(name: &str, raw: Option<&str>) -> Result<bool, Error> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(value) => match value.to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" => Ok(true),
             "0" | "false" | "no" => Ok(false),
-            _ => Err(
-                "ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED must be 1/true/yes or 0/false/no"
-                    .into(),
-            ),
+            _ => Err(format!("{name} must be 1/true/yes or 0/false/no").into()),
         },
         None => Ok(false),
     }
+}
+
+fn parse_drain_unpatched_0b082ad0_live_attested(raw: Option<&str>) -> Result<bool, Error> {
+    parse_bool_env("ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED", raw)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainQueueDecision {
+    Disabled,
+    DedicatedQueue,
+    ConfirmedDefaultQueue,
+}
+
+fn resolve_task_queue(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_TEMPORAL_TASK_QUEUE.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn validate_drain_0b082ad0_task_queue(
+    drain_enabled: bool,
+    task_queue: &str,
+    confirm_default_queue_raw: Option<&str>,
+) -> Result<DrainQueueDecision, Error> {
+    if !drain_enabled {
+        return Ok(DrainQueueDecision::Disabled);
+    }
+    let trimmed = task_queue.trim();
+    let default_v2 = format!("{DEFAULT_TEMPORAL_TASK_QUEUE}:v2");
+    let is_default_queue =
+        trimmed.is_empty() || trimmed == DEFAULT_TEMPORAL_TASK_QUEUE || trimmed == default_v2;
+    if !is_default_queue {
+        return Ok(DrainQueueDecision::DedicatedQueue);
+    }
+    let confirmed = parse_bool_env(
+        "ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE",
+        confirm_default_queue_raw,
+    )?;
+    if !confirmed {
+        return Err(
+            "ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED=1 refuses to poll the default \"archway-flows\" task queue without explicit isolation confirmation because drain mode fails replay on pre-0b082ad0 (v0.1.0..d47b33c0) histories. Set a dedicated non-default TEMPORAL_TASK_QUEUE (for example TEMPORAL_TASK_QUEUE=archway-flows-drain-0b082ad0), or set ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE=1 only after pausing or separating pre-0b082ad0 workflows for a single-purpose cluster drain."
+                .into(),
+        );
+    }
+    Ok(DrainQueueDecision::ConfirmedDefaultQueue)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -470,22 +516,41 @@ async fn main() -> Result<(), Error> {
             "ACTION_LEDGER_URL not set; running without Action Ledger (non-warranted flows only)"
         );
     }
+    let task_queue =
+        resolve_task_queue(&setting("TEMPORAL_TASK_QUEUE", DEFAULT_TEMPORAL_TASK_QUEUE));
     let drain_unpatched_0b082ad0 = parse_drain_unpatched_0b082ad0_live_attested(
         env::var("ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED")
             .as_deref()
             .ok(),
     )?;
+    let drain_decision = validate_drain_0b082ad0_task_queue(
+        drain_unpatched_0b082ad0,
+        &task_queue,
+        env::var("ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE")
+            .as_deref()
+            .ok(),
+    )?;
     FlowRun::set_drain_unpatched_0b082ad0_live_attested(drain_unpatched_0b082ad0);
-    if drain_unpatched_0b082ad0 {
-        tracing::warn!(
-            "ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED enabled: replaying markerless histories with live_attested=true; run ONLY on a dedicated drain task queue or Temporal Build ID for unreleased commit 0b082ad0"
-        );
+    match drain_decision {
+        DrainQueueDecision::Disabled => {}
+        DrainQueueDecision::DedicatedQueue => {
+            tracing::warn!(
+                task_queue = %task_queue,
+                "ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED enabled on dedicated drain task queue: replaying markerless histories with live_attested=true for unreleased commit 0b082ad0"
+            );
+        }
+        DrainQueueDecision::ConfirmedDefaultQueue => {
+            tracing::warn!(
+                task_queue = %task_queue,
+                "ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED enabled on default task queue with ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE=1: replaying markerless histories with live_attested=true; ensure no pre-0b082ad0 (v0.1.0..d47b33c0) workflows are polled by this worker"
+            );
+        }
     }
     let config = WorkerConfig {
         services,
         temporal_address: setting("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
         namespace: setting("TEMPORAL_NAMESPACE", "default"),
-        task_queue: setting("TEMPORAL_TASK_QUEUE", "archway-flows"),
+        task_queue,
         bind: setting("ARCHWAY_FLOWS_BRIDGE_BIND", "127.0.0.1:7234").parse()?,
         bridge_secret: setting("ARCHWAY_FLOWS_BRIDGE_SECRET", &internal_secret),
         control_plane_url,
@@ -870,5 +935,72 @@ mod tests {
             err.to_string()
                 .contains("ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED")
         );
+    }
+
+    #[test]
+    fn drain_0b082ad0_task_queue_guard_enforces_isolation_and_explicit_confirmation() {
+        // 1. Drain mode OFF -> default "archway-flows" (and empty) queue starts cleanly.
+        assert_eq!(
+            validate_drain_0b082ad0_task_queue(false, "archway-flows", None).unwrap(),
+            DrainQueueDecision::Disabled
+        );
+        assert_eq!(
+            validate_drain_0b082ad0_task_queue(false, "", None).unwrap(),
+            DrainQueueDecision::Disabled
+        );
+        assert_eq!(resolve_task_queue(""), DEFAULT_TEMPORAL_TASK_QUEUE);
+        assert_eq!(resolve_task_queue("   "), DEFAULT_TEMPORAL_TASK_QUEUE);
+        assert_eq!(
+            resolve_task_queue(" archway-flows-drain-0b082ad0 "),
+            "archway-flows-drain-0b082ad0"
+        );
+
+        // 2. Drain mode ON + default queue (or empty / :v2) without confirmation -> fails closed with actionable error.
+        for queue in [
+            "",
+            "   ",
+            "archway-flows",
+            " archway-flows ",
+            "archway-flows:v2",
+        ] {
+            for confirm in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+                let err = validate_drain_0b082ad0_task_queue(true, queue, confirm).unwrap_err();
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("TEMPORAL_TASK_QUEUE")
+                        && msg.contains("ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE=1"),
+                    "expected actionable isolation error for queue={queue:?} confirm={confirm:?}, got: {msg}"
+                );
+            }
+        }
+
+        // Invalid confirmation boolean fails closed.
+        let bad_confirm =
+            validate_drain_0b082ad0_task_queue(true, "archway-flows", Some("maybe")).unwrap_err();
+        assert!(
+            bad_confirm
+                .to_string()
+                .contains("ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE")
+        );
+
+        // 3. Drain mode ON + dedicated non-default queue -> accepted without default-queue confirmation.
+        assert_eq!(
+            validate_drain_0b082ad0_task_queue(true, "archway-flows-drain-0b082ad0", None).unwrap(),
+            DrainQueueDecision::DedicatedQueue
+        );
+
+        // 4. Drain mode ON + default queue + ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE=1 -> accepted.
+        for confirm in ["1", "true", "yes", " YES "] {
+            assert_eq!(
+                validate_drain_0b082ad0_task_queue(true, "archway-flows", Some(confirm)).unwrap(),
+                DrainQueueDecision::ConfirmedDefaultQueue,
+                "confirm={confirm}"
+            );
+            assert_eq!(
+                validate_drain_0b082ad0_task_queue(true, "", Some(confirm)).unwrap(),
+                DrainQueueDecision::ConfirmedDefaultQueue,
+                "empty queue confirm={confirm}"
+            );
+        }
     }
 }

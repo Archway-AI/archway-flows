@@ -25,6 +25,8 @@ const LOCAL_HTTP_READ_V1_PATCH: &str = "flows-local-http-read-v1";
 pub(crate) const HTTP_SHADOW_SIMULATED_V1_PATCH: &str = "flows-http-shadow-simulated-v1";
 pub(crate) const HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH: &str =
     "flows-http-shadow-blob-provenance-v1";
+pub(crate) const HTTP_SHADOW_BLOB_ACTIVITY_CONTRACT_V2_PATCH: &str =
+    "flows-http-shadow-blob-activity-contract-v2";
 
 /// Detects worker-produced `ShadowSink::sink_http_mutation` envelopes.
 /// Live `HttpInput::execute` responses ALWAYS wrap upstream HTTP responses under
@@ -287,6 +289,7 @@ pub(super) fn prepare_request_with_identity(
         flow_slug: None,
         run_id: None,
         step_id: None,
+        shadow_provenance_envelope: false,
     })
 }
 
@@ -360,6 +363,10 @@ impl<W: State> Execution<'_, W> {
         request.flow_slug = Some(self.run.flow_slug.clone());
         request.run_id = Some(self.run.run_record_id.clone());
         request.step_id = Some(node.id.clone());
+        let shadow_contract_v2 = self
+            .ctx
+            .patched(HTTP_SHADOW_BLOB_ACTIVITY_CONTRACT_V2_PATCH);
+        request.shadow_provenance_envelope = shadow_contract_v2;
         let mut options = self.run.options(Some(node));
         if let Some(remaining) = remaining_dedupe_window {
             let start_to_close = self.run.timeout().min(remaining);
@@ -417,7 +424,10 @@ impl<W: State> Execution<'_, W> {
                         step,
                         &mut value,
                         || self.ctx.patched(HTTP_SHADOW_SIMULATED_V1_PATCH),
-                        || self.ctx.patched(HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH),
+                        || {
+                            shadow_contract_v2
+                                || self.ctx.patched(HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH)
+                        },
                     );
                     return Ok(Output::out(value));
                 }
@@ -458,7 +468,7 @@ impl<W: State> Execution<'_, W> {
             step,
             &mut value,
             || self.ctx.patched(HTTP_SHADOW_SIMULATED_V1_PATCH),
-            || self.ctx.patched(HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH),
+            || shadow_contract_v2 || self.ctx.patched(HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH),
         );
         Ok(Output::out(value))
     }
@@ -1080,6 +1090,7 @@ mod tests {
             flow_slug: Some("shadow-http-flow".into()),
             run_id: Some("run_shadow_1".into()),
             step_id: Some(step_id.into()),
+            shadow_provenance_envelope: true,
         };
 
         // 1. Shadow HTTP POST -> routed to shadow sink -> step.simulated == true, omits live_attested!
@@ -1353,7 +1364,7 @@ connection: close
         }))
         .unwrap();
 
-        let make_http = |step_id: &str| HttpInput {
+        let make_http_with_envelope = |step_id: &str, shadow_provenance_envelope: bool| HttpInput {
             org_id: "org_shadow".into(),
             connect_profile_slug: None,
             method: "POST".into(),
@@ -1371,7 +1382,9 @@ connection: close
             flow_slug: Some("shadow-blob-flow".into()),
             run_id: Some("run_shadow_blob_1".into()),
             step_id: Some(step_id.into()),
+            shadow_provenance_envelope,
         };
+        let make_http = |step_id: &str| make_http_with_envelope(step_id, true);
 
         // Calibrate exact 64 KiB (65,536 B) boundary: shadow sink duplicates `receiptId` twice.
         let base_shadow = json!({
@@ -1565,6 +1578,164 @@ connection: close
             .await
             .expect("live externalized $blobRef must hydrate cleanly");
         assert_eq!(hydrated_live["status"], json!(200));
+
+        // 4. Rolling-upgrade mixed-version matrix (V24-P1-05):
+        //    (a) Wire serialization compatibility: false is omitted bit-for-bit identically to pre-patch histories.
+        let legacy_req = make_http_with_envelope("wire_legacy", false);
+        let legacy_wire = serde_json::to_value(&legacy_req).unwrap();
+        assert!(
+            legacy_wire.get("shadow_provenance_envelope").is_none(),
+            "false shadow_provenance_envelope must be omitted from wire JSON: {legacy_wire}"
+        );
+        let roundtrip_legacy: HttpInput = serde_json::from_value(legacy_wire).unwrap();
+        assert!(!roundtrip_legacy.shadow_provenance_envelope);
+        let v2_wire = serde_json::to_value(make_http_with_envelope("wire_v2", true)).unwrap();
+        assert_eq!(
+            v2_wire.get("shadow_provenance_envelope"),
+            Some(&json!(true))
+        );
+
+        //    (b) Old workflow (`shadow_provenance_envelope: false`) + new activity worker:
+        //        large (> 64 KiB) shadow HTTP returns pure 1-field `{ "$blobRef": ... }`, and
+        //        downstream `hydrate_if_ref` succeeds with ZERO `InvalidBlobRef`.
+        let mixed_receipt = format!("shdw_mixed_{}", "M".repeat(40 * 1024));
+        *next_receipt.lock().unwrap() = mixed_receipt.clone();
+        let old_wf_new_act_out = shadow_activities
+            .run_http_request_with_context(
+                make_http_with_envelope("old_wf_new_act", false),
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            old_wf_new_act_out.as_object().map(serde_json::Map::len),
+            Some(1),
+            "old workflow + new activity worker must return pure 1-field $blobRef: {old_wf_new_act_out}"
+        );
+        assert!(
+            old_wf_new_act_out
+                .get("$blobRef")
+                .is_some_and(Value::is_object)
+        );
+        let hydrated_old_wf =
+            hydrate_if_ref(&*blob_store, "org_shadow", old_wf_new_act_out.clone())
+                .await
+                .expect("old workflow + new activity worker $blobRef must hydrate cleanly without InvalidBlobRef");
+        assert_eq!(hydrated_old_wf["receiptId"], json!(mixed_receipt));
+        assert_eq!(hydrated_old_wf["shadow"], json!(true));
+        assert_eq!(hydrated_old_wf["simulated"], json!(true));
+
+        //    (c) New workflow (`shadow_provenance_envelope: true`) + old activity worker
+        //        (returns pure 1-field `{ "$blobRef": ... }` without shadow provenance tags):
+        //        workflow does not crash, preserves pure 1-field `$blobRef`, and `hydrate_if_ref` succeeds.
+        let mut new_wf_old_act_out = old_wf_new_act_out;
+        let mut new_wf_old_act_step =
+            Step::new(&run, "new_wf_old_act", WorkflowCancellationToken::new());
+        apply_http_shadow_provenance(
+            &mut new_wf_old_act_step,
+            &mut new_wf_old_act_out,
+            || true,
+            || true,
+        );
+        assert_eq!(
+            new_wf_old_act_out.as_object().map(serde_json::Map::len),
+            Some(1),
+            "new workflow + old activity worker must keep pure 1-field $blobRef: {new_wf_old_act_out}"
+        );
+        let hydrated_new_wf_old_act =
+            hydrate_if_ref(&*blob_store, "org_shadow", new_wf_old_act_out)
+                .await
+                .expect("new workflow + old activity worker $blobRef must hydrate cleanly");
+        assert_eq!(hydrated_new_wf_old_act["receiptId"], json!(mixed_receipt));
+
+        //    (d) New workflow (`shadow_provenance_envelope: true`) + new activity worker:
+        //        activity returns 4-field tagged envelope -> workflow unwraps to pure 1-field `$blobRef`,
+        //        sets `step.simulated = true`, omits `live_attested`, and `hydrate_if_ref` succeeds.
+        let mut new_wf_new_act_out = shadow_activities
+            .run_http_request_with_context(
+                make_http_with_envelope("new_wf_new_act", true),
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        assert!(is_worker_shadow_externalized_http_output(
+            &new_wf_new_act_out
+        ));
+        let mut new_wf_new_act_step =
+            Step::new(&run, "new_wf_new_act", WorkflowCancellationToken::new());
+        let mut v1_fallback_called = false;
+        let shadow_contract_v2 = true;
+        apply_http_shadow_provenance(
+            &mut new_wf_new_act_step,
+            &mut new_wf_new_act_out,
+            || true,
+            || {
+                shadow_contract_v2 || {
+                    v1_fallback_called = true;
+                    true
+                }
+            },
+        );
+        assert!(
+            !v1_fallback_called,
+            "v2 contract patch short-circuits without needing v1 fallback"
+        );
+        assert!(new_wf_new_act_step.simulated);
+        assert_eq!(
+            new_wf_new_act_out.as_object().map(serde_json::Map::len),
+            Some(1)
+        );
+        let new_wf_record = new_wf_new_act_step
+            .build_record_body(
+                "succeeded",
+                "succeeded",
+                &new_wf_new_act_out,
+                None,
+                || true,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(new_wf_record["simulated"], json!(true));
+        assert!(new_wf_record.get("live_attested").is_none());
+        let hydrated_new_wf_new_act =
+            hydrate_if_ref(&*blob_store, "org_shadow", new_wf_new_act_out)
+                .await
+                .expect(
+                    "new workflow + new activity worker unwrapped $blobRef must hydrate cleanly",
+                );
+        assert_eq!(hydrated_new_wf_new_act["receiptId"], json!(mixed_receipt));
+        assert_eq!(hydrated_new_wf_new_act["shadow"], json!(true));
+        assert_eq!(hydrated_new_wf_new_act["simulated"], json!(true));
+
+        //    (e) Backward-compatible `e76d8960` replay (`shadow_contract_v2 = false`, V1 patch active):
+        //        tagged envelope from an `e76d8960` history still unwraps and marks `step.simulated = true`.
+        let mut e76d_out = shadow_activities
+            .run_http_request_with_context(
+                make_http_with_envelope("e76d_compat", true),
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        let mut e76d_step = Step::new(&run, "e76d_compat", WorkflowCancellationToken::new());
+        let mut e76d_v1_checked = false;
+        let legacy_contract_v2 = false;
+        apply_http_shadow_provenance(
+            &mut e76d_step,
+            &mut e76d_out,
+            || true,
+            || {
+                legacy_contract_v2 || {
+                    e76d_v1_checked = true;
+                    true
+                }
+            },
+        );
+        assert!(e76d_v1_checked);
+        assert!(e76d_step.simulated);
+        assert_eq!(e76d_out.as_object().map(serde_json::Map::len), Some(1));
+        hydrate_if_ref(&*blob_store, "org_shadow", e76d_out)
+            .await
+            .expect("e76d8960 replay unwrapped $blobRef must hydrate cleanly");
 
         target_srv.abort();
         sink_srv.abort();

@@ -1026,9 +1026,13 @@ impl FlowActivities {
 
 /// Attaches worker-trusted shadow provenance markers onto a `$blobRef` envelope returned
 /// ONLY when `ShadowSink::sink_http_mutation` output exceeds the 64 KiB externalization
-/// threshold. Live `HttpInput::execute` responses NEVER call this helper, and
-/// `workflow::http::apply_http_shadow_provenance` unwraps the sibling fields back to the
-/// exact `{ "$blobRef": ... }` value behind `HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH`.
+/// threshold AND the caller opted in via `HttpInput::shadow_provenance_envelope == true`
+/// (`HTTP_SHADOW_BLOB_ACTIVITY_CONTRACT_V2_PATCH`). Legacy workflows (`shadow_provenance_envelope == false`)
+/// receive the pure 1-field `{ "$blobRef": ... }` envelope so downstream `hydrate_if_ref`
+/// never fails with `InvalidBlobRef` during rolling upgrades. Live `HttpInput::execute`
+/// responses NEVER call this helper, and `workflow::http::apply_http_shadow_provenance`
+/// unwraps the sibling fields back to the exact `{ "$blobRef": ... }` value behind
+/// `HTTP_SHADOW_BLOB_ACTIVITY_CONTRACT_V2_PATCH` / `HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH`.
 pub(crate) fn tag_shadow_externalized_http_output(mut value: Value) -> Value {
     if let Some(obj) = value.as_object_mut()
         && obj.len() == 1
@@ -1301,10 +1305,12 @@ impl FlowActivities {
                     )
                     .await
                     .map_err(|msg| failure_with_message("SHADOW_SINK_ERROR", msg, false))?;
-                return self
-                    .externalize(&org_id, output)
-                    .await
-                    .map(tag_shadow_externalized_http_output);
+                let externalized = self.externalize(&org_id, output).await?;
+                return Ok(if input.shadow_provenance_envelope {
+                    tag_shadow_externalized_http_output(externalized)
+                } else {
+                    externalized
+                });
             }
         }
         let output = input.execute(&self.http_client, &*self.blob_store).await?;
@@ -1900,6 +1906,7 @@ mod http_dedupe_tests {
             flow_slug: None,
             run_id: None,
             step_id: None,
+            shadow_provenance_envelope: false,
         };
 
         // Expired activity-level deadline rejects before claiming or dispatching HTTP
@@ -2176,6 +2183,7 @@ mod shadow_sink_tests {
             flow_slug: Some("fieldwork-soak".into()),
             run_id: Some("run_42".into()),
             step_id: Some(step.into()),
+            shadow_provenance_envelope: false,
         };
 
         // GET and HEAD execute live against target_addr.
@@ -2601,7 +2609,7 @@ mod shadow_sink_tests {
         .with_dns_resolver(Arc::new(FixedDns(target_addr)));
 
         let blob_store = Arc::new(flows_data::InMemoryBlobStore::default());
-        let make_input = |step_id: &str| HttpInput {
+        let make_input = |step_id: &str, shadow_provenance_envelope: bool| HttpInput {
             org_id: "org_01".into(),
             connect_profile_slug: None,
             method: "POST".into(),
@@ -2619,6 +2627,7 @@ mod shadow_sink_tests {
             flow_slug: Some("shadow-blob-flow".into()),
             run_id: Some("run_blob_1".into()),
             step_id: Some(step_id.into()),
+            shadow_provenance_envelope,
         };
 
         let shadow_services = WorkerServices {
@@ -2633,8 +2642,43 @@ mod shadow_sink_tests {
             None,
             ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
         );
+
+        // Legacy workflow caller (shadow_provenance_envelope = false) + new activity worker:
+        // must return pure 1-field `{ "$blobRef": ... }` so old workflows hydrate without InvalidBlobRef.
+        let legacy_shadow_out = shadow_activities
+            .run_http_request_with_context(
+                make_input("write_shadow_big_legacy", false),
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        let legacy_shadow_obj = legacy_shadow_out
+            .as_object()
+            .expect("legacy shadow output object");
+        assert_eq!(
+            legacy_shadow_obj.len(),
+            1,
+            "legacy caller without shadow_provenance_envelope must receive pure 1-field $blobRef: {legacy_shadow_out}"
+        );
+        assert!(
+            legacy_shadow_obj
+                .get("$blobRef")
+                .is_some_and(Value::is_object)
+        );
+        let legacy_hydrated = flows_data::hydrate_if_ref(&*blob_store, "org_01", legacy_shadow_out)
+            .await
+            .expect("legacy caller shadow $blobRef must hydrate directly without InvalidBlobRef");
+        assert_eq!(legacy_hydrated["receiptId"], json!(large_receipt));
+        assert_eq!(legacy_hydrated["shadow"], json!(true));
+        assert_eq!(legacy_hydrated["simulated"], json!(true));
+
+        // New workflow caller (shadow_provenance_envelope = true) + new activity worker:
+        // returns 4-field tagged shadow envelope so workflow unwraps and marks simulated=true.
         let shadow_out = shadow_activities
-            .run_http_request_with_context(make_input("write_shadow_big"), ShadowContext::default())
+            .run_http_request_with_context(
+                make_input("write_shadow_big", true),
+                ShadowContext::default(),
+            )
             .await
             .unwrap();
         let shadow_obj = shadow_out.as_object().expect("shadow output object");
@@ -2666,8 +2710,12 @@ mod shadow_sink_tests {
             None,
             ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
         );
+        // Live HTTP step with shadow_provenance_envelope = true MUST still never tag output!
         let live_out = live_activities
-            .run_http_request_with_context(make_input("write_live_spoof"), ShadowContext::default())
+            .run_http_request_with_context(
+                make_input("write_live_spoof", true),
+                ShadowContext::default(),
+            )
             .await
             .unwrap();
         let live_obj = live_out

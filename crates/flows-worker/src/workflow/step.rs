@@ -42,8 +42,9 @@ static DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED: AtomicBool = AtomicBool::new(fals
 pub(super) const MAX_STEP_BATCH_BYTES: usize = 192 * 1024;
 
 impl super::FlowRun {
-    /// Explicit opt-in drain mode strictly for a dedicated Temporal Build ID / task queue
-    /// draining open workflows recorded by unreleased commit `0b082ad0` (where
+    /// Explicit opt-in drain mode strictly for a dedicated drain task queue (or
+    /// confirmed single-purpose default-queue drain) draining open workflows recorded
+    /// by unreleased commit `0b082ad0` (where
     /// `live_attested: true` was emitted without a `step_live_attested_v1` patch marker).
     /// Keep `false` (default) on normal workers so `v0.1.0`..`d47b33c0` histories replay
     /// without nondeterminism and new runs record `step_live_attested_v1`.
