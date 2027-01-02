@@ -2186,5 +2186,248 @@ describe('buildReconciliationQueue', () => {
         allCategoriesEnvelope,
       );
     });
+
+    it('P2-04: rejects partition-only discovery payloads missing canonical items (unresolved_items / resolved_items / positive counts) with FlowsApiError(502)', async () => {
+      const issue1 = {
+        issue_key: 'capture_reconciliation:capture_payment:1111aaaa2222bbbb',
+        category: 'capture_reconciliation',
+        step_id: 'capture_payment',
+        evidence_digest: '1111aaaa2222bbbb',
+        resolved: false,
+        resolution: null,
+      };
+      const issue2 = {
+        issue_key: 'approval_attention:approve_hold:3333cccc4444dddd',
+        category: 'approval_attention',
+        step_id: 'approve_hold',
+        evidence_digest: '3333cccc4444dddd',
+        resolved: false,
+        resolution: null,
+      };
+      const resolvedIssue = {
+        ...issue1,
+        resolved: true,
+        resolution: {
+          resolved_at: '2027-01-10T10:00:00.000Z',
+          resolved_by: 'op@store.test',
+          note: 'checked',
+        },
+      };
+
+      const wrap = (summary: Record<string, unknown>) =>
+        new Response(
+          JSON.stringify({
+            runs: [
+              {
+                id: 'run_partition_only',
+                flow_slug: 'high-risk-capture',
+                status: 'succeeded',
+                reconciliation_summary: summary,
+              },
+            ],
+            include_resolved: false,
+            priority: 'financial',
+            has_more: false,
+            scan_truncated: false,
+            next_cursor: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+      const cases: Array<{ label: string; summary: Record<string, unknown> }> = [
+        {
+          label: 'Astra exact scenario: unresolved_items with 2 issues and missing canonical items',
+          summary: {
+            provenance_mode: 'fully_live',
+            unresolved_items: [issue1, issue2],
+            resolved_items: [],
+            unresolved_count: 2,
+            resolved_count: 0,
+            resolved: false,
+          },
+        },
+        {
+          label: 'resolved_items only without canonical items',
+          summary: {
+            provenance_mode: 'fully_live',
+            resolved_items: [resolvedIssue],
+          },
+        },
+        {
+          label: 'camelCase unresolvedItems without canonical items',
+          summary: {
+            provenanceMode: 'fully_live',
+            unresolvedItems: [issue1],
+          },
+        },
+        {
+          label: 'non-zero unresolved_count without canonical items',
+          summary: {
+            provenance_mode: 'fully_live',
+            unresolved_count: 2,
+            resolved_count: 0,
+          },
+        },
+        {
+          label: 'contradictory unresolved_count against canonical items',
+          summary: {
+            provenance_mode: 'fully_live',
+            items: [issue1],
+            unresolved_items: [issue1],
+            resolved_items: [],
+            unresolved_count: 2,
+            resolved_count: 0,
+          },
+        },
+      ];
+
+      for (const testCase of cases) {
+        const client = new FlowsApiClient({
+          baseUrl: '/api/flows',
+          fetch: vi.fn(async () => wrap(testCase.summary)),
+        });
+        await expect(client.listReconciliationRuns()).rejects.toSatisfy(
+          (err: unknown) => err instanceof FlowsApiError && err.status === 502,
+        );
+
+        const ds = createApiDataSource(
+          new FlowsApiClient({
+            baseUrl: '/api/flows',
+            fetch: vi.fn(async () => wrap(testCase.summary)),
+          }),
+        );
+        await expect(ds.listReconciliationRuns!()).rejects.toSatisfy(
+          (err: unknown) => err instanceof FlowsApiError && err.status === 502,
+        );
+      }
+    });
+
+    it('P1-13: Studio classifyRunProvenance never confirms zero live writes for external-capable for_each or subflow steps without attested simulated child provenance', () => {
+      const loopDef: StudioFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'loop-external-writes',
+        title: 'Loop External Writes',
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [
+          { id: 'lookup', type: 'query', tool: 'shopify_get_order' },
+          {
+            id: 'each_item',
+            type: 'for_each',
+            body: {
+              nodes: [{ id: 'write_erp', type: 'http_request', method: 'POST', url: 'https://erp.example.test' }],
+            },
+          },
+        ],
+        edges: [
+          { from: 'start', port: 'out', to: 'lookup' },
+          { from: 'lookup', port: 'out', to: 'each_item' },
+        ],
+      };
+
+      const baseRun: StudioRun = {
+        id: 'run_loop_prov',
+        flowSlug: 'loop-external-writes',
+        status: 'succeeded',
+        has_simulated_steps: true,
+      };
+
+      // 1. Unattested loop step (both server-tagged unattested, untagged, AND stale internal) -> NEVER confirmsZeroLiveWrites
+      for (const loopProvenance of ['unattested', undefined, 'internal'] as const) {
+        const result = classifyRunProvenance(
+          baseRun,
+          [
+            { id: 's1', nodeId: 'lookup', type: 'query', status: 'succeeded', simulated: true, provenance: 'simulated', output: { _meta: { simulated: true } } },
+            { id: 's2', nodeId: 'each_item', type: 'for_each', status: 'succeeded', ...(loopProvenance ? { provenance: loopProvenance } : {}), output: [{ synced: true }] },
+          ],
+          loopDef,
+        );
+        expect(result.mode).toBe('unknown');
+        expect(result.unattestedExternalStepCount).toBeGreaterThanOrEqual(1);
+        expect(result.confirmsZeroLiveWrites).toBe(false);
+      }
+
+      // 2. Attested all-simulated child provenance -> fully_simulated + confirmsZeroLiveWrites = true
+      const allSim = classifyRunProvenance(
+        baseRun,
+        [
+          { id: 's1', nodeId: 'lookup', type: 'query', status: 'succeeded', simulated: true, provenance: 'simulated', output: { _meta: { simulated: true } } },
+          {
+            id: 's2',
+            nodeId: 'each_item',
+            type: 'for_each',
+            status: 'succeeded',
+            output: { $childProvenance: { simulatedCount: 2, liveCount: 0, unattestedCount: 0 } },
+          },
+        ],
+        loopDef,
+      );
+      expect(allSim.mode).toBe('fully_simulated');
+      expect(allSim.confirmsZeroLiveWrites).toBe(true);
+
+      // 3. Attested live child provenance -> mixed + confirmsZeroLiveWrites = false
+      const liveInLoop = classifyRunProvenance(
+        baseRun,
+        [
+          { id: 's1', nodeId: 'lookup', type: 'query', status: 'succeeded', simulated: true, provenance: 'simulated', output: { _meta: { simulated: true } } },
+          {
+            id: 's2',
+            nodeId: 'each_item',
+            type: 'for_each',
+            status: 'succeeded',
+            output: { _child_provenance: { simulated_count: 0, live_count: 2, unattested_count: 0 } },
+          },
+        ],
+        loopDef,
+      );
+      expect(liveInLoop.mode).toBe('mixed');
+      expect(liveInLoop.confirmsZeroLiveWrites).toBe(false);
+
+      // 4. Attested mixed child provenance inside loop -> mixed + confirmsZeroLiveWrites = false
+      const mixedInLoop = classifyRunProvenance(
+        baseRun,
+        [
+          {
+            id: 's2',
+            nodeId: 'each_item',
+            type: 'for_each',
+            status: 'succeeded',
+            output: { $childProvenance: { simulatedCount: 1, liveCount: 1, unattestedCount: 0 } },
+          },
+        ],
+        loopDef,
+      );
+      expect(mixedInLoop.mode).toBe('mixed');
+      expect(mixedInLoop.confirmsZeroLiveWrites).toBe(false);
+
+      // 5. Server summary unknown/mixed must NEVER be downgraded to confirmsZeroLiveWrites = true even without definition loaded
+      const serverMixedWithoutDef = classifyRunProvenance(
+        {
+          ...baseRun,
+          provenanceMode: 'mixed',
+          reconciliationSummary: {
+            paymentReconciliationCount: 0,
+            firstPaymentStepId: null,
+            firstPaymentSettlementStatus: null,
+            firstPaymentReceiptId: null,
+            truncatedFulfillmentCount: 0,
+            firstTruncatedStepId: null,
+            routedErrorCount: 0,
+            firstRoutedErrorStepId: null,
+            firstRoutedErrorToolName: null,
+            recordedStepCount: 2,
+            simulatedStepCount: 1,
+            liveStepCount: 1,
+            unattestedExternalStepCount: 0,
+            provenanceMode: 'mixed',
+          },
+        },
+        [
+          { id: 's1', nodeId: 'lookup', type: 'query', status: 'succeeded', simulated: true, output: { _meta: { simulated: true } } },
+          { id: 's2', nodeId: 'each_item', type: 'for_each', status: 'succeeded', output: [{ ok: true }] },
+        ],
+      );
+      expect(serverMixedWithoutDef.mode).toBe('mixed');
+      expect(serverMixedWithoutDef.confirmsZeroLiveWrites).toBe(false);
+    });
   });
 });

@@ -142,9 +142,72 @@ export function hasLiveOutputMarker(output: unknown): boolean {
   return false;
 }
 
+export interface StepChildProvenance {
+  readonly simulatedCount: number;
+  readonly liveCount: number;
+  readonly unattestedCount: number;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function parseStepChildProvenance(value: unknown): StepChildProvenance | null {
+  if (!isRecordObject(value)) return null;
+  const simulatedCount = value.simulatedCount ?? value.simulated_count;
+  const liveCount = value.liveCount ?? value.live_count;
+  const unattestedCount = value.unattestedCount ?? value.unattested_count;
+  if (
+    !isNonNegativeSafeInt(simulatedCount) ||
+    !isNonNegativeSafeInt(liveCount) ||
+    !isNonNegativeSafeInt(unattestedCount)
+  ) {
+    return null;
+  }
+  return { simulatedCount, liveCount, unattestedCount };
+}
+
+function extractOutputChildProvenance(output: unknown): StepChildProvenance | null {
+  if (!isRecordObject(output)) return null;
+  const direct =
+    parseStepChildProvenance(output.$childProvenance) ??
+    parseStepChildProvenance(output._child_provenance) ??
+    parseStepChildProvenance(output.child_provenance) ??
+    parseStepChildProvenance(output.childProvenance);
+  if (direct) return direct;
+  if (isRecordObject(output._meta)) {
+    const fromUnderscoreMeta =
+      parseStepChildProvenance(output._meta.childProvenance) ??
+      parseStepChildProvenance(output._meta.child_provenance);
+    if (fromUnderscoreMeta) return fromUnderscoreMeta;
+  }
+  if (isRecordObject(output.meta)) {
+    const fromMeta =
+      parseStepChildProvenance(output.meta.childProvenance) ??
+      parseStepChildProvenance(output.meta.child_provenance);
+    if (fromMeta) return fromMeta;
+  }
+  return null;
+}
+
+function extractStepChildProvenance(step: StudioRunStep): StepChildProvenance | null {
+  const raw = step as unknown as Record<string, unknown>;
+  return (
+    parseStepChildProvenance(raw.childProvenance ?? raw.child_provenance) ??
+    extractOutputChildProvenance(step.output)
+  );
+}
+
 export function isStepSimulated(
   step: Pick<StudioRunStep, 'provenance' | 'simulated' | 'output'>,
 ): boolean {
+  if (
+    step.provenance === 'unattested' ||
+    step.provenance === 'internal' ||
+    step.provenance === 'live'
+  ) {
+    return false;
+  }
   return step.provenance === 'simulated' || step.simulated === true || hasSimulatedOutputMarker(step.output);
 }
 
@@ -161,27 +224,148 @@ export interface RunProvenanceClassification {
   readonly hasSimulatedSignal: boolean;
 }
 
-function collectDefinitionNodeMap(definition?: StudioFlow | null): Map<string, StudioNode> {
-  const map = new Map<string, StudioNode>();
-  if (!definition) return map;
-  if (definition.trigger?.id) map.set(definition.trigger.id, definition.trigger);
-  const visit = (nodes: readonly StudioNode[] | undefined) => {
-    if (!Array.isArray(nodes)) return;
-    for (const node of nodes) {
-      if (!node || typeof node.id !== 'string' || !node.id) continue;
-      if (!map.has(node.id)) map.set(node.id, node);
-      if (isRecordObject(node.body) && Array.isArray(node.body.nodes)) {
-        visit(node.body.nodes as StudioNode[]);
-      } else if (Array.isArray(node.body)) {
-        visit(node.body as StudioNode[]);
-      }
-      if (isRecordObject(node.subflow) && Array.isArray(node.subflow.nodes)) {
-        visit(node.subflow.nodes as StudioNode[]);
+function collectDefinitionGraphFacts(definition?: StudioFlow | null): {
+  readonly nodesById: Map<string, StudioNode>;
+  readonly externalCapableCompositeNodeIds: ReadonlySet<string>;
+} {
+  const nodesById = new Map<string, StudioNode>();
+  const externalCapableCompositeNodeIds = new Set<string>();
+  if (!definition) return { nodesById, externalCapableCompositeNodeIds };
+  if (definition.trigger?.id) nodesById.set(definition.trigger.id, definition.trigger);
+
+  const isDirectExternal = (node: StudioNode): boolean => {
+    const nodeType = typeof node.type === 'string' ? node.type : '';
+    const hasTool = typeof node.tool === 'string' && node.tool.trim().length > 0;
+    return (nodeType !== 'subflow' && EXTERNAL_PROVENANCE_STEP_TYPES.has(nodeType)) || hasTool;
+  };
+
+  const visitGraph = (
+    rawNodes: unknown,
+    rawEdges: unknown,
+    depth: number,
+  ): boolean => {
+    if (depth > 16) return true;
+    if (!Array.isArray(rawNodes)) return false;
+
+    const levelNodes = new Map<string, StudioNode>();
+    for (const rawNode of rawNodes) {
+      if (!isRecordObject(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id) continue;
+      const node = rawNode as unknown as StudioNode;
+      if (!levelNodes.has(node.id)) levelNodes.set(node.id, node);
+    }
+
+    const levelOutgoing = new Map<string, Set<string>>();
+    const levelItemTargets = new Map<string, Set<string>>();
+    if (Array.isArray(rawEdges)) {
+      for (const rawEdge of rawEdges) {
+        if (!isRecordObject(rawEdge)) continue;
+        if (typeof rawEdge.from !== 'string' || typeof rawEdge.to !== 'string' || !rawEdge.from || !rawEdge.to) {
+          continue;
+        }
+        let outgoing = levelOutgoing.get(rawEdge.from);
+        if (!outgoing) {
+          outgoing = new Set<string>();
+          levelOutgoing.set(rawEdge.from, outgoing);
+        }
+        outgoing.add(rawEdge.to);
+        if (rawEdge.port === 'item') {
+          let targets = levelItemTargets.get(rawEdge.from);
+          if (!targets) {
+            targets = new Set<string>();
+            levelItemTargets.set(rawEdge.from, targets);
+          }
+          targets.add(rawEdge.to);
+        }
       }
     }
+
+    const cache = new Map<string, boolean>();
+    const active = new Set<string>();
+
+    const evaluateNode = (node: StudioNode): boolean => {
+      if (!nodesById.has(node.id)) nodesById.set(node.id, node);
+      if (cache.has(node.id)) return cache.get(node.id)!;
+      if (active.has(node.id)) return false;
+      active.add(node.id);
+
+      const nodeType = typeof node.type === 'string' ? node.type : '';
+      const hasTool = typeof node.tool === 'string' && node.tool.trim().length > 0;
+      const raw = node as unknown as Record<string, unknown>;
+      let externalCapable = false;
+
+      if (nodeType === 'for_each') {
+        let bodyHasExternal = false;
+        if (isRecordObject(raw.body)) {
+          bodyHasExternal = visitGraph(raw.body.nodes, raw.body.edges, depth + 1);
+        } else if (Array.isArray(raw.body)) {
+          bodyHasExternal = visitGraph(raw.body, undefined, depth + 1);
+        } else {
+          const seeds = levelItemTargets.get(node.id);
+          if (seeds && seeds.size > 0) {
+            const visited = new Set<string>();
+            const queue = [...seeds];
+            while (queue.length > 0) {
+              const targetId = queue.shift()!;
+              if (targetId === node.id || visited.has(targetId)) continue;
+              const targetNode = levelNodes.get(targetId);
+              if (!targetNode) continue;
+              visited.add(targetId);
+              if (evaluateNode(targetNode)) bodyHasExternal = true;
+              const nextTargets = levelOutgoing.get(targetId);
+              if (nextTargets) {
+                for (const nextId of nextTargets) {
+                  if (!visited.has(nextId)) queue.push(nextId);
+                }
+              }
+            }
+          }
+        }
+        if (bodyHasExternal) externalCapableCompositeNodeIds.add(node.id);
+        externalCapable = bodyHasExternal || hasTool;
+      } else if (nodeType === 'subflow') {
+        const inlineDef =
+          isRecordObject(raw.definition) && Array.isArray(raw.definition.nodes)
+            ? raw.definition
+            : isRecordObject(raw.subflow) && Array.isArray(raw.subflow.nodes)
+              ? raw.subflow
+              : null;
+        if (inlineDef !== null) {
+          const subflowHasExternal = visitGraph(inlineDef.nodes, inlineDef.edges, depth + 1);
+          if (subflowHasExternal) externalCapableCompositeNodeIds.add(node.id);
+          externalCapable = subflowHasExternal || hasTool;
+        } else {
+          externalCapableCompositeNodeIds.add(node.id);
+          externalCapable = true;
+        }
+      } else {
+        if (isRecordObject(raw.body) && Array.isArray(raw.body.nodes)) {
+          visitGraph(raw.body.nodes, raw.body.edges, depth + 1);
+        } else if (Array.isArray(raw.body)) {
+          visitGraph(raw.body, undefined, depth + 1);
+        }
+        if (isRecordObject(raw.subflow) && Array.isArray(raw.subflow.nodes)) {
+          visitGraph(raw.subflow.nodes, raw.subflow.edges, depth + 1);
+        }
+        if (isRecordObject(raw.definition) && Array.isArray(raw.definition.nodes)) {
+          visitGraph(raw.definition.nodes, raw.definition.edges, depth + 1);
+        }
+        externalCapable = isDirectExternal(node);
+      }
+
+      active.delete(node.id);
+      cache.set(node.id, externalCapable);
+      return externalCapable;
+    };
+
+    let anyExternal = false;
+    for (const node of levelNodes.values()) {
+      if (evaluateNode(node)) anyExternal = true;
+    }
+    return anyExternal;
   };
-  visit(definition.nodes);
-  return map;
+
+  visitGraph(definition.nodes, definition.edges, 0);
+  return { nodesById, externalCapableCompositeNodeIds };
 }
 
 function parseRawIssueItem(value: unknown): StudioRunReconciliationIssueItem | null {
@@ -423,8 +607,9 @@ export function classifyRunProvenance(
   const hasSimFlag = run.has_simulated_steps === true || run.hasSimulatedSteps === true;
 
   if (effectiveSteps && effectiveSteps.length > 0) {
-    const nodesById = collectDefinitionNodeMap(definition);
+    const { nodesById, externalCapableCompositeNodeIds } = collectDefinitionGraphFacts(definition);
     const triggerId = definition?.trigger?.id;
+    const explicitRunMode = run.provenanceMode ?? run.provenance_mode;
 
     let simulatedStepCount = 0;
     let liveStepCount = 0;
@@ -437,6 +622,57 @@ export function classifyRunProvenance(
     // Aggregate across ALL executed external step records across ALL attempts (never collapse to max attempt).
     for (const step of effectiveSteps) {
       const nodeId = step.nodeId;
+      const defNode = nodesById.get(nodeId);
+      const resolvedType = step.type ?? defNode?.type;
+      const isExternalCapableComposite =
+        externalCapableCompositeNodeIds.has(nodeId) ||
+        (!definition && resolvedType === 'subflow');
+
+      if (isExternalCapableComposite) {
+        if (
+          step.status === 'waiting_approval' ||
+          step.status === 'waiting' ||
+          step.status === 'running' ||
+          step.status === 'skipped' ||
+          step.status === 'cancelled' ||
+          step.status === 'pending' ||
+          step.status === 'queued'
+        ) {
+          continue;
+        }
+        const childProv = extractStepChildProvenance(step);
+        if (childProv !== null) {
+          if (childProv.liveCount === 0 && childProv.unattestedCount === 0 && childProv.simulatedCount > 0) {
+            simulatedStepCount += 1;
+          } else if (childProv.liveCount > 0 && childProv.simulatedCount === 0 && childProv.unattestedCount === 0) {
+            liveStepCount += 1;
+            affirmativeLiveExternalCount += 1;
+          } else if (childProv.liveCount > 0 && childProv.simulatedCount > 0) {
+            simulatedStepCount += 1;
+            liveStepCount += 1;
+            affirmativeLiveExternalCount += 1;
+            if (childProv.unattestedCount > 0) unattestedExternalStepCount += 1;
+          } else {
+            unattestedExternalStepCount += 1;
+            if (childProv.simulatedCount > 0) simulatedStepCount += 1;
+            if (childProv.liveCount > 0) {
+              liveStepCount += 1;
+              affirmativeLiveExternalCount += 1;
+            }
+          }
+          continue;
+        }
+        if (step.provenance === 'simulated') {
+          simulatedStepCount += 1;
+        } else if (step.provenance === 'live') {
+          liveStepCount += 1;
+          affirmativeLiveExternalCount += 1;
+        } else {
+          unattestedExternalStepCount += 1;
+        }
+        continue;
+      }
+
       if (step.provenance !== undefined) {
         if (step.provenance === 'simulated') {
           simulatedStepCount += 1;
@@ -449,20 +685,25 @@ export function classifyRunProvenance(
         continue;
       }
 
-      const defNode = nodesById.get(nodeId);
-      const resolvedType = step.type ?? defNode?.type;
       if (resolvedType === undefined) hadUnknownNodeTypes = true;
-      const isExternal =
-        resolvedType !== undefined
+      const isPurelyInternalInlineSubflow =
+        defNode?.type === 'subflow' &&
+        !isExternalCapableComposite &&
+        typeof defNode.tool !== 'string' &&
+        typeof step.toolName !== 'string';
+      const isExternal = isPurelyInternalInlineSubflow
+        ? false
+        : resolvedType !== undefined
           ? EXTERNAL_PROVENANCE_STEP_TYPES.has(resolvedType) ||
             typeof defNode?.tool === 'string' ||
             typeof step.toolName === 'string'
           : triggerId === undefined || nodeId !== triggerId;
-      const isInternalOnly =
-        !isExternal &&
-        (resolvedType !== undefined
-          ? INTERNAL_PROVENANCE_STEP_TYPES.has(resolvedType)
-          : triggerId !== undefined && nodeId === triggerId);
+      const isInternalOnly = isPurelyInternalInlineSubflow
+        ? true
+        : !isExternal &&
+          (resolvedType !== undefined
+            ? INTERNAL_PROVENANCE_STEP_TYPES.has(resolvedType)
+            : triggerId !== undefined && nodeId === triggerId);
 
       if (isStepSimulated(step)) {
         simulatedStepCount += 1;
@@ -578,6 +819,21 @@ export function classifyRunProvenance(
       );
     }
 
+    // Never allow incomplete local step heuristics to downgrade server-reported live/mixed/unattested
+    // provenance into a false `fully_simulated` (`confirmsZeroLiveWrites = true`) classification.
+    if (summary && summary.liveStepCount > 0) {
+      liveStepCount = Math.max(liveStepCount, summary.liveStepCount);
+    }
+    if (summary && summary.unattestedExternalStepCount > 0) {
+      unattestedExternalStepCount = Math.max(
+        unattestedExternalStepCount,
+        summary.unattestedExternalStepCount,
+      );
+    }
+    if ((summary?.provenanceMode === 'mixed' || explicitRunMode === 'mixed') && liveStepCount === 0) {
+      liveStepCount = 1;
+    }
+
     if (
       summary &&
       summary.provenanceMode === 'unknown' &&
@@ -590,6 +846,12 @@ export function classifyRunProvenance(
         summary.unattestedExternalStepCount,
         1,
       );
+    } else if (
+      explicitRunMode === 'unknown' &&
+      liveStepCount === 0 &&
+      unattestedExternalStepCount === 0
+    ) {
+      unattestedExternalStepCount = 1;
     }
 
     const recordedStepCount = Math.max(effectiveSteps.length, summary?.recordedStepCount ?? 0);

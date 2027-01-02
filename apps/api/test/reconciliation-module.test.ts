@@ -10,8 +10,10 @@ import {
   ALLOWED_RECONCILIATION_CATEGORIES,
   RECONCILIATION_RESOLUTIONS_NAMESPACE,
   SIMULATED_STEPS_NAMESPACE,
+  STEP_CHILD_PROVENANCE_NAMESPACE,
   classifyPersistedStepProvenance,
   collectDefinitionGraphFacts,
+  resolveDefinitionStepScope,
   decodeReconciliationCursor,
   encodeReconciliationCursor,
   extractSimulatedStepIds,
@@ -298,4 +300,222 @@ test('step alias matching, timestamp selection, and attention predicates honor d
     }),
     false,
   );
+});
+
+test('P1-13: collectDefinitionGraphFacts identifies external-capable for_each and subflow composites recursively', () => {
+  const facts = collectDefinitionGraphFacts({
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'loop_obj_ext',
+        type: 'for_each',
+        body: { nodes: [{ id: 'inner_http', type: 'http_request' }] },
+      },
+      {
+        id: 'loop_arr_ext',
+        type: 'for_each',
+        body: [{ id: 'inner_tool', type: 'connect_tool', tool: 'shopify_tag' }],
+      },
+      {
+        id: 'loop_edge_ext',
+        type: 'for_each',
+      },
+      { id: 'edge_inner_shape', type: 'transform' },
+      { id: 'edge_inner_write', type: 'http_request' },
+      {
+        id: 'loop_nested_ext',
+        type: 'for_each',
+        body: {
+          nodes: [
+            {
+              id: 'inner_loop',
+              type: 'for_each',
+              body: [{ id: 'deep_write', type: 'connect_tool', tool: 'stripe_capture' }],
+            },
+          ],
+        },
+      },
+      {
+        id: 'loop_internal_only',
+        type: 'for_each',
+        body: { nodes: [{ id: 'pure_shape', type: 'transform' }, { id: 'pure_noop', type: 'noop' }] },
+      },
+      {
+        id: 'sub_embedded_ext',
+        type: 'subflow',
+        definition: { nodes: [{ id: 'sub_write', type: 'http_request' }] },
+      },
+      {
+        id: 'sub_external_ref',
+        type: 'subflow',
+        flowSlug: 'downstream-writer',
+        flowVersionId: 'ver_1',
+      },
+      {
+        id: 'sub_embedded_internal',
+        type: 'subflow',
+        definition: { nodes: [{ id: 'sub_shape', type: 'transform' }] },
+      },
+    ],
+    edges: [
+      { from: 'loop_edge_ext', port: 'item', to: 'edge_inner_shape' },
+      { from: 'edge_inner_shape', port: 'out', to: 'edge_inner_write' },
+    ],
+  });
+
+  assert.equal(STEP_CHILD_PROVENANCE_NAMESPACE, '_step_child_provenance');
+  for (const id of [
+    'loop_obj_ext',
+    'loop_arr_ext',
+    'loop_edge_ext',
+    'loop_nested_ext',
+    'inner_loop',
+    'sub_embedded_ext',
+    'sub_external_ref',
+  ]) {
+    assert.equal(facts.externalCapableCompositeNodeIds.has(id), true, `expected ${id} to be external-capable composite`);
+    assert.deepEqual(resolveDefinitionStepScope(id, facts), {
+      isInternalOnly: false,
+      isExternalCapableComposite: true,
+    });
+  }
+  for (const id of ['loop_internal_only', 'sub_embedded_internal']) {
+    assert.equal(facts.externalCapableCompositeNodeIds.has(id), false, `expected ${id} to be internal-only`);
+    assert.deepEqual(resolveDefinitionStepScope(id, facts), {
+      isInternalOnly: true,
+      isExternalCapableComposite: false,
+    });
+  }
+});
+
+test('P1-13: simulated top-level query plus unattested external-capable for_each or subflow NEVER reports fully_simulated', () => {
+  const loopFlowDef = {
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'lookup', type: 'query', tool: 'shopify_get_order' },
+      {
+        id: 'each_order',
+        type: 'for_each',
+        body: {
+          nodes: [{ id: 'post_erp', type: 'http_request', method: 'POST', url: 'https://erp.example.test/orders' }],
+        },
+      },
+    ],
+  };
+
+  // 1. Historical / legacy batch without child provenance -> unknown, unattested_external_step_count = 1
+  const historical = summarizeRunReconciliation({
+    flow_definition_json: loopFlowDef,
+    simulated_step_ids: { step_lookup: true },
+    step_facts: [
+      { id: 'step_lookup', node_id: 'lookup', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+      { id: 'step_loop', node_id: 'each_order', attempt: 1, status: 'succeeded', has_output_json: true },
+    ],
+  }).summary;
+  assert.equal(historical.provenance_mode, 'unknown');
+  assert.equal(historical.simulated_step_count, 1);
+  assert.equal(historical.live_step_count, 0);
+  assert.equal(historical.unattested_external_step_count, 1);
+  assert.equal(
+    historical.unresolved_items.some(i => i.category === 'unknown_provenance_run' && i.node_id === 'each_order'),
+    true,
+  );
+
+  // Step-detail normalizeStepRow must classify the loop step as unattested (NEVER internal!)
+  const graphFacts = collectDefinitionGraphFacts(loopFlowDef);
+  const scope = resolveDefinitionStepScope('each_order', graphFacts);
+  const normalizedLoop = normalizeStepRow(
+    { id: 'step_loop', node_id: 'each_order', status: 'succeeded', output_json: [{ ok: true }] },
+    false,
+    scope,
+  );
+  assert.equal(normalizedLoop.provenance, 'unattested');
+  assert.equal('simulated' in normalizedLoop, false);
+
+  // 2. Attested all-simulated loop -> fully_simulated
+  const allSimulated = summarizeRunReconciliation({
+    flow_definition_json: loopFlowDef,
+    simulated_step_ids: { step_lookup: true },
+    step_child_provenance: {
+      step_loop: { simulated_count: 2, live_count: 0, unattested_count: 0 },
+    },
+    step_facts: [
+      { id: 'step_lookup', node_id: 'lookup', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+      { id: 'step_loop', node_id: 'each_order', attempt: 1, status: 'succeeded', has_output_json: true },
+    ],
+  }).summary;
+  assert.equal(allSimulated.provenance_mode, 'fully_simulated');
+  assert.equal(allSimulated.simulated_step_count, 2);
+  assert.equal(allSimulated.live_step_count, 0);
+  assert.equal(allSimulated.unattested_external_step_count, 0);
+
+  // 3. Attested live loop with simulated top-level query -> mixed
+  const liveLoop = summarizeRunReconciliation({
+    flow_definition_json: loopFlowDef,
+    simulated_step_ids: { step_lookup: true },
+    step_child_provenance: {
+      step_loop: { simulated_count: 0, live_count: 2, unattested_count: 0 },
+    },
+    step_facts: [
+      { id: 'step_lookup', node_id: 'lookup', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+      { id: 'step_loop', node_id: 'each_order', attempt: 1, status: 'succeeded', has_output_json: true },
+    ],
+  }).summary;
+  assert.equal(liveLoop.provenance_mode, 'mixed');
+  assert.equal(liveLoop.simulated_step_count, 1);
+  assert.equal(liveLoop.live_step_count, 1);
+  assert.equal(liveLoop.unattested_external_step_count, 0);
+
+  // 4. Attested mixed loop (both simulated and live children inside same loop) -> mixed even without top-level query
+  const mixedLoop = summarizeRunReconciliation({
+    flow_definition_json: loopFlowDef,
+    step_facts: [
+      {
+        id: 'step_loop',
+        node_id: 'each_order',
+        attempt: 1,
+        status: 'succeeded',
+        has_output_json: true,
+        out_child_provenance: { simulatedCount: 1, liveCount: 1, unattestedCount: 0 },
+      },
+    ],
+  }).summary;
+  assert.equal(mixedLoop.provenance_mode, 'mixed');
+  assert.equal(mixedLoop.simulated_step_count, 1);
+  assert.equal(mixedLoop.live_step_count, 1);
+  assert.equal(mixedLoop.unattested_external_step_count, 0);
+
+  // 5. Partial unattested children inside loop -> unknown (never fully_simulated)
+  const partialUnattested = summarizeRunReconciliation({
+    flow_definition_json: loopFlowDef,
+    simulated_step_ids: { step_lookup: true },
+    step_child_provenance: {
+      step_loop: { simulated_count: 1, live_count: 0, unattested_count: 1 },
+    },
+    step_facts: [
+      { id: 'step_lookup', node_id: 'lookup', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+      { id: 'step_loop', node_id: 'each_order', attempt: 1, status: 'succeeded', has_output_json: true },
+    ],
+  }).summary;
+  assert.equal(partialUnattested.provenance_mode, 'unknown');
+  assert.equal(partialUnattested.unattested_external_step_count, 1);
+
+  // 6. External-referenced subflow without child provenance cannot claim fully_simulated even with a stray simulated output marker
+  const subflowDef = {
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'lookup', type: 'query', tool: 'shopify_get_order' },
+      { id: 'child_write', type: 'subflow', flowSlug: 'write-order', flowVersionId: 'ver_1' },
+    ],
+  };
+  const subflowSummary = summarizeRunReconciliation({
+    flow_definition_json: subflowDef,
+    simulated_step_ids: { step_lookup: true },
+    step_facts: [
+      { id: 'step_lookup', node_id: 'lookup', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+      { id: 'step_sub', node_id: 'child_write', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+    ],
+  }).summary;
+  assert.equal(subflowSummary.provenance_mode, 'unknown');
+  assert.equal(subflowSummary.unattested_external_step_count, 1);
 });

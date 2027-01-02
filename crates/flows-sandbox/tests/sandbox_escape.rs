@@ -118,23 +118,40 @@ async fn check_deadline() {
         timeout_ms: HARD_MAX_TIMEOUT_MS,
         ..Default::default()
     };
-    let complete_start = Instant::now();
-    let complete = sandbox
+    // Warm module compilation and cache outside timeout calibration so the
+    // deadline is calibrated against cached executions, never cold compile time.
+    let warmup = sandbox
         .execute(&wasm, json!(4), limits.clone())
         .await
         .unwrap();
-    let complete_elapsed = complete_start.elapsed();
-    assert_eq!(complete.output, json!(4));
-    assert!(complete.fuel_consumed > 100_000 && complete.fuel_consumed < HARD_MAX_FUEL);
-    let complete_ms = complete_elapsed.as_millis() as u64;
-    let timeout_ms = if complete_ms >= 45 {
-        (complete_ms / 3).clamp(15, 40)
+    assert_eq!(warmup.output, json!(4));
+    assert!(warmup.fuel_consumed > 100_000 && warmup.fuel_consumed < HARD_MAX_FUEL);
+    assert_eq!(sandbox.cache().misses(), 1);
+    assert_eq!(sandbox.cache().hits(), 0);
+
+    const WARM_CALIBRATION_RUNS: usize = 3;
+    let mut warm_samples = Vec::with_capacity(WARM_CALIBRATION_RUNS);
+    for _ in 0..WARM_CALIBRATION_RUNS {
+        let sample_start = Instant::now();
+        let complete = sandbox
+            .execute(&wasm, json!(4), limits.clone())
+            .await
+            .unwrap();
+        warm_samples.push(sample_start.elapsed());
+        assert_eq!(complete.output, json!(4));
+        assert_eq!(complete.fuel_consumed, warmup.fuel_consumed);
+    }
+    warm_samples.sort();
+    let warm_median = warm_samples[warm_samples.len() / 2];
+    let warm_ms = warm_median.as_millis() as u64;
+    let timeout_ms = if warm_ms >= 45 {
+        (warm_ms / 3).clamp(15, 40)
     } else {
-        (complete_ms / 3).max(1)
+        (warm_ms / 3).max(1)
     };
     assert!(
-        complete_elapsed > Duration::from_millis(timeout_ms * 2),
-        "finite computation ({complete_elapsed:?}) must exceed 2x timeout ({timeout_ms}ms)"
+        warm_median > Duration::from_millis(timeout_ms * 2),
+        "warm finite computation median ({warm_median:?}, samples={warm_samples:?}) must exceed 2x timeout ({timeout_ms}ms)"
     );
     limits.timeout_ms = timeout_ms;
     let start = Instant::now();
@@ -156,9 +173,10 @@ async fn check_deadline() {
     let elapsed = start.elapsed();
     assert!(
         elapsed < Duration::from_millis(timeout_ms + 150),
-        "{elapsed:?} (timeout_ms={timeout_ms}, complete_elapsed={complete_elapsed:?})"
+        "{elapsed:?} (timeout_ms={timeout_ms}, warm_median={warm_median:?}, warm_samples={warm_samples:?})"
     );
-    assert_eq!(sandbox.cache().hits(), 1);
+    assert_eq!(sandbox.cache().misses(), 1);
+    assert_eq!(sandbox.cache().hits(), (WARM_CALIBRATION_RUNS + 1) as u64);
 }
 
 #[test]
