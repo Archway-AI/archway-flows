@@ -2,6 +2,7 @@ import { canonicalizeJson } from './canonical-json.js';
 
 export type FlowRiskFlagKind =
   | 'new_external_write'
+  | 'external_write_activated'
   | 'external_write_modified'
   | 'removed_approval_gate'
   | 'tool_schema_pin_changed'
@@ -90,10 +91,43 @@ export interface FlowSemanticDiff {
 
 const MAX_TRAVERSAL_DEPTH = 16;
 const LAYOUT_FIELD_KEYS = new Set(['ui', 'position']);
+const COSMETIC_NODE_FIELD_KEYS = new Set([
+  'id',
+  'ui',
+  'position',
+  'label',
+  'title',
+  'description',
+  'notes',
+  'note',
+  'comment',
+  'comments',
+  'color',
+  'icon',
+  'documentation',
+]);
+const SEPARATELY_GOVERNED_WRITE_FIELD_KEYS = new Set([
+  'runMode',
+  'onError',
+  'retry',
+  'approval',
+  'requireApproval',
+  'warrantRef',
+  'warrants',
+  'schemaHash',
+  'governedSchemaHash',
+  'schemaHashes',
+  'toolPins',
+  'approvals',
+  'tools',
+]);
 const READ_ONLY_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const CODE_BODY_FIELDS = ['code', 'language', 'wasmBase64', 'transformSpec'] as const;
 const APPROVAL_INPUT_PIN_FIELDS = ['governedSchemaHash', 'schemaHash', '_governed_schema_hash'] as const;
 const ARRAY_PIN_CONTAINERS = ['tools', 'approvals', 'toolPins'] as const;
+
+type SkippedRunMode = 'draft' | 'dry_run' | 'shadow';
+export type FlowEffectiveRunMode = 'live' | 'manual' | SkippedRunMode;
 
 type EffectiveOnErrorStrategy = 'fail' | 'route' | 'continue' | 'custom';
 
@@ -106,6 +140,7 @@ const ON_ERROR_STRICTNESS: Readonly<Record<EffectiveOnErrorStrategy, number>> = 
 
 interface CollectedFlowGraph {
   readonly nodes: Map<string, Record<string, unknown>>;
+  readonly effectiveRunModes: Map<string, FlowEffectiveRunMode>;
   readonly triggers: Map<string, Record<string, unknown>>;
   readonly tenants: Map<string, Record<string, unknown>>;
   readonly errorRouteTargets: Map<string, Set<string>>;
@@ -298,9 +333,33 @@ function collectErrorRouteEdges(
   }
 }
 
+function normalizeRunMode(node: Record<string, unknown>): FlowEffectiveRunMode {
+  const raw = node.runMode;
+  if (raw === 'draft' || raw === 'dry_run' || raw === 'shadow' || raw === 'manual') {
+    return raw;
+  }
+  return 'live';
+}
+
+function isSkippedRunMode(mode: FlowEffectiveRunMode): mode is SkippedRunMode {
+  return mode === 'draft' || mode === 'dry_run' || mode === 'shadow';
+}
+
+function describeExternalWriteNode(node: Record<string, unknown>): string {
+  const type = typeof node.type === 'string' ? node.type : 'unknown';
+  if (typeof node.tool === 'string') {
+    return `${type} (${node.tool})`;
+  }
+  if (type === 'http_request' && typeof node.method === 'string') {
+    return `${type} ${node.method.toUpperCase()}`;
+  }
+  return type;
+}
+
 function collectNodeList(
   rawNodes: unknown,
   scopePrefix: string,
+  inheritedSkippedMode: SkippedRunMode | null,
   out: CollectedFlowGraph,
   active: Set<object>,
   depth: number,
@@ -312,22 +371,27 @@ function collectNodeList(
     active.add(entry);
     try {
       const scopedId = qualifyScope(scopePrefix, entry.id);
+      const ownMode = normalizeRunMode(entry);
+      const effectiveMode: FlowEffectiveRunMode = inheritedSkippedMode ?? ownMode;
+      const childSkippedMode: SkippedRunMode | null =
+        inheritedSkippedMode ?? (isSkippedRunMode(ownMode) ? ownMode : null);
       if (!out.nodes.has(scopedId)) {
         out.nodes.set(scopedId, entry);
+        out.effectiveRunModes.set(scopedId, effectiveMode);
       }
       if (entry.type === 'for_each') {
         const loopPrefix = `${scopedId} > for_each`;
         if (Array.isArray(entry.body)) {
-          collectNodeList(entry.body, loopPrefix, out, active, depth + 1);
+          collectNodeList(entry.body, loopPrefix, childSkippedMode, out, active, depth + 1);
         } else if (isPlainRecord(entry.body)) {
           collectErrorRouteEdges(entry.body.edges, loopPrefix, out.errorRouteTargets);
           if (Array.isArray(entry.body.nodes)) {
-            collectNodeList(entry.body.nodes, loopPrefix, out, active, depth + 1);
+            collectNodeList(entry.body.nodes, loopPrefix, childSkippedMode, out, active, depth + 1);
           }
         }
       } else if (entry.type === 'subflow' && isPlainRecord(entry.definition)) {
         const subflowPrefix = `${scopedId} > subflow`;
-        collectDefinitionGraph(entry.definition, subflowPrefix, out, active, depth + 1);
+        collectDefinitionGraph(entry.definition, subflowPrefix, childSkippedMode, out, active, depth + 1);
       }
     } finally {
       active.delete(entry);
@@ -338,6 +402,7 @@ function collectNodeList(
 function collectDefinitionGraph(
   definition: Record<string, unknown>,
   scopePrefix: string,
+  inheritedSkippedMode: SkippedRunMode | null,
   out: CollectedFlowGraph,
   active: Set<object>,
   depth: number,
@@ -352,7 +417,7 @@ function collectDefinitionGraph(
       out.tenants.set(qualifyScope(scopePrefix, 'tenant'), definition.tenant);
     }
     collectErrorRouteEdges(definition.edges, scopePrefix, out.errorRouteTargets);
-    collectNodeList(definition.nodes, scopePrefix, out, active, depth);
+    collectNodeList(definition.nodes, scopePrefix, inheritedSkippedMode, out, active, depth);
   } finally {
     active.delete(definition);
   }
@@ -361,11 +426,12 @@ function collectDefinitionGraph(
 function collectFlowGraph(flow: Record<string, unknown>): CollectedFlowGraph {
   const out: CollectedFlowGraph = {
     nodes: new Map<string, Record<string, unknown>>(),
+    effectiveRunModes: new Map<string, FlowEffectiveRunMode>(),
     triggers: new Map<string, Record<string, unknown>>(),
     tenants: new Map<string, Record<string, unknown>>(),
     errorRouteTargets: new Map<string, Set<string>>(),
   };
-  collectDefinitionGraph(flow, '', out, new Set<object>(), 0);
+  collectDefinitionGraph(flow, '', null, out, new Set<object>(), 0);
   return out;
 }
 
@@ -421,6 +487,48 @@ function isExternalWriteNode(node: Record<string, unknown>): boolean {
   return false;
 }
 
+function findChangedMaterialWriteFields(
+  beforeNode: Record<string, unknown>,
+  afterNode: Record<string, unknown>,
+): string[] {
+  const afterType = typeof afterNode.type === 'string' ? afterNode.type : '';
+  const keys = new Set<string>([...Object.keys(beforeNode), ...Object.keys(afterNode)]);
+  const changed: string[] = [];
+
+  for (const field of [...keys].sort(compareLex)) {
+    if (
+      field === 'type' ||
+      COSMETIC_NODE_FIELD_KEYS.has(field) ||
+      SEPARATELY_GOVERNED_WRITE_FIELD_KEYS.has(field)
+    ) {
+      continue;
+    }
+    if (afterType === 'http_request' && field === 'method') {
+      const beforeMethod = typeof beforeNode.method === 'string' ? beforeNode.method.toUpperCase() : 'GET';
+      const afterMethod = typeof afterNode.method === 'string' ? afterNode.method.toUpperCase() : 'GET';
+      if (beforeMethod !== afterMethod) changed.push(field);
+      continue;
+    }
+    if ((afterType === 'agent_loop' || afterType === 'agent') && field === 'allowedTools') {
+      const beforeTools = new Set(
+        Array.isArray(beforeNode.allowedTools)
+          ? beforeNode.allowedTools.filter((t): t is string => typeof t === 'string')
+          : [],
+      );
+      const addedTools = Array.isArray(afterNode.allowedTools)
+        ? afterNode.allowedTools.filter((t): t is string => typeof t === 'string' && !beforeTools.has(t))
+        : [];
+      if (addedTools.length > 0) changed.push(field);
+      continue;
+    }
+    if (!valuesEqual(beforeNode[field], afterNode[field])) {
+      changed.push(field);
+    }
+  }
+
+  return changed;
+}
+
 function describeWriteModification(
   beforeNode: Record<string, unknown>,
   afterNode: Record<string, unknown>,
@@ -464,6 +572,10 @@ function describeWriteModification(
       return `External write agent allowedTools added: ${addedTools.sort(compareLex).join(', ')}`;
     }
   }
+  const changedMaterialFields = findChangedMaterialWriteFields(beforeNode, afterNode);
+  if (changedMaterialFields.length > 0) {
+    return `External write material inputs changed (${changedMaterialFields.join(', ')})`;
+  }
   return null;
 }
 
@@ -488,8 +600,9 @@ function extractWarrantedTools(node: Record<string, unknown>): Set<string> {
 }
 
 function hasApprovalGate(node: Record<string, unknown>): boolean {
-  if (node.type === 'approval') return true;
-  if (node.runMode === 'manual') return true;
+  const mode = normalizeRunMode(node);
+  if (node.type === 'approval') return !isSkippedRunMode(mode);
+  if (mode === 'manual') return true;
   if (node.warrantRef !== undefined && node.warrantRef !== null) return true;
   if (extractWarrantedTools(node).size > 0) return true;
   const approval = node.approval;
@@ -937,14 +1050,11 @@ export function diffFlowDefinitions(
 
     if (!beforeNode && afterNode) {
       if (isExternalWriteNode(afterNode)) {
-        const descriptor = typeof afterNode.tool === 'string'
-          ? `${afterNode.type} (${afterNode.tool})`
-          : `${afterNode.type}${typeof afterNode.method === 'string' ? ` ${afterNode.method.toUpperCase()}` : ''}`;
         riskFlags.push({
           kind: 'new_external_write',
           severity: 'high',
           target: id,
-          message: `Added external write node ${descriptor}`,
+          message: `Added external write node ${describeExternalWriteNode(afterNode)}`,
           after: summarizeNode(afterNode),
         });
       }
@@ -990,6 +1100,11 @@ export function diffFlowDefinitions(
 
     const beforeWrite = isExternalWriteNode(beforeNode);
     const afterWrite = isExternalWriteNode(afterNode);
+    const beforeMode = beforeGraph.effectiveRunModes.get(id) ?? normalizeRunMode(beforeNode);
+    const afterMode = afterGraph.effectiveRunModes.get(id) ?? normalizeRunMode(afterNode);
+    const beforeSkipped = isSkippedRunMode(beforeMode);
+    const afterSkipped = isSkippedRunMode(afterMode);
+
     if (!beforeWrite && afterWrite) {
       riskFlags.push({
         kind: 'new_external_write',
@@ -1000,33 +1115,48 @@ export function diffFlowDefinitions(
         after: summarizeNode(afterNode),
       });
     } else if (beforeWrite && afterWrite) {
-      const writeModMsg = describeWriteModification(beforeNode, afterNode);
-      if (writeModMsg !== null) {
+      if (beforeSkipped && !afterSkipped) {
         riskFlags.push({
-          kind: 'external_write_modified',
+          kind: 'external_write_activated',
           severity: 'high',
           target: id,
-          message: writeModMsg,
-          before: summarizeNode(beforeNode),
-          after: summarizeNode(afterNode),
+          message: `Activated previously ${beforeMode} external write (${describeExternalWriteNode(afterNode)}) from ${beforeMode} to ${afterMode}`,
+          before: { ...summarizeNode(beforeNode), runMode: beforeMode },
+          after: { ...summarizeNode(afterNode), runMode: afterMode },
         });
+      } else if (!beforeSkipped && !afterSkipped) {
+        const writeModMsg = describeWriteModification(beforeNode, afterNode);
+        if (writeModMsg !== null) {
+          riskFlags.push({
+            kind: 'external_write_modified',
+            severity: 'high',
+            target: id,
+            message: writeModMsg,
+            before: summarizeNode(beforeNode),
+            after: summarizeNode(afterNode),
+          });
+        }
       }
     }
 
-    if (hasApprovalGate(beforeNode) && !hasApprovalGate(afterNode)) {
+    const disabledNonApprovalNode = beforeNode.type !== 'approval' && afterSkipped;
+    if (hasApprovalGate(beforeNode) && !hasApprovalGate(afterNode) && !disabledNonApprovalNode) {
+      const ownAfterMode = normalizeRunMode(afterNode);
       riskFlags.push({
         kind: 'removed_approval_gate',
         severity: 'high',
         target: id,
-        message: 'Removed approval requirement from node',
+        message: beforeNode.type === 'approval' && isSkippedRunMode(ownAfterMode)
+          ? `Approval gate node disabled via runMode=${ownAfterMode}`
+          : 'Removed approval requirement from node',
         before: beforeNode.type === 'approval'
           ? 'approval'
           : (beforeNode.approval ?? beforeNode.warrantRef ?? beforeNode.warrants ?? beforeNode.runMode),
         after: afterNode.type === 'approval'
-          ? 'approval'
+          ? (isSkippedRunMode(ownAfterMode) ? ownAfterMode : 'approval')
           : (afterNode.approval ?? afterNode.warrantRef ?? afterNode.warrants ?? afterNode.runMode ?? null),
       });
-    } else {
+    } else if (!disabledNonApprovalNode) {
       const beforeWarranted = extractWarrantedTools(beforeNode);
       const afterWarranted = extractWarrantedTools(afterNode);
       const afterAllowedTools = new Set(
