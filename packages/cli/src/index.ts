@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
 import { buildFlowsConfigEnvelope, classifyDryRunStepExecutionKind, diffFlowDocuments, findUnresolvedMigrationBlockers, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
-import { computeSimulationVerificationSummary, exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind, type SimulationVerificationSummary } from '@archwayai/flows-extensions';
+import { analyzeSimulationInconclusiveProvenance, computeSimulationVerificationSummary, exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind, type SimulationVerificationSummary } from '@archwayai/flows-extensions';
 import { attachImportWarningHints, attachValidationHints, formatValidationDiagnosticsHuman, suggestImportWarningHint, suggestValidationHint } from './diagnostics.js';
 import { runDoctorCommand, type DoctorProbeOverrides } from './doctor.js';
 import { buildSampleTriggerFixture, DEFAULT_FLOW_DIFF_GUARD_REF, renderFlowsGuardWorkflow, runInitMigrationScaffold } from './init-scaffold.js';
@@ -747,6 +747,16 @@ type DryRunSimulationOptionsWithCode = DryRunSimulationOptions & {
 
 type DryRunStepTraceWithExecutionKind = DryRunStepTrace & {
   readonly executionKind?: DryRunStepProvenanceKind;
+  readonly missingFixtures?: readonly string[];
+  readonly inconclusiveReasons?: readonly string[];
+};
+
+type DryRunSimulationResultWithProvenanceHints = Omit<DryRunSimulationResult, 'steps'> & {
+  readonly steps: readonly DryRunStepTraceWithExecutionKind[];
+  readonly trace?: readonly DryRunStepTraceWithExecutionKind[];
+  readonly inconclusive?: readonly string[];
+  readonly missingFixtures?: readonly string[];
+  readonly inconclusiveReasons?: readonly string[];
 };
 
 export interface DryRunStepProvenance {
@@ -780,16 +790,6 @@ const DRY_RUN_MAX_FALLBACK_CODE_PASSES = 64;
 const JS_CODE_LANGUAGES = new Set(['javascript', 'js', 'typescript', 'ts']);
 const EXPORT_DEFAULT_LINE_RE = /(^|\r?\n)([ \t]*)export\s+default\s+/;
 const DISALLOWED_IMPORT_LINE_RE = /(^|\r?\n)[ \t]*import\s+(?:[\s\S]*?\s+from\s+)?['"]/;
-const STEP_REF_PATH_RE = /^steps\.([a-z_][a-z0-9_]{0,62})(?:\.|$)/;
-const LOOP_REF_PATH_RE = /^loop(?:\.|$)/;
-const EXPR_STEP_REF_RE = /(?<![A-Za-z0-9_$.])steps\.([a-z_][a-z0-9_]{0,62})(?![A-Za-z0-9_])/g;
-const EXPR_LOOP_REF_RE = /(?<![A-Za-z0-9_$.])loop(?:\.[A-Za-z_][A-Za-z0-9_]*|(?![A-Za-z0-9_]))/;
-const EXPR_STRING_LITERAL_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g;
-const NODE_DATA_INPUT_KEYS = [
-  'input', 'args', 'params', 'query', 'output', 'fields', 'merge', 'source', 'items',
-  'left', 'right', 'sourceA', 'sourceB', 'keyExpr', 'key', 'body', 'headers', 'url',
-  'mapping', 'template', 'status', 'instructions',
-] as const;
 
 const PURE_KERNEL_NODE_TYPES = new Set([
   'transform',
@@ -981,72 +981,6 @@ function collectEdgeLoopParents(
   }
 }
 
-function extractStepAndLoopRefs(
-  value: unknown,
-  stepRefs: Set<string>,
-  state: { usesLoop: boolean },
-  allowBareScopeString = false,
-  depth = 0,
-): void {
-  if (depth > 32 || value === null || value === undefined) return;
-  if (typeof value === 'string') {
-    if (!allowBareScopeString) return;
-    const stepMatch = STEP_REF_PATH_RE.exec(value);
-    if (stepMatch?.[1]) stepRefs.add(stepMatch[1]);
-    if (LOOP_REF_PATH_RE.test(value)) state.usesLoop = true;
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) extractStepAndLoopRefs(item, stepRefs, state, false, depth + 1);
-    return;
-  }
-  if (!isRecord(value)) return;
-  if (typeof value.$expr === 'string') {
-    const stripped = value.$expr.replace(EXPR_STRING_LITERAL_RE, '""');
-    EXPR_STEP_REF_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = EXPR_STEP_REF_RE.exec(stripped)) !== null) {
-      if (match[1]) stepRefs.add(match[1]);
-    }
-    if (EXPR_LOOP_REF_RE.test(stripped)) state.usesLoop = true;
-    return;
-  }
-  if (typeof value.path === 'string') {
-    const stepMatch = STEP_REF_PATH_RE.exec(value.path);
-    if (stepMatch?.[1]) stepRefs.add(stepMatch[1]);
-    if (LOOP_REF_PATH_RE.test(value.path)) state.usesLoop = true;
-  }
-  for (const child of Object.values(value)) {
-    extractStepAndLoopRefs(child, stepRefs, state, false, depth + 1);
-  }
-}
-
-function collectNodeDependencyRefs(
-  nodeDef: Record<string, unknown> | undefined,
-  mode: 'condition' | 'inputs',
-): { readonly stepRefs: Set<string>; readonly usesLoop: boolean } {
-  const stepRefs = new Set<string>();
-  const state = { usesLoop: false };
-  if (!nodeDef) return { stepRefs, usesLoop: false };
-  if (mode === 'condition') {
-    if (nodeDef.type === 'branch') {
-      extractStepAndLoopRefs(nodeDef.condition, stepRefs, state, false, 0);
-    } else if (nodeDef.type === 'switch' && Array.isArray(nodeDef.cases)) {
-      for (const entry of nodeDef.cases) {
-        if (!isRecord(entry)) continue;
-        extractStepAndLoopRefs(entry.condition ?? entry.when, stepRefs, state, false, 0);
-      }
-    }
-    return { stepRefs, usesLoop: state.usesLoop };
-  }
-  for (const key of NODE_DATA_INPUT_KEYS) {
-    if (Object.hasOwn(nodeDef, key)) {
-      extractStepAndLoopRefs(nodeDef[key], stepRefs, state, true, 0);
-    }
-  }
-  return { stepRefs, usesLoop: state.usesLoop };
-}
-
 function classifyDryRunStep(
   step: DryRunStepTraceWithExecutionKind,
   nodeDef: Record<string, unknown> | undefined,
@@ -1142,9 +1076,24 @@ function classifyDryRunStep(
   return { provenance: step.executionKind ?? 'simulated', reason: 'synthetic_dry_run_output' };
 }
 
+function collectCliExplicitStrings(sources: readonly unknown[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const source of sources) {
+    if (!Array.isArray(source)) continue;
+    for (const item of source) {
+      if (typeof item === 'string' && item.length > 0 && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
 export function buildDryRunProvenance(
   definition: unknown,
-  result: DryRunSimulationResult & { readonly trace?: readonly DryRunStepTraceWithExecutionKind[] },
+  result: DryRunSimulationResultWithProvenanceHints,
 ): DryRunProvenanceSummary {
   const declaredNodes: DeclaredNodeInfo[] = [];
   const nodeMap = new Map<string, Record<string, unknown>>();
@@ -1158,31 +1107,32 @@ export function buildDryRunProvenance(
     : Array.isArray(result.trace)
       ? result.trace
       : [];
+  const rawProvenanceSummary = isRecord(result.provenanceSummary) ? result.provenanceSummary : null;
+  const explicitInconclusive = collectCliExplicitStrings([
+    rawProvenanceSummary?.inconclusive,
+    result.inconclusive,
+  ]);
+  const explicitMissingFixtures = collectCliExplicitStrings([
+    rawProvenanceSummary?.missingFixtures,
+    result.missingFixtures,
+  ]);
+  const analysis = analyzeSimulationInconclusiveProvenance({
+    definition,
+    steps: traceSteps,
+    resolveExecutionKind: (entry) => {
+      const traceEntry = entry as unknown as DryRunStepTraceWithExecutionKind;
+      return classifyDryRunStep(
+        traceEntry,
+        nodeMap.get(traceEntry.nodeId),
+        result.executedReadOnlyHooks,
+      ).provenance;
+    },
+    explicitInconclusive,
+    explicitMissingFixtures,
+  });
+
   const reachedIds = new Set<string>();
   const classifiedSteps: DryRunStepProvenance[] = [];
-  const syntheticSourcesByStep = new Map<string, Set<string>>();
-  const inconclusiveBranchIds: string[] = [];
-  const seenInconclusive = new Set<string>();
-
-  const collectSyntheticDeps = (nodeId: string, refs: { readonly stepRefs: Set<string>; readonly usesLoop: boolean }): string[] => {
-    const found = new Set<string>();
-    for (const refId of refs.stepRefs) {
-      const sources = syntheticSourcesByStep.get(refId);
-      if (sources) {
-        for (const src of sources) found.add(src);
-      }
-    }
-    if (refs.usesLoop) {
-      const parentLoop = loopParents.get(nodeId);
-      if (parentLoop) {
-        const sources = syntheticSourcesByStep.get(parentLoop);
-        if (sources) {
-          for (const src of sources) found.add(src);
-        }
-      }
-    }
-    return [...found];
-  };
 
   for (const step of traceSteps) {
     reachedIds.add(step.nodeId);
@@ -1192,37 +1142,21 @@ export function buildDryRunProvenance(
       nodeDef,
       result.executedReadOnlyHooks,
     );
-    let inconclusiveDeps: string[] = [];
-    if (step.type === 'branch' || step.type === 'switch') {
-      inconclusiveDeps = collectSyntheticDeps(step.nodeId, collectNodeDependencyRefs(nodeDef, 'condition'));
-      if (inconclusiveDeps.length > 0 && !seenInconclusive.has(step.nodeId)) {
-        seenInconclusive.add(step.nodeId);
-        inconclusiveBranchIds.push(step.nodeId);
-      }
-    }
-    if (provenance === 'simulated' || provenance === 'suppressed') {
-      syntheticSourcesByStep.set(step.nodeId, new Set([step.nodeId]));
-    } else if (provenance === 'pinned') {
-      syntheticSourcesByStep.delete(step.nodeId);
-    } else if (provenance === 'executed') {
-      const inheritedDeps =
-        step.type === 'branch' || step.type === 'switch'
-          ? inconclusiveDeps
-          : collectSyntheticDeps(step.nodeId, collectNodeDependencyRefs(nodeDef, 'inputs'));
-      if (inheritedDeps.length > 0) {
-        syntheticSourcesByStep.set(step.nodeId, new Set(inheritedDeps));
-      } else {
-        syntheticSourcesByStep.delete(step.nodeId);
-      }
-    }
+    const inconclusiveDeps = analysis.inconclusiveByStep.get(step.nodeId);
+    const isInconclusive = inconclusiveDeps !== undefined || step.inconclusive === true;
     classifiedSteps.push({
       nodeId: step.nodeId,
       type: step.type,
       status: step.status,
       provenance,
       reason,
-      ...(inconclusiveDeps.length > 0
-        ? { inconclusive: true as const, dependsOnSyntheticSteps: inconclusiveDeps }
+      ...(isInconclusive
+        ? {
+            inconclusive: true as const,
+            ...(inconclusiveDeps && inconclusiveDeps.length > 0
+              ? { dependsOnSyntheticSteps: [...inconclusiveDeps] }
+              : {}),
+          }
         : {}),
     });
   }
@@ -1250,7 +1184,7 @@ export function buildDryRunProvenance(
   return {
     externalCallsExecuted: 0,
     counts,
-    inconclusive: inconclusiveBranchIds,
+    inconclusive: [...analysis.inconclusive],
     steps: classifiedSteps,
   };
 }
@@ -1402,12 +1336,19 @@ async function runCliDryRun(
     steps: normalizedSteps,
   };
   const provenance = buildDryRunProvenance(effectiveDefinition, normalizedResult);
+  const inconclusiveStepSet = new Set(provenance.inconclusive);
   const stepsWithExecutionKind: DryRunStepTraceWithExecutionKind[] = normalizedSteps.map((step, index) => ({
     ...step,
     executionKind: step.executionKind ?? provenance.steps[index]?.provenance ?? 'simulated',
+    ...(step.inconclusive === true || inconclusiveStepSet.has(step.nodeId) ? { inconclusive: true } : {}),
   }));
+  const syncedProvenanceSummary =
+    normalizedResult.provenanceSummary && provenance.inconclusive.length > 0
+      ? { ...normalizedResult.provenanceSummary, inconclusive: [...provenance.inconclusive] }
+      : normalizedResult.provenanceSummary;
   const finalResult = {
     ...normalizedResult,
+    ...(syncedProvenanceSummary !== undefined ? { provenanceSummary: syncedProvenanceSummary } : {}),
     steps: stepsWithExecutionKind,
   };
   const verification = computeSimulationVerificationSummary({
@@ -1427,9 +1368,19 @@ async function runCliDryRun(
 function computeRequiredFixtures(
   provenance: DryRunProvenanceSummary,
   steps: readonly DryRunStepTraceWithExecutionKind[],
+  result?: DryRunSimulationResultWithProvenanceHints,
 ): string[] {
-  if (provenance.inconclusive.length === 0) return [];
   const required = new Set<string>();
+  const rawSummary = result && isRecord(result.provenanceSummary) ? result.provenanceSummary : null;
+  for (const id of collectCliExplicitStrings([result?.missingFixtures, rawSummary?.missingFixtures])) {
+    required.add(id);
+  }
+  for (const step of steps) {
+    for (const id of collectCliExplicitStrings([step.missingFixtures])) {
+      required.add(id);
+    }
+  }
+  if (provenance.inconclusive.length === 0 && required.size === 0) return [];
   for (const step of provenance.steps) {
     if (step.inconclusive && step.dependsOnSyntheticSteps) {
       for (const depId of step.dependsOnSyntheticSteps) {
@@ -1437,9 +1388,11 @@ function computeRequiredFixtures(
       }
     }
   }
-  for (const step of steps) {
-    if (step.executionKind === 'simulated') {
-      required.add(step.nodeId);
+  if (required.size === 0 && provenance.inconclusive.length > 0) {
+    for (const step of steps) {
+      if (step.executionKind === 'simulated') {
+        required.add(step.nodeId);
+      }
     }
   }
   return [...required];
@@ -2358,7 +2311,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         ignorePins: options.ignorePins,
         strict: options.strict,
       });
-      const requiredFixtures = computeRequiredFixtures(provenance, result.steps);
+      const requiredFixtures = computeRequiredFixtures(provenance, result.steps, result);
       const { simulatedDecisionPathVerified, liveProviderVerified } = verification;
       const businessOutcomeVerified = simulatedDecisionPathVerified;
       if (pinWarnings.length > 0) {

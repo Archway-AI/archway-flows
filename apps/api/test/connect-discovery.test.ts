@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Pool } from 'pg';
 import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
-import { computeToolDigest } from '@archwayai/flows-extensions';
+import { computeToolDigest, exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import {
   createApp,
   createStaticTokenAuthResolver,
@@ -3223,4 +3223,260 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   };
   assert.equal(definitionRequiresV2Bridge(manualWithEventId, {}), false);
   assert.equal(definitionRequiresV2Bridge(manualWithEventId, {}, { isScheduleInvocation: true }), true);
+});
+
+test('V30-P2-02: strict validation and activation invoke Connect discovery for governed agent, agent_loop, and approval nodes and pass discovered descriptors to validators', async () => {
+  const top25 = exportTop25ConnectTools();
+  const baseGetOrder = top25.find(t => t.name === 'shopify_get_order');
+  const baseCapture = top25.find(t => t.name === 'shopify_capture_payment');
+  assert.ok(baseGetOrder && baseCapture, 'expected Shopify descriptors in Top-25 catalog');
+
+  const liveGetOrder = {
+    name: 'shopify_get_order',
+    description: 'Live tenant shopify_get_order',
+    inputSchema: baseGetOrder.inputSchema,
+    annotations: baseGetOrder.annotations,
+  };
+  const liveCapture = {
+    name: 'shopify_capture_payment',
+    description: 'Live tenant shopify_capture_payment',
+    inputSchema: baseCapture.inputSchema,
+    annotations: baseCapture.annotations,
+  };
+  const liveGetOrderHash = computeToolDigest(liveGetOrder);
+  const liveCaptureHash = computeToolDigest(liveCapture);
+
+  const governedAgentFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v30-governed-agent',
+    title: 'Governed Agent Discovery Check',
+    tenant: { connectProfileSlug: 'store-agent-profile' },
+    trigger: { id: 'on_order_created', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] },
+    nodes: [
+      {
+        id: 'approve_capture',
+        type: 'approval',
+        ledgerAction: 'shopify.order.capture_payment',
+        target: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+        governedTool: 'shopify_capture_payment',
+        governedSchemaHash: liveCaptureHash,
+        governedArgs: {
+          order_id: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+          amount: { $expr: 'trigger.payload.total_price' },
+          currency: { $expr: 'trigger.payload.currency' },
+        },
+        expiresInSec: 3600,
+        summary: { $expr: "concat('Approve capture for ', trigger.payload.name)" },
+      },
+      {
+        id: 'triage_and_capture',
+        type: 'agent',
+        instructions: 'Capture the approved payment.',
+        input: { orderId: { $expr: 'str(trigger.payload.id)' } },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        schemaHashes: {
+          shopify_get_order: liveGetOrderHash,
+          shopify_capture_payment: liveCaptureHash,
+        },
+        allowGovernedWrites: true,
+        warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('capture:', trigger.payload.id)" },
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' } },
+          required: ['captured'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_created', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage_and_capture' },
+    ],
+  };
+
+  const warrantedAgentLoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v30-warranted-agent-loop',
+    title: 'Warranted Agent Loop Discovery Check',
+    tenant: { connectProfileSlug: 'store-loop-profile' },
+    trigger: { id: 'on_order_created', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] },
+    nodes: [
+      governedAgentFlow.nodes[0],
+      {
+        id: 'triage_loop',
+        type: 'agent_loop',
+        instructions: 'Inspect and capture the approved payment.',
+        input: { orderId: { $expr: 'str(trigger.payload.id)' } },
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('capture:', trigger.payload.id)" },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        warrants: {
+          shopify_capture_payment: {
+            warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+            schemaHash: liveCaptureHash,
+          },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' } },
+          required: ['captured'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_created', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage_loop' },
+    ],
+  };
+
+  const standaloneGovernedApprovalFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v30-governed-approval',
+    title: 'Governed Approval Discovery Check',
+    tenant: { connectProfileSlug: 'store-approval-profile' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'approve_capture',
+        type: 'approval',
+        ledgerAction: 'shopify.order.capture_payment',
+        target: 'ord_1',
+        governedTool: 'shopify_capture_payment',
+        governedSchemaHash: liveCaptureHash,
+        governedArgs: { order_id: 'ord_1', amount: '10.00', currency: 'USD' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'approve_capture' }],
+  };
+
+  const discoveredProfiles: string[] = [];
+  const validatorSchemaCalls: Array<{
+    readonly slug: string;
+    readonly toolNames: readonly string[];
+    readonly captureHash?: string;
+    readonly strictTools?: boolean;
+  }> = [];
+
+  const mockPool = {
+    connect: async () => ({
+      async query(sql: string) {
+        if (sql.includes('FROM fl_flows') && sql.includes('fl_flow_versions')) return { rows: [] };
+        if (sql.includes('FROM fl_trigger_subscriptions')) return { rows: [] };
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    strictHttpActivation: true,
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_v30_disc', actorId: 'u1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'secret-v30-disc-001',
+    validator: {
+      validateFlow() {
+        return { ok: true, findings: [] };
+      },
+      validateFlowWithSchemas(definition, schemas, opts) {
+        const slug = typeof (definition as { slug?: unknown })?.slug === 'string'
+          ? (definition as { slug: string }).slug
+          : '';
+        validatorSchemaCalls.push({
+          slug,
+          toolNames: Object.keys(schemas).sort(),
+          captureHash: schemas.shopify_capture_payment?.schemaHash,
+          strictTools: opts?.strictTools,
+        });
+        return { ok: true, findings: [] };
+      },
+    },
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+      async listConnectTools({ connectProfileSlug }) {
+        discoveredProfiles.push(connectProfileSlug);
+        return {
+          liveAvailable: true,
+          tools: [
+            { ...liveGetOrder, schemaHash: liveGetOrderHash },
+            { ...liveCapture, schemaHash: liveCaptureHash },
+          ],
+          skippedCount: 0,
+          truncated: false,
+        };
+      },
+    },
+  });
+
+  const headers = { authorization: 'Bearer editor', 'content-type': 'application/json' };
+
+  // 1. MCP archway_flows_validate triggers live discovery and passes descriptors to schema-aware validator for all 3 governed flows
+  for (const [idx, flow] of [governedAgentFlow, warrantedAgentLoopFlow, standaloneGovernedApprovalFlow].entries()) {
+    const res = await app.request('/v1/mcp/agent', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: idx + 1,
+        method: 'tools/call',
+        params: { name: 'archway_flows_validate', arguments: { definition: flow } },
+      }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const rpc = (await res.json()) as { result: { isError: boolean; structuredContent: { ok: boolean } } };
+    assert.equal(rpc.result.isError, false, flow.slug);
+    assert.equal(rpc.result.structuredContent.ok, true, flow.slug);
+  }
+
+  assert.deepEqual(discoveredProfiles, [
+    'store-agent-profile',
+    'store-loop-profile',
+    'store-approval-profile',
+  ]);
+  assert.equal(validatorSchemaCalls.length, 3);
+  for (const call of validatorSchemaCalls) {
+    assert.deepEqual(call.toolNames, ['shopify_capture_payment', 'shopify_get_order'], call.slug);
+    assert.equal(call.captureHash, liveCaptureHash, call.slug);
+    assert.equal(call.strictTools, true, call.slug);
+  }
+
+  // 2. Strict /v1/config/plan fails closed (503 connect_discovery_unavailable) when listConnectTools is absent
+  const noDiscoveryApp = createApp({
+    strictHttpActivation: true,
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_v30_nodisc', actorId: 'u1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'secret-v30-nodisc-001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+  for (const flow of [governedAgentFlow, warrantedAgentLoopFlow, standaloneGovernedApprovalFlow]) {
+    const planRes = await noDiscoveryApp.request('/v1/config/plan', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ config: buildFlowsConfigEnvelope({ flows: [flow] }) }),
+    });
+    assert.equal(planRes.status, 503, `${flow.slug} must fail closed when Connect discovery is unavailable`);
+    const body = (await planRes.json()) as { error: string; profile: string };
+    assert.equal(body.error, 'connect_discovery_unavailable');
+    assert.equal(body.profile, flow.tenant.connectProfileSlug);
+  }
 });

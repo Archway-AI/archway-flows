@@ -1,6 +1,16 @@
-import { canonicalizeJson, parseKernelExpr, scanRawSecrets, simulateFlowDryRun } from '@archwayai/flows-config';
-import { computeSimulationVerificationSummary, type SimulationVerificationSummary } from '@archwayai/flows-extensions';
+import { canonicalizeJson, scanRawSecrets, simulateFlowDryRun } from '@archwayai/flows-config';
+import {
+  analyzeSimulationInconclusiveProvenance,
+  buildSimulationGraphIndex,
+  computeSimulationVerificationSummary,
+  SIMULATION_PROVENANCE_FORBIDDEN_KEYS,
+  type SimulationGraphIndex,
+  type SimulationInconclusiveProvenanceAnalysis,
+  type SimulationVerificationSummary,
+} from '@archwayai/flows-extensions';
 import { isEvaluableSimulationCodeNode, type SimulationCodeEvaluator } from './simulation-code-evaluator.js';
+
+export { buildSimulationGraphIndex, type SimulationGraphIndex };
 
 type ObjectValue = Record<string, unknown>;
 
@@ -36,6 +46,7 @@ type WithEnrichedTrace<T extends object> = T extends { readonly trace: readonly 
 export type EnrichedSimulationResponse<T extends object> = WithEnrichedTrace<WithEnrichedSteps<T>> &
   SimulationVerificationSummary & {
     readonly provenance_summary: SimulationProvenanceSummary;
+    readonly requiredFixtures: readonly string[];
   };
 
 const SIMULATION_EXECUTION_KINDS: ReadonlySet<string> = new Set<SimulationExecutionKind>([
@@ -47,19 +58,22 @@ const SIMULATION_EXECUTION_KINDS: ReadonlySet<string> = new Set<SimulationExecut
 ]);
 
 const SYNTHETIC_SIMULATED_NODE_TYPES: ReadonlySet<string> = new Set([
+  'connect_tool',
   'query',
   'refresh_entity',
+  'http_request',
   'llm',
+  'agent',
+  'agent_loop',
   'approval',
   'hold_until',
   'wait',
+  'subflow',
+  'file_transform',
+  'cli',
 ]);
 
-export const SIMULATION_FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
-const SIMULATION_NODE_METADATA_KEYS: ReadonlySet<string> = new Set([
-  'id', 'type', 'title', 'description', 'code', 'language', 'body', 'definition', 'ui',
-  'onError', 'limits', 'runMode', 'sideEffects', 'schemaHash', 'tool', 'governance', 'warrantRef',
-]);
+export const SIMULATION_FORBIDDEN_KEYS: ReadonlySet<string> = SIMULATION_PROVENANCE_FORBIDDEN_KEYS;
 export const MAX_FALLBACK_CODE_EVAL_PASSES = 32;
 
 function isSimulationExecutionKind(value: unknown): value is SimulationExecutionKind {
@@ -76,7 +90,7 @@ function extractStringArray(value: unknown): string[] | null {
   const seen = new Set<string>();
   for (const item of value) {
     if (typeof item !== 'string') return null;
-    if (!seen.has(item)) {
+    if (item.length > 0 && !seen.has(item)) {
       seen.add(item);
       out.push(item);
     }
@@ -84,300 +98,52 @@ function extractStringArray(value: unknown): string[] | null {
   return out;
 }
 
-function stripQuotedStringLiterals(expr: string): string {
-  let out = '';
-  let i = 0;
-  while (i < expr.length) {
-    const ch = expr[i]!;
-    if (ch === '\'' || ch === '"') {
-      const quote = ch;
-      out += ' ';
-      i += 1;
-      while (i < expr.length) {
-        if (expr[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (expr[i] === quote) {
-          i += 1;
-          break;
-        }
-        i += 1;
+function collectExplicitStrings(sources: readonly unknown[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const source of sources) {
+    const arr = extractStringArray(source);
+    if (!arr) continue;
+    for (const item of arr) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push(item);
       }
-      continue;
     }
-    out += ch;
-    i += 1;
   }
   return out;
 }
 
-function collectExprDependencies(
-  expr: string,
-  stepRefs: Set<string>,
-  flags: { readsLoopItem: boolean },
-): void {
-  try {
-    const parsed = parseKernelExpr(expr);
-    for (const ref of parsed.stepRefs) {
-      stepRefs.add(ref.stepId);
-    }
-    for (const path of parsed.paths) {
-      if (path[0] === 'loop' && path[1] === 'item') {
-        flags.readsLoopItem = true;
-      }
-    }
-    return;
-  } catch {
-    // Non-kernel comparison expressions (e.g. legacy simulator syntax) fall back to string-safe scan.
-  }
-  const stripped = stripQuotedStringLiterals(expr);
-  for (const match of stripped.matchAll(/\bsteps\.([A-Za-z_][A-Za-z0-9_-]*)\b/g)) {
-    const stepId = match[1];
-    if (stepId && !SIMULATION_FORBIDDEN_KEYS.has(stepId)) stepRefs.add(stepId);
-  }
-  if (/\bloop\.item\b/.test(stripped)) {
-    flags.readsLoopItem = true;
-  }
-}
-
-function collectValueDependencies(
-  value: unknown,
-  stepRefs: Set<string>,
-  flags: { readsLoopItem: boolean },
-  depth = 0,
-): void {
-  if (depth > 32 || value === null || value === undefined) return;
-  if (typeof value === 'string') {
-    if (value.startsWith('steps.')) {
-      const stepId = value.split('.')[1];
-      if (stepId && !SIMULATION_FORBIDDEN_KEYS.has(stepId)) stepRefs.add(stepId);
-    } else if (value === 'loop.item' || value.startsWith('loop.item.')) {
-      flags.readsLoopItem = true;
-    }
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      collectValueDependencies(entry, stepRefs, flags, depth + 1);
-    }
-    return;
-  }
-  if (!object(value)) return;
-  if (Object.hasOwn(value, '$expr') && typeof value.$expr === 'string') {
-    collectExprDependencies(value.$expr, stepRefs, flags);
-    return;
-  }
-  if (typeof value.op === 'string') {
-    if (typeof value.path === 'string') {
-      if (value.path.startsWith('steps.')) {
-        const stepId = value.path.split('.')[1];
-        if (stepId && !SIMULATION_FORBIDDEN_KEYS.has(stepId)) stepRefs.add(stepId);
-      } else if (value.path === 'loop.item' || value.path.startsWith('loop.item.')) {
-        flags.readsLoopItem = true;
-      }
-    }
-    if (Array.isArray(value.children)) collectValueDependencies(value.children, stepRefs, flags, depth + 1);
-    if (value.child !== undefined) collectValueDependencies(value.child, stepRefs, flags, depth + 1);
-    if (value.where !== undefined) collectValueDependencies(value.where, stepRefs, flags, depth + 1);
-    return;
-  }
-  for (const child of Object.values(value)) {
-    collectValueDependencies(child, stepRefs, flags, depth + 1);
-  }
-}
-
-export interface SimulationGraphIndex {
-  readonly nodesById: Map<string, ObjectValue>;
-  readonly incomingByNodeId: Map<string, Set<string>>;
-  readonly parentLoopByNodeId: Map<string, string>;
-}
-
-export function buildSimulationGraphIndex(definition: unknown): SimulationGraphIndex {
-  const nodesById = new Map<string, ObjectValue>();
-  const incomingByNodeId = new Map<string, Set<string>>();
-  const parentLoopByNodeId = new Map<string, string>();
-  const addIncoming = (from: string, to: string) => {
-    let set = incomingByNodeId.get(to);
-    if (!set) {
-      set = new Set();
-      incomingByNodeId.set(to, set);
-    }
-    set.add(from);
-  };
-  const visitScope = (nodesRaw: unknown, edgesRaw: unknown, parentLoopId: string | undefined, depth: number): void => {
-    if (depth > 16 || !Array.isArray(nodesRaw)) return;
-    const scopeNodes: ObjectValue[] = [];
-    for (const raw of nodesRaw) {
-      if (!object(raw) || typeof raw.id !== 'string' || !raw.id) continue;
-      scopeNodes.push(raw);
-      nodesById.set(raw.id, raw);
-      if (parentLoopId !== undefined) parentLoopByNodeId.set(raw.id, parentLoopId);
-    }
-    const scopeEdges: Array<{ from: string; to: string; port: string }> = [];
-    if (Array.isArray(edgesRaw)) {
-      for (const rawEdge of edgesRaw) {
-        if (!object(rawEdge) || typeof rawEdge.from !== 'string' || typeof rawEdge.to !== 'string') continue;
-        const port = typeof rawEdge.port === 'string' ? rawEdge.port : 'out';
-        scopeEdges.push({ from: rawEdge.from, to: rawEdge.to, port });
-        addIncoming(rawEdge.from, rawEdge.to);
-      }
-    }
-    for (const node of scopeNodes) {
-      if (node.type !== 'for_each') continue;
-      const loopId = node.id as string;
-      if (Array.isArray(node.body)) {
-        const linearEdges = node.body
-          .slice(1)
-          .map((child, idx) => {
-            const prev = (node.body as unknown[])[idx];
-            return object(prev) && typeof prev.id === 'string' && object(child) && typeof child.id === 'string'
-              ? { from: prev.id, to: child.id, port: 'out' }
-              : null;
-          })
-          .filter((e): e is { from: string; to: string; port: string } => e !== null);
-        visitScope(node.body, linearEdges, loopId, depth + 1);
-      } else if (object(node.body) && Array.isArray(node.body.nodes)) {
-        visitScope(node.body.nodes, node.body.edges, loopId, depth + 1);
-      } else {
-        const bodyStarts = scopeEdges
-          .filter(e => e.from === loopId && (e.port === 'item' || e.port === 'body'))
-          .map(e => e.to);
-        const reachable = new Set<string>(bodyStarts);
-        const queue = [...bodyStarts];
-        while (queue.length > 0) {
-          const curr = queue.shift()!;
-          for (const e of scopeEdges) {
-            if (e.from === curr && e.to !== loopId && !reachable.has(e.to)) {
-              reachable.add(e.to);
-              queue.push(e.to);
-            }
-          }
-        }
-        for (const bodyNodeId of reachable) {
-          parentLoopByNodeId.set(bodyNodeId, loopId);
-        }
-      }
-    }
-  };
-  if (object(definition)) {
-    visitScope(definition.nodes, definition.edges, undefined, 0);
-  }
-  return { nodesById, incomingByNodeId, parentLoopByNodeId };
-}
-
-function collectNodeDependencies(
-  nodeDef: ObjectValue,
-  graph: SimulationGraphIndex,
-): { readonly stepRefs: Set<string>; readonly readsLoopItem: boolean } {
-  const stepRefs = new Set<string>();
-  const flags = { readsLoopItem: false };
-  const type = typeof nodeDef.type === 'string' ? nodeDef.type : '';
-  if (type === 'branch') {
-    collectValueDependencies(nodeDef.condition, stepRefs, flags);
-  } else if (type === 'switch') {
-    if (Array.isArray(nodeDef.cases)) {
-      for (const entry of nodeDef.cases) {
-        if (!object(entry)) continue;
-        if (entry.condition !== undefined) collectValueDependencies(entry.condition, stepRefs, flags);
-        if (entry.when !== undefined) collectValueDependencies(entry.when, stepRefs, flags);
-      }
-    }
-  } else if (type === 'merge') {
-    const incoming = graph.incomingByNodeId.get(String(nodeDef.id ?? ''));
-    if (incoming) {
-      for (const pred of incoming) stepRefs.add(pred);
-    }
-  } else {
-    for (const [key, val] of Object.entries(nodeDef)) {
-      if (SIMULATION_NODE_METADATA_KEYS.has(key)) continue;
-      collectValueDependencies(val, stepRefs, flags);
-    }
-  }
-  return { stepRefs, readsLoopItem: flags.readsLoopItem };
-}
-
-function deriveInconclusiveSteps(
-  definition: unknown,
+function analyzeSimulationResultProvenance(
+  result: ObjectValue,
   enrichedItems: readonly unknown[],
-): string[] {
-  const inconclusive: string[] = [];
-  const seenInconclusive = new Set<string>();
-  const markInconclusive = (nodeId: string) => {
-    if (!seenInconclusive.has(nodeId)) {
-      seenInconclusive.add(nodeId);
-      inconclusive.push(nodeId);
-    }
-  };
-
-  const hasDefinition = object(definition) && Array.isArray(definition.nodes);
-  const graph = hasDefinition ? buildSimulationGraphIndex(definition) : null;
-  const taintedStepIds = new Set<string>();
-
-  const isEnclosingLoopTainted = (nodeId: string): boolean => {
-    if (!graph) return false;
-    let cursor = graph.parentLoopByNodeId.get(nodeId);
-    const visited = new Set<string>();
-    while (cursor && !visited.has(cursor)) {
-      visited.add(cursor);
-      if (taintedStepIds.has(cursor)) return true;
-      const loopNode = graph.nodesById.get(cursor);
-      if (loopNode) {
-        const loopDeps = collectNodeDependencies(loopNode, graph);
-        for (const ref of loopDeps.stepRefs) {
-          if (taintedStepIds.has(ref)) return true;
-        }
-      }
-      cursor = graph.parentLoopByNodeId.get(cursor);
-    }
-    return false;
-  };
-
-  for (const rawItem of enrichedItems) {
-    if (!object(rawItem) || typeof rawItem.nodeId !== 'string' || !rawItem.nodeId) continue;
-    const nodeId = rawItem.nodeId;
-    if (rawItem.inconclusive === true) {
-      markInconclusive(nodeId);
-    }
-    const kind = rawItem.execution_kind;
-    if (kind === 'pinned') {
-      taintedStepIds.delete(nodeId);
-      continue;
-    }
-    if (kind === 'simulated' || kind === 'suppressed') {
-      taintedStepIds.add(nodeId);
-      continue;
-    }
-    if (kind === 'skipped') {
-      if (object(rawItem.output) && rawItem.output.dryRun === true) {
-        taintedStepIds.add(nodeId);
-      }
-      continue;
-    }
-    if (kind !== 'executed' || !graph) continue;
-    const nodeDef = graph.nodesById.get(nodeId);
-    if (!nodeDef) continue;
-    const deps = collectNodeDependencies(nodeDef, graph);
-    let dependsOnSynthetic = false;
-    for (const refId of deps.stepRefs) {
-      if (taintedStepIds.has(refId)) {
-        dependsOnSynthetic = true;
-        break;
-      }
-    }
-    if (!dependsOnSynthetic && deps.readsLoopItem && isEnclosingLoopTainted(nodeId)) {
-      dependsOnSynthetic = true;
-    }
-    if (dependsOnSynthetic) {
-      if (rawItem.type === 'branch' || rawItem.type === 'switch') {
-        markInconclusive(nodeId);
-      } else {
-        taintedStepIds.add(nodeId);
-      }
-    }
-  }
-
-  return inconclusive;
+  definition?: unknown,
+): SimulationInconclusiveProvenanceAnalysis {
+  const rawSummary = object(result.provenanceSummary)
+    ? result.provenanceSummary
+    : object(result.provenance_summary)
+      ? result.provenance_summary
+      : null;
+  const rawProvenance = object(result.provenance) ? result.provenance : null;
+  const explicitInconclusive = collectExplicitStrings([
+    rawSummary?.inconclusive,
+    object(result.provenance_summary) ? result.provenance_summary.inconclusive : undefined,
+    rawProvenance?.inconclusive,
+    result.inconclusive,
+  ]);
+  const explicitMissingFixtures = collectExplicitStrings([
+    rawSummary?.missingFixtures,
+    object(result.provenance_summary) ? result.provenance_summary.missingFixtures : undefined,
+    rawProvenance?.missingFixtures,
+    result.missingFixtures,
+  ]);
+  return analyzeSimulationInconclusiveProvenance({
+    definition,
+    steps: enrichedItems,
+    resolveExecutionKind: entry => classifySimulationStepExecutionKind(entry),
+    explicitInconclusive,
+    explicitMissingFixtures,
+  });
 }
 
 export function classifySimulationStepExecutionKind(entry: object): SimulationExecutionKind {
@@ -428,10 +194,10 @@ function enrichSimulationTraceItems(items: readonly unknown[]): unknown[] {
   });
 }
 
-export function resolveSimulationProvenanceSummary(
+function resolveProvenanceSummaryWithAnalysis(
   result: ObjectValue,
   enrichedItems: readonly unknown[],
-  definition?: unknown,
+  analysis: SimulationInconclusiveProvenanceAnalysis,
 ): SimulationProvenanceSummary {
   const executedExternalWrites = isNonNegativeSafeInt(result.executedExternalWrites)
     ? result.executedExternalWrites
@@ -443,10 +209,7 @@ export function resolveSimulationProvenanceSummary(
     : object(result.provenance_summary)
       ? result.provenance_summary
       : null;
-  const explicitInconclusive =
-    (rawSummary !== null ? extractStringArray(rawSummary.inconclusive) : null) ??
-    extractStringArray(result.inconclusive);
-  const inconclusive = explicitInconclusive ?? deriveInconclusiveSteps(definition, enrichedItems);
+  const inconclusive = [...analysis.inconclusive];
   if (
     rawSummary !== null &&
     isNonNegativeSafeInt(rawSummary.executed) &&
@@ -489,33 +252,68 @@ export function resolveSimulationProvenanceSummary(
   };
 }
 
+export function resolveSimulationProvenanceSummary(
+  result: ObjectValue,
+  enrichedItems: readonly unknown[],
+  definition?: unknown,
+): SimulationProvenanceSummary {
+  const analysis = analyzeSimulationResultProvenance(result, enrichedItems, definition);
+  return resolveProvenanceSummaryWithAnalysis(result, enrichedItems, analysis);
+}
+
+function stampInconclusiveSteps(
+  items: readonly unknown[] | undefined,
+  inconclusiveSet: ReadonlySet<string>,
+): unknown[] | undefined {
+  if (items === undefined) return undefined;
+  if (inconclusiveSet.size === 0) return [...items];
+  return items.map(entry => {
+    if (!object(entry) || typeof entry.nodeId !== 'string' || !inconclusiveSet.has(entry.nodeId)) {
+      return entry;
+    }
+    return entry.inconclusive === true ? entry : { ...entry, inconclusive: true };
+  });
+}
+
 export function enrichSimulationResponse<T extends object>(
   result: T,
   definition?: unknown,
 ): EnrichedSimulationResponse<T> {
   const raw = result as ObjectValue;
-  const enrichedSteps = Array.isArray(raw.steps)
+  const baseSteps = Array.isArray(raw.steps)
     ? enrichSimulationTraceItems(raw.steps)
     : undefined;
-  const enrichedTrace = Array.isArray(raw.trace)
+  const baseTrace = Array.isArray(raw.trace)
     ? enrichSimulationTraceItems(raw.trace)
     : undefined;
   const summarySource =
-    enrichedSteps && (enrichedSteps.length > 0 || !enrichedTrace)
-      ? enrichedSteps
-      : (enrichedTrace ?? []);
-  const provenance_summary = resolveSimulationProvenanceSummary(raw, summarySource, definition);
+    baseSteps && (baseSteps.length > 0 || !baseTrace)
+      ? baseSteps
+      : (baseTrace ?? []);
+  const analysis = analyzeSimulationResultProvenance(raw, summarySource, definition);
+  const provenance_summary = resolveProvenanceSummaryWithAnalysis(raw, summarySource, analysis);
+  const inconclusiveSet = new Set(provenance_summary.inconclusive);
+  const enrichedSteps = stampInconclusiveSteps(baseSteps, inconclusiveSet);
+  const enrichedTrace = stampInconclusiveSteps(baseTrace, inconclusiveSet);
+  const syncedProvenanceSummary =
+    object(raw.provenanceSummary) && provenance_summary.inconclusive.length > 0
+      ? { ...raw.provenanceSummary, inconclusive: [...provenance_summary.inconclusive] }
+      : undefined;
+  const requiredFixtures = [...analysis.requiredFixtures];
   const verification = computeSimulationVerificationSummary({
     ...raw,
     ...(enrichedSteps !== undefined ? { steps: enrichedSteps } : {}),
     ...(enrichedTrace !== undefined ? { trace: enrichedTrace } : {}),
+    ...(syncedProvenanceSummary !== undefined ? { provenanceSummary: syncedProvenanceSummary } : {}),
     provenance_summary,
   });
   return {
     ...result,
     ...(enrichedSteps !== undefined ? { steps: enrichedSteps } : {}),
     ...(enrichedTrace !== undefined ? { trace: enrichedTrace } : {}),
+    ...(syncedProvenanceSummary !== undefined ? { provenanceSummary: syncedProvenanceSummary } : {}),
     provenance_summary,
+    requiredFixtures,
     liveProviderVerified: verification.liveProviderVerified,
     simulatedDecisionPathVerified: verification.simulatedDecisionPathVerified,
   } as EnrichedSimulationResponse<T>;

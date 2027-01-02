@@ -440,3 +440,232 @@ test('POST /v1/flows/:slug/simulate and MCP archway_flows_simulate emit unified 
   assert.equal(mcpPinned.result.structuredContent.liveProviderVerified, false);
   assert.equal(mcpPinned.result.structuredContent.simulatedDecisionPathVerified, true);
 });
+
+test('V30-P1-02 / V30-P2-03: REST /v1/flows/:slug/simulate, control-plane MCP, and unified agent MCP agree on for_each loop-result provenance and simulator inconclusive signals', async () => {
+  const top25 = exportTop25ConnectTools();
+  const shopifyGetOrder = top25.find(t => t.name === 'shopify_get_order');
+  assert.ok(shopifyGetOrder, 'shopify_get_order descriptor must exist');
+
+  // 1. Authoritative step.inconclusive + missingFixtures override empty provenanceSummary.inconclusive
+  const authoritativeEnriched = enrichSimulationResponse({
+    ok: true,
+    dryRun: true,
+    executedExternalWrites: 0,
+    provenanceSummary: {
+      executed: [],
+      simulated: ['lookup'],
+      pinned: [],
+      suppressed: ['write_order'],
+      skipped: [],
+      inconclusive: [],
+      executedExternalWrites: 0,
+    },
+    steps: [
+      { nodeId: 'lookup', type: 'connect_tool', status: 'succeeded', output: { dryRun: true, simulated: true } },
+      { nodeId: 'write_order', type: 'connect_tool', status: 'succeeded', skippedWrite: true, inconclusive: true, missingFixtures: ['lookup'] },
+    ],
+  });
+  assert.equal(authoritativeEnriched.steps[0]?.execution_kind, 'simulated');
+  assert.deepEqual(authoritativeEnriched.provenance_summary.inconclusive, ['write_order']);
+  assert.deepEqual(authoritativeEnriched.requiredFixtures, ['lookup']);
+  assert.equal(authoritativeEnriched.liveProviderVerified, false);
+  assert.equal(authoritativeEnriched.simulatedDecisionPathVerified, false);
+
+  // 2. Astra v30 for_each repros: direct lookup, lookup+transform, pinned control, and output.count control
+  const directLoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v30-loop-direct-lookup',
+    title: 'Direct unpinned connect_tool inside for_each',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'orders',
+        type: 'for_each',
+        items: { $expr: 'trigger.orders' },
+        body: [
+          {
+            id: 'lookup',
+            type: 'connect_tool',
+            tool: 'shopify_get_order',
+            schemaHash: shopifyGetOrder.schemaHash,
+            sideEffects: 'none',
+            args: { order_id: { $expr: 'loop.item.id' } },
+          },
+        ],
+      },
+      {
+        id: 'check_paid',
+        type: 'branch',
+        condition: {
+          op: 'any',
+          path: 'steps.orders.output.results',
+          where: { op: 'eq', path: 'financial_status', value: 'paid' },
+        },
+      },
+      { id: 'paid_done', type: 'noop' },
+      { id: 'unpaid_done', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'orders' },
+      { from: 'orders', port: 'after_loop', to: 'check_paid' },
+      { from: 'check_paid', port: 'true', to: 'paid_done' },
+      { from: 'check_paid', port: 'false', to: 'unpaid_done' },
+    ],
+  };
+
+  const transformLoopFlow = {
+    ...directLoopFlow,
+    slug: 'v30-loop-transform-lookup',
+    title: 'Unpinned connect_tool + transform inside for_each',
+    nodes: [
+      {
+        id: 'orders',
+        type: 'for_each',
+        items: { $expr: 'trigger.orders' },
+        body: [
+          {
+            id: 'lookup',
+            type: 'connect_tool',
+            tool: 'shopify_get_order',
+            schemaHash: shopifyGetOrder.schemaHash,
+            sideEffects: 'none',
+            args: { order_id: { $expr: 'loop.item.id' } },
+          },
+          {
+            id: 'extract',
+            type: 'transform',
+            output: {
+              financial_status: { $expr: 'steps.lookup.output.financial_status' },
+            },
+          },
+        ],
+      },
+      ...directLoopFlow.nodes.slice(1),
+    ],
+  };
+
+  const countOnlyLoopFlow = {
+    ...directLoopFlow,
+    slug: 'v30-loop-count-only',
+    title: 'Unpinned connect_tool inside for_each branching only on output.count',
+    nodes: [
+      directLoopFlow.nodes[0],
+      {
+        id: 'check_count',
+        type: 'branch',
+        condition: { op: 'gt', path: 'steps.orders.output.count', value: 0 },
+      },
+      { id: 'has_items', type: 'noop' },
+      { id: 'no_items', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'orders' },
+      { from: 'orders', port: 'after_loop', to: 'check_count' },
+      { from: 'check_count', port: 'true', to: 'has_items' },
+      { from: 'check_count', port: 'false', to: 'no_items' },
+    ],
+  };
+
+  const flowsBySlug: Record<string, { id: string; definition_json: Record<string, unknown> }> = {
+    'v30-loop-direct-lookup': { id: 'flow_v30_1', definition_json: directLoopFlow },
+    'v30-loop-transform-lookup': { id: 'flow_v30_2', definition_json: transformLoopFlow },
+    'v30-loop-count-only': { id: 'flow_v30_3', definition_json: countOnlyLoopFlow },
+  };
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM fl_flows f') && sql.includes('JOIN fl_flow_versions v')) {
+          const slug = String(params?.[0] ?? '');
+          const hit = flowsBySlug[slug];
+          return { rows: hit ? [hit] : [] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_v30_loop', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-v30-loop-001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const headers = { authorization: 'Bearer editor', 'content-type': 'application/json' };
+  const triggerPayload = { orders: [{ id: 'ord_1' }] };
+
+  const callAllThreeSurfaces = async (slug: string, pinData?: Record<string, unknown>) => {
+    const restRes = await app.request(`/v1/flows/${slug}/simulate`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ triggerPayload, ...(pinData ? { pinData } : {}) }),
+    });
+    assert.equal(restRes.status, 200, await restRes.clone().text());
+    const restBody = (await restRes.json()) as Record<string, unknown>;
+
+    const callMcp = async (endpoint: '/v1/mcp/control-plane' | '/v1/mcp/agent') => {
+      const res = await app.request(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'archway_flows_simulate',
+            arguments: { slug, triggerPayload, ...(pinData ? { pinData } : {}) },
+          },
+        }),
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      const rpc = (await res.json()) as { result: { isError: boolean; structuredContent: Record<string, unknown> } };
+      assert.equal(rpc.result.isError, false);
+      return rpc.result.structuredContent;
+    };
+
+    const cpBody = await callMcp('/v1/mcp/control-plane');
+    const agentBody = await callMcp('/v1/mcp/agent');
+    return [restBody, cpBody, agentBody] as const;
+  };
+
+  // Direct lookup and lookup+transform unpinned -> ALL surfaces inconclusive on check_paid, requesting lookup
+  for (const slug of ['v30-loop-direct-lookup', 'v30-loop-transform-lookup']) {
+    for (const body of await callAllThreeSurfaces(slug)) {
+      assert.equal(body.ok, true, slug);
+      assert.equal(body.liveProviderVerified, false, slug);
+      assert.equal(body.simulatedDecisionPathVerified, false, slug);
+      assert.deepEqual((body.provenance_summary as { inconclusive: string[] }).inconclusive, ['check_paid'], slug);
+      assert.deepEqual(body.requiredFixtures, ['lookup'], slug);
+    }
+
+    // Pinning paid order fixture resolves synthetic taint on ALL surfaces -> verified!
+    for (const body of await callAllThreeSurfaces(slug, { lookup: { id: 'ord_1', financial_status: 'paid' } })) {
+      assert.equal(body.ok, true, `${slug} pinned`);
+      assert.equal(body.liveProviderVerified, false, `${slug} pinned`);
+      assert.equal(body.simulatedDecisionPathVerified, true, `${slug} pinned`);
+      assert.deepEqual((body.provenance_summary as { inconclusive: string[] }).inconclusive, [], `${slug} pinned`);
+      assert.deepEqual(body.requiredFixtures, [], `${slug} pinned`);
+      assert.ok((body.steps as Array<{ nodeId: string }>).some(s => s.nodeId === 'paid_done'), `${slug} pinned route`);
+    }
+  }
+
+  // Branching ONLY on steps.orders.output.count over non-synthetic trigger items -> verified on ALL surfaces!
+  for (const body of await callAllThreeSurfaces('v30-loop-count-only')) {
+    assert.equal(body.ok, true);
+    assert.equal(body.liveProviderVerified, false);
+    assert.equal(body.simulatedDecisionPathVerified, true);
+    assert.deepEqual((body.provenance_summary as { inconclusive: string[] }).inconclusive, []);
+    assert.deepEqual(body.requiredFixtures, []);
+    assert.ok((body.steps as Array<{ nodeId: string }>).some(s => s.nodeId === 'has_items'));
+  }
+});
