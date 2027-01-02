@@ -20,6 +20,47 @@ const DEFAULT_RECHARGE_API_VERSION = '2021-11';
 // Loop Returns publishes date-based YYYY-MM path versions (https://api.loopreturns.com/api/{version}/...);
 // default baseUrl remains /api/v1 unless LOOP_RETURNS_API_VERSION or LOOP_RETURNS_API_BASE_URL is set.
 const DEFAULT_LOOP_RETURNS_API_VERSION = '2026-07';
+const DEFAULT_INTERCOM_API_VERSION = '2.11';
+const DEFAULT_NOTION_VERSION = '2022-06-28';
+const DEFAULT_SALESFORCE_API_VERSION = 'v61.0';
+const DEFAULT_SALESFORCE_EXTERNAL_ID_FIELD = 'External_Id__c';
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function parseStringRecordJson(raw: string | undefined, envName: string): Record<string, string> | undefined {
+  const value = nonEmpty(raw);
+  if (!value) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error(`${envName} must be valid JSON`);
+  }
+  if (!isObject(parsed)) {
+    throw new Error(`${envName} must be a JSON object`);
+  }
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(parsed)) {
+    if (FORBIDDEN_MAP_KEYS.has(key) || !key.trim()) {
+      throw new Error(`${envName} contains invalid key "${key}"`);
+    }
+    const entry = parsed[key];
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error(`${envName}["${key}"] must be a non-empty string`);
+    }
+    out[key.trim()] = entry.trim();
+  }
+  return out;
+}
+
+function parseCommaList(raw: string | undefined): string[] | undefined {
+  const value = nonEmpty(raw);
+  if (!value) return undefined;
+  const items = value
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : undefined;
+}
 
 function nonEmpty(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
@@ -196,6 +237,76 @@ function parseCredentialsFromEnv(
       credentialKey: 'loop_returns.api_key',
       value: providers.loop_returns.apiKey,
       allowedHosts: [new URL(providers.loop_returns.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.postmark) {
+    entries.push({
+      credentialKey: 'postmark.server_token',
+      value: providers.postmark.serverToken,
+      allowedHosts: [new URL(providers.postmark.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.linear) {
+    entries.push({
+      credentialKey: 'linear.api_key',
+      value: providers.linear.apiKey,
+      allowedHosts: [new URL(providers.linear.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.github) {
+    entries.push({
+      credentialKey: 'github.token',
+      value: providers.github.token,
+      allowedHosts: [new URL(providers.github.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.airtable) {
+    entries.push({
+      credentialKey: 'airtable.api_key',
+      value: providers.airtable.apiKey,
+      allowedHosts: [new URL(providers.airtable.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.intercom) {
+    entries.push({
+      credentialKey: 'intercom.access_token',
+      value: providers.intercom.accessToken,
+      allowedHosts: [new URL(providers.intercom.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.notion) {
+    entries.push({
+      credentialKey: 'notion.api_key',
+      value: providers.notion.apiKey,
+      allowedHosts: [new URL(providers.notion.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.jira) {
+    entries.push({
+      credentialKey: 'jira.api_token',
+      value: providers.jira.apiToken,
+      allowedHosts: [new URL(providers.jira.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.salesforce) {
+    entries.push({
+      credentialKey: 'salesforce.access_token',
+      value: providers.salesforce.accessToken,
+      allowedHosts: [new URL(providers.salesforce.instanceUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.attentive) {
+    entries.push({
+      credentialKey: 'attentive.api_key',
+      value: providers.attentive.apiKey,
+      allowedHosts: [new URL(providers.attentive.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.segment) {
+    entries.push({
+      credentialKey: 'segment.write_key',
+      value: providers.segment.writeKey,
+      allowedHosts: [new URL(providers.segment.baseUrl).hostname.toLowerCase()],
     });
   }
   return entries;
@@ -378,6 +489,158 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
       }
     : undefined;
 
+  const postmarkToken = nonEmpty(resolvedEnv.POSTMARK_SERVER_TOKEN);
+  const postmark = postmarkToken
+    ? {
+        serverToken: postmarkToken,
+        baseUrl: (nonEmpty(resolvedEnv.POSTMARK_API_BASE_URL) ?? 'https://api.postmarkapp.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const linearApiKey = nonEmpty(resolvedEnv.LINEAR_API_KEY);
+  const linearAccessToken = nonEmpty(resolvedEnv.LINEAR_ACCESS_TOKEN);
+  const linearToken = linearApiKey ?? linearAccessToken;
+  const linear = linearToken
+    ? {
+        apiKey: linearToken,
+        authorizationHeader: linearApiKey
+          ? linearApiKey
+          : /^Bearer\s+/i.test(linearToken)
+            ? linearToken
+            : `Bearer ${linearToken}`,
+        baseUrl: (nonEmpty(resolvedEnv.LINEAR_API_BASE_URL) ?? 'https://api.linear.app/graphql').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const githubToken = nonEmpty(resolvedEnv.GITHUB_TOKEN) ?? nonEmpty(resolvedEnv.GITHUB_ACCESS_TOKEN);
+  const github = githubToken
+    ? {
+        token: githubToken,
+        baseUrl: (nonEmpty(resolvedEnv.GITHUB_API_BASE_URL) ?? 'https://api.github.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const postgresUrl = nonEmpty(resolvedEnv.POSTGRES_READONLY_URL);
+  const postgresViews = parseStringRecordJson(resolvedEnv.POSTGRES_READONLY_VIEWS_JSON, 'POSTGRES_READONLY_VIEWS_JSON');
+  const postgresAllowedViews = parseCommaList(resolvedEnv.POSTGRES_READONLY_ALLOWED_VIEWS);
+  const postgresMaxRows = nonEmpty(resolvedEnv.POSTGRES_READONLY_MAX_ROWS) !== undefined
+    ? parsePositiveInt(resolvedEnv.POSTGRES_READONLY_MAX_ROWS, 100, 'POSTGRES_READONLY_MAX_ROWS', 100)
+    : undefined;
+  const postgres = postgresUrl
+    ? {
+        connectionString: postgresUrl,
+        ...(postgresViews ? { views: postgresViews } : {}),
+        ...(postgresAllowedViews ? { allowedViews: postgresAllowedViews } : {}),
+        ...(postgresMaxRows !== undefined ? { maxRows: postgresMaxRows } : {}),
+      }
+    : undefined;
+
+  const airtableKey = nonEmpty(resolvedEnv.AIRTABLE_API_KEY) ?? nonEmpty(resolvedEnv.AIRTABLE_ACCESS_TOKEN);
+  const airtable = airtableKey
+    ? {
+        apiKey: airtableKey,
+        baseUrl: (nonEmpty(resolvedEnv.AIRTABLE_API_BASE_URL) ?? 'https://api.airtable.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const twilioAccountSid = nonEmpty(resolvedEnv.TWILIO_ACCOUNT_SID);
+  const twilioAuthToken = nonEmpty(resolvedEnv.TWILIO_AUTH_TOKEN);
+  const twilio = twilioAccountSid && twilioAuthToken
+    ? {
+        accountSid: twilioAccountSid,
+        authToken: twilioAuthToken,
+        baseUrl: (nonEmpty(resolvedEnv.TWILIO_API_BASE_URL) ?? 'https://api.twilio.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const intercomToken = nonEmpty(resolvedEnv.INTERCOM_ACCESS_TOKEN);
+  const intercomAdminId = nonEmpty(resolvedEnv.INTERCOM_ADMIN_ID);
+  const intercom = intercomToken
+    ? {
+        accessToken: intercomToken,
+        apiVersion: nonEmpty(resolvedEnv.INTERCOM_API_VERSION) ?? DEFAULT_INTERCOM_API_VERSION,
+        ...(intercomAdminId ? { adminId: intercomAdminId } : {}),
+        baseUrl: (nonEmpty(resolvedEnv.INTERCOM_API_BASE_URL) ?? 'https://api.intercom.io').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const notionKey = nonEmpty(resolvedEnv.NOTION_API_KEY) ?? nonEmpty(resolvedEnv.NOTION_ACCESS_TOKEN);
+  const notion = notionKey
+    ? {
+        apiKey: notionKey,
+        notionVersion: nonEmpty(resolvedEnv.NOTION_VERSION) ?? DEFAULT_NOTION_VERSION,
+        baseUrl: (nonEmpty(resolvedEnv.NOTION_API_BASE_URL) ?? 'https://api.notion.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const jiraBaseUrl = nonEmpty(resolvedEnv.JIRA_BASE_URL);
+  const jiraToken = nonEmpty(resolvedEnv.JIRA_API_TOKEN) ?? nonEmpty(resolvedEnv.JIRA_ACCESS_TOKEN);
+  const jiraEmail = nonEmpty(resolvedEnv.JIRA_EMAIL);
+  const jira = jiraBaseUrl && jiraToken
+    ? {
+        baseUrl: jiraBaseUrl.replace(/\/+$/, ''),
+        apiToken: jiraToken,
+        ...(jiraEmail ? { email: jiraEmail } : {}),
+      }
+    : undefined;
+
+  const sfInstanceUrl = nonEmpty(resolvedEnv.SALESFORCE_INSTANCE_URL);
+  const sfAccessToken = nonEmpty(resolvedEnv.SALESFORCE_ACCESS_TOKEN);
+  const rawSfVersion = nonEmpty(resolvedEnv.SALESFORCE_API_VERSION) ?? DEFAULT_SALESFORCE_API_VERSION;
+  const sfApiVersion = rawSfVersion.startsWith('v') ? rawSfVersion : `v${rawSfVersion}`;
+  const salesforce = sfInstanceUrl && sfAccessToken
+    ? {
+        instanceUrl: sfInstanceUrl.replace(/\/+$/, ''),
+        accessToken: sfAccessToken,
+        apiVersion: sfApiVersion,
+        caseExternalIdField: nonEmpty(resolvedEnv.SALESFORCE_CASE_EXTERNAL_ID_FIELD) ?? DEFAULT_SALESFORCE_EXTERNAL_ID_FIELD,
+        activityExternalIdField: nonEmpty(resolvedEnv.SALESFORCE_ACTIVITY_EXTERNAL_ID_FIELD) ?? DEFAULT_SALESFORCE_EXTERNAL_ID_FIELD,
+      }
+    : undefined;
+
+  const attentiveKey = nonEmpty(resolvedEnv.ATTENTIVE_API_KEY);
+  const attentive = attentiveKey
+    ? {
+        apiKey: attentiveKey,
+        baseUrl: (nonEmpty(resolvedEnv.ATTENTIVE_API_BASE_URL) ?? 'https://api.attentivemobile.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const segmentWriteKey = nonEmpty(resolvedEnv.SEGMENT_WRITE_KEY);
+  const segment = segmentWriteKey
+    ? {
+        writeKey: segmentWriteKey,
+        baseUrl: (nonEmpty(resolvedEnv.SEGMENT_API_BASE_URL) ?? 'https://api.segment.io').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const httpWebhookSigningSecret = nonEmpty(resolvedEnv.HTTP_WEBHOOK_SIGNING_SECRET);
+  const httpWebhookFeeds = parseStringRecordJson(resolvedEnv.HTTP_WEBHOOK_FEEDS_JSON, 'HTTP_WEBHOOK_FEEDS_JSON');
+  const httpWebhookDestinations = parseStringRecordJson(
+    resolvedEnv.HTTP_WEBHOOK_DESTINATIONS_JSON,
+    'HTTP_WEBHOOK_DESTINATIONS_JSON',
+  );
+  const httpWebhookFeedBaseUrl = nonEmpty(resolvedEnv.HTTP_WEBHOOK_FEED_BASE_URL);
+  const httpWebhookDestBaseUrl = nonEmpty(resolvedEnv.HTTP_WEBHOOK_DESTINATION_BASE_URL);
+  const httpWebhookAllowedHosts = parseCommaList(resolvedEnv.HTTP_WEBHOOK_ALLOWED_HOSTS)?.map(h =>
+    h.toLowerCase().replace(/\.$/, ''),
+  );
+  const http_webhook =
+    httpWebhookSigningSecret ||
+    httpWebhookFeeds ||
+    httpWebhookDestinations ||
+    httpWebhookFeedBaseUrl ||
+    httpWebhookDestBaseUrl
+      ? {
+          ...(httpWebhookSigningSecret ? { signingSecret: httpWebhookSigningSecret } : {}),
+          ...(httpWebhookFeeds ? { feeds: httpWebhookFeeds } : {}),
+          ...(httpWebhookDestinations ? { destinations: httpWebhookDestinations } : {}),
+          ...(httpWebhookFeedBaseUrl ? { feedBaseUrl: httpWebhookFeedBaseUrl.replace(/\/+$/, '') } : {}),
+          ...(httpWebhookDestBaseUrl ? { destinationBaseUrl: httpWebhookDestBaseUrl.replace(/\/+$/, '') } : {}),
+          ...(httpWebhookAllowedHosts ? { allowedHosts: httpWebhookAllowedHosts } : {}),
+        }
+      : undefined;
+
   const providers: ProviderConfigs = {
     ...(shopify ? { shopify } : {}),
     ...(slack ? { slack } : {}),
@@ -386,11 +649,24 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     ...(gorgias ? { gorgias } : {}),
     ...(zendesk ? { zendesk } : {}),
     ...(resend ? { resend } : {}),
+    ...(postmark ? { postmark } : {}),
+    ...(linear ? { linear } : {}),
+    ...(github ? { github } : {}),
     ...(hubspot ? { hubspot } : {}),
     ...(google_sheets ? { google_sheets } : {}),
+    ...(postgres ? { postgres } : {}),
+    ...(airtable ? { airtable } : {}),
+    ...(twilio ? { twilio } : {}),
+    ...(intercom ? { intercom } : {}),
+    ...(notion ? { notion } : {}),
+    ...(jira ? { jira } : {}),
+    ...(salesforce ? { salesforce } : {}),
     ...(shipstation ? { shipstation } : {}),
     ...(recharge ? { recharge } : {}),
     ...(loop_returns ? { loop_returns } : {}),
+    ...(attentive ? { attentive } : {}),
+    ...(segment ? { segment } : {}),
+    ...(http_webhook ? { http_webhook } : {}),
   };
 
   const openApiPacksRaw = nonEmpty(resolvedEnv.COMMERCE_MCP_OPENAPI_PACKS);

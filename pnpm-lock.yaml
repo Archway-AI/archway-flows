@@ -137,10 +137,16 @@ importers:
       '@archwayai/flows-extensions':
         specifier: workspace:*
         version: link:../extensions
+      pg:
+        specifier: ^8.14.0
+        version: 8.23.1
     devDependencies:
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.8
+      '@types/pg':
+        specifier: ^8.11.11
+        version: 8.23.1
       typescript:
         specifier: ^5.8.0
         version: 5.9.3

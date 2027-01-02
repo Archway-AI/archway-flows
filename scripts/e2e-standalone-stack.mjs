@@ -552,7 +552,7 @@ async function main() {
     assert.equal(demoMcp.health.ok, true);
     assert.equal(demoMcp.health.mode, 'demo');
     assert.equal(demoMcp.health.demoMode, true);
-    assert.equal(demoMcp.health.availableToolCount, 60);
+    assert.equal(demoMcp.health.availableToolCount, 88);
 
     const demoInit = await mcpRpc(demoMcp.url, MCP_TOKEN, {
       jsonrpc: '2.0',
@@ -572,7 +572,7 @@ async function main() {
       params: {},
     });
     assert.equal(demoList.status, 200);
-    assert.equal(demoList.json.result.tools.length, 60, 'demo tools/list must advertise all 60 built-in tools');
+    assert.equal(demoList.json.result.tools.length, 88, 'demo tools/list must advertise all 88 built-in tools');
     assert.equal(demoList.json.result._meta.mode, 'demo');
     assert.equal(demoList.json.result._meta.demoMode, true);
     assert.equal(demoList.json.result._meta.simulated, true);
@@ -591,7 +591,7 @@ async function main() {
     assert.equal(demoTagCall.json.result.structuredContent.applied, true);
     assert.equal(demoTagCall.json.result._meta?.simulated, true, 'demo tools/call must mark _meta.simulated === true');
     assert.equal(demoTagCall.json.result._meta?.mode, 'demo');
-    console.log('PASS Phase 1: real commerce-mcp (COMMERCE_MCP_MODE=demo) — 60 tools, _meta={mode:demo,demoMode:true,simulated:true}, shopify_add_order_tag _meta.simulated=true');
+    console.log('PASS Phase 1: real commerce-mcp (COMMERCE_MCP_MODE=demo) — 88 tools, _meta={mode:demo,demoMode:true,simulated:true}, shopify_add_order_tag _meta.simulated=true');
 
     // =========================================================================
     // Phase 2: Strict mock providers + real commerce-mcp (live, Shopify-only)
@@ -843,7 +843,7 @@ async function main() {
     assert.equal(demoBridgeTools.json.liveAvailable, true);
     assert.equal(demoBridgeTools.json.demoMode, true, 'demo flows-worker bridge discovery must report demoMode: true');
     assert.equal(demoBridgeTools.json.runtimeMode, 'demo', 'demo flows-worker bridge discovery must report runtimeMode: "demo"');
-    assert.equal(demoBridgeTools.json.tools.length, 60);
+    assert.equal(demoBridgeTools.json.tools.length, 88);
 
     // Execute actual shipped examples/standalone/shopify-webhook-vip-order-tag.flow.json unchanged
     // through REAL Rust flows-worker Temporal FlowRun -> REAL Node commerce-mcp -> mock Shopify GraphQL

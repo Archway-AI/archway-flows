@@ -1,5 +1,5 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
+import { assertUpstreamOk, boundedHttpFetch, sleepWithAbortSignal } from '../http-client.js';
 import { CommerceMcpError, type ShopifyProviderConfig, type ToolCallContext } from '../types.js';
 
 export type ToolHandler = (args: Record<string, unknown>, ctx: ToolCallContext) => Promise<Record<string, unknown>>;
@@ -792,6 +792,53 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
   };
 }
 
+const DEFAULT_SHOPIFY_THROTTLE_ATTEMPTS = 3;
+const DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS = 250;
+
+function isShopifyThrottledError(entry: unknown): boolean {
+  if (!isObject(entry)) return false;
+  if (isObject(entry.extensions) && entry.extensions.code === 'THROTTLED') {
+    return true;
+  }
+  return false;
+}
+
+export function computeShopifyThrottleWaitMs(
+  payload: Record<string, unknown>,
+  fallbackDelayMs = DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS,
+): number {
+  const topCost = isObject(payload.extensions) && isObject(payload.extensions.cost)
+    ? payload.extensions.cost
+    : undefined;
+  let errorCost: Record<string, unknown> | undefined;
+  if (!topCost && Array.isArray(payload.errors)) {
+    for (const err of payload.errors) {
+      if (isObject(err) && isObject(err.extensions) && isObject(err.extensions.cost)) {
+        errorCost = err.extensions.cost;
+        break;
+      }
+    }
+  }
+  const cost = topCost ?? errorCost;
+  const throttleStatus = cost && isObject(cost.throttleStatus) ? cost.throttleStatus : undefined;
+  if (cost && throttleStatus) {
+    const requested = typeof cost.requestedQueryCost === 'number' && Number.isFinite(cost.requestedQueryCost)
+      ? cost.requestedQueryCost
+      : undefined;
+    const available = typeof throttleStatus.currentlyAvailable === 'number' && Number.isFinite(throttleStatus.currentlyAvailable)
+      ? throttleStatus.currentlyAvailable
+      : undefined;
+    const restoreRate = typeof throttleStatus.restoreRate === 'number' && Number.isFinite(throttleStatus.restoreRate) && throttleStatus.restoreRate > 0
+      ? throttleStatus.restoreRate
+      : undefined;
+    if (requested !== undefined && available !== undefined && restoreRate !== undefined) {
+      const deficit = Math.max(0, requested - available);
+      return Math.ceil((deficit / restoreRate) * 1000);
+    }
+  }
+  return fallbackDelayMs;
+}
+
 async function shopifyGraphql(
   cfg: ShopifyProviderConfig,
   tokenManager: ShopifyTokenManager,
@@ -802,7 +849,12 @@ async function shopifyGraphql(
 ): Promise<Record<string, unknown>> {
   const base = cfg.baseUrl ?? `https://${cfg.shopDomain}`;
   const url = `${base}/admin/api/${encodeURIComponent(cfg.apiVersion)}/graphql.json`;
-  const sendOnce = (accessToken: string) =>
+  const nowMs = cfg.nowMs ?? (() => Date.now());
+  const sleep = cfg.sleepMs ?? ((ms: number, signal: AbortSignal) => sleepWithAbortSignal(ms, signal, 'shopify', 'GraphQL throttle backoff'));
+  const maxAttempts = Math.max(1, Math.min(Math.trunc(cfg.maxThrottleAttempts ?? DEFAULT_SHOPIFY_THROTTLE_ATTEMPTS), 5));
+  const deadlineMs = nowMs() + ctx.timeoutMs;
+
+  const sendOnce = (accessToken: string, remainingTimeoutMs: number) =>
     boundedHttpFetch(
       'shopify',
       url,
@@ -814,30 +866,87 @@ async function shopifyGraphql(
           'x-shopify-access-token': accessToken,
         },
         body: JSON.stringify({ query, variables }),
+        retry: { safeToRetry: false },
       },
-      ctx,
+      { ...ctx, timeoutMs: remainingTimeoutMs },
     );
 
-  let token = await tokenManager.getToken(ctx);
-  let response = await sendOnce(token);
-  if (response.status === 401 && tokenManager.supportsRefresh) {
-    token = await tokenManager.getToken(ctx, { forceRefresh: true, failedToken: token });
-    response = await sendOnce(token);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const remainingBeforeSend = deadlineMs - nowMs();
+    if (remainingBeforeSend <= 0 || ctx.signal.aborted) {
+      throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
+    }
+
+    let token = await tokenManager.getToken(ctx);
+    let response;
+    try {
+      response = await sendOnce(token, remainingBeforeSend);
+      if (response.status === 401 && tokenManager.supportsRefresh) {
+        token = await tokenManager.getToken(ctx, { forceRefresh: true, failedToken: token });
+        const remainingAfterRefresh = deadlineMs - nowMs();
+        if (remainingAfterRefresh <= 0 || ctx.signal.aborted) {
+          throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
+        }
+        response = await sendOnce(token, remainingAfterRefresh);
+      }
+    } catch (error) {
+      // HTTP 429 from Shopify edge is a pre-execution rejection; retry within remaining budget if retryAfterMs fits.
+      if (
+        error instanceof CommerceMcpError &&
+        error.code === 'UPSTREAM_RATE_LIMITED' &&
+        attempt < maxAttempts
+      ) {
+        const waitMs = error.retryAfterMs ?? DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS * (2 ** (attempt - 1));
+        const budgetLeft = deadlineMs - nowMs();
+        if (waitMs < budgetLeft) {
+          const waitSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(budgetLeft)]);
+          await sleep(waitMs, waitSignal);
+          continue;
+        }
+      }
+      throw error;
+    }
+
+    assertUpstreamOk('shopify', response, action);
+    if (!isObject(response.json)) {
+      throw new CommerceMcpError('UPSTREAM_GRAPHQL_ERROR', `shopify ${action} returned non-JSON body`, {
+        provider: 'shopify',
+        status: response.status,
+      });
+    }
+    const gqlErrors = response.json.errors;
+    if (Array.isArray(gqlErrors) && gqlErrors.length > 0) {
+      const isPreExecutionThrottle =
+        gqlErrors.some(isShopifyThrottledError) &&
+        (response.json.data === undefined || response.json.data === null);
+      if (isPreExecutionThrottle) {
+        const waitMs = computeShopifyThrottleWaitMs(
+          response.json,
+          DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS * (2 ** (attempt - 1)),
+        );
+        const budgetLeft = deadlineMs - nowMs();
+        if (attempt < maxAttempts && waitMs < budgetLeft) {
+          const waitSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(budgetLeft)]);
+          await sleep(waitMs, waitSignal);
+          continue;
+        }
+        throw new CommerceMcpError(
+          'UPSTREAM_RATE_LIMITED',
+          `shopify ${action}: GraphQL request throttled`,
+          { provider: 'shopify', status: 429, retryAfterMs: waitMs },
+        );
+      }
+      const first = gqlErrors[0];
+      const msg = isObject(first) && typeof first.message === 'string' ? first.message : 'GraphQL error';
+      throw new CommerceMcpError('UPSTREAM_GRAPHQL_ERROR', `shopify ${action}: ${msg}`, { provider: 'shopify' });
+    }
+    return isObject(response.json.data) ? response.json.data : {};
   }
-  assertUpstreamOk('shopify', response, action);
-  if (!isObject(response.json)) {
-    throw new CommerceMcpError('UPSTREAM_GRAPHQL_ERROR', `shopify ${action} returned non-JSON body`, {
-      provider: 'shopify',
-      status: response.status,
-    });
-  }
-  const gqlErrors = response.json.errors;
-  if (Array.isArray(gqlErrors) && gqlErrors.length > 0) {
-    const first = gqlErrors[0];
-    const msg = isObject(first) && typeof first.message === 'string' ? first.message : 'GraphQL error';
-    throw new CommerceMcpError('UPSTREAM_GRAPHQL_ERROR', `shopify ${action}: ${msg}`, { provider: 'shopify' });
-  }
-  return isObject(response.json.data) ? response.json.data : {};
+
+  throw new CommerceMcpError('UPSTREAM_RATE_LIMITED', `shopify ${action}: GraphQL request throttled`, {
+    provider: 'shopify',
+    status: 429,
+  });
 }
 
 export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string, ToolHandler> {

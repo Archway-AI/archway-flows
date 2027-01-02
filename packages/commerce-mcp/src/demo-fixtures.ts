@@ -461,6 +461,207 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
         return_id: strArg(args, 'return_id', 'lr_demo_001'),
         approved: true,
       };
+    case 'postmark_send_email':
+      return {
+        message_id: `pm_demo_${stableHex(`${strArg(args, 'to', 'demo@example.com')}:${strArg(args, 'subject', 'demo')}`)}`,
+        error_code: 0,
+      };
+    case 'postmark_get_bounce_stats':
+      return {
+        stream_id: strArg(args, 'stream_id', 'outbound'),
+        hard_bounces: 2,
+        soft_bounces: 5,
+      };
+    case 'linear_create_issue': {
+      const team = strArg(args, 'team_id', 'OPS');
+      const title = strArg(args, 'title', 'Demo issue');
+      const hex = stableHex(`${team}:${title}`, 6);
+      const num = (parseInt(hex.slice(0, 4), 16) % 900) + 100;
+      const identifier = `OPS-${num}`;
+      return {
+        issue_id: `lin_demo_${hex}`,
+        identifier,
+        url: `https://linear.app/demo/issue/${identifier}`,
+      };
+    }
+    case 'linear_list_triage_issues':
+      return {
+        issues: [{
+          issue_id: 'lin_demo_101',
+          identifier: 'OPS-101',
+          title: 'Demo checkout latency triage issue',
+        }],
+      };
+    case 'github_create_issue': {
+      const repo = strArg(args, 'repo', 'demo-org/demo-repo');
+      const title = strArg(args, 'title', 'Demo issue');
+      const num = (parseInt(stableHex(`${repo}:${title}`, 4), 16) % 900) + 1;
+      return {
+        issue_number: num,
+        url: `https://github.com/${repo}/issues/${num}`,
+      };
+    }
+    case 'github_list_pull_requests':
+      return {
+        pull_requests: [{
+          number: 42,
+          title: 'Demo release readiness PR',
+          author: 'demo-bot',
+        }],
+      };
+    case 'postgres_query_readonly':
+      return {
+        rows: [
+          { id: 'row_demo_001', updated_at: '2026-01-01T12:00:00.000Z' },
+          { id: 'row_demo_002', updated_at: '2026-01-01T12:05:00.000Z' },
+        ],
+      };
+    case 'airtable_list_records':
+      return {
+        records: [{
+          record_id: 'recDemo000000001',
+          title: 'Demo Airtable record',
+        }],
+      };
+    case 'airtable_create_record': {
+      const title = strArg(args, 'title', 'Demo record');
+      return {
+        record_id: `recDemo${stableHex(title, 10)}`,
+        created: true,
+      };
+    }
+    case 'twilio_send_sms': {
+      const to = strArg(args, 'to', '+15551234567');
+      const body = strArg(args, 'body', 'demo');
+      return {
+        message_sid: `SMdemo${stableHex(`${to}:${body}`, 26)}`,
+        status: 'queued',
+      };
+    }
+    case 'twilio_get_message_status':
+      return {
+        message_sid: strArg(args, 'message_sid', 'SMdemo00000000000000000000000001'),
+        status: 'delivered',
+      };
+    case 'intercom_get_conversation':
+      return {
+        conversation_id: strArg(args, 'conversation_id', 'conv_demo_001'),
+        state: 'open',
+        priority: 'priority',
+      };
+    case 'intercom_reply_conversation':
+      return {
+        conversation_id: strArg(args, 'conversation_id', 'conv_demo_001'),
+        delivered: true,
+      };
+    case 'notion_query_database':
+      return {
+        pages: [{
+          page_id: 'notion_demo_page_001',
+          title: 'Demo Operations Runbook',
+        }],
+      };
+    case 'notion_create_page': {
+      const title = strArg(args, 'title', 'Demo Page');
+      const hex = stableHex(title, 12);
+      return {
+        page_id: `notion_demo_${hex}`,
+        url: `https://www.notion.so/demo-${hex}`,
+      };
+    }
+    case 'jira_search_issues': {
+      const projectKey = strArg(args, 'project_key', 'OPS');
+      return {
+        issues: [{
+          key: `${projectKey}-101`,
+          summary: 'Demo fulfillment incident',
+          status: 'In Progress',
+        }],
+      };
+    }
+    case 'jira_create_issue': {
+      const projectKey = strArg(args, 'project_key', 'OPS');
+      const summary = strArg(args, 'summary', 'Demo issue');
+      const num = (parseInt(stableHex(`${projectKey}:${summary}`, 4), 16) % 900) + 100;
+      return {
+        issue_key: `${projectKey}-${num}`,
+        issue_id: `${10000 + num}`,
+      };
+    }
+    case 'salesforce_get_account':
+      return {
+        account_id: strArg(args, 'account_id', '001000000000001AAA'),
+        name: 'Demo Commerce Enterprise',
+        tier: 'Enterprise',
+      };
+    case 'salesforce_search_contacts': {
+      const email = strArg(args, 'email', 'buyer@demo-account.example');
+      return {
+        contacts: [{
+          contact_id: `003${stableHex(email, 12)}AAA`,
+          account_id: strArg(args, 'account_id', '001000000000001AAA'),
+          email,
+          name: 'Maya Chen',
+        }],
+      };
+    }
+    case 'salesforce_list_opportunities':
+      return {
+        opportunities: [{
+          opportunity_id: '006000000000001AAA',
+          account_id: strArg(args, 'account_id', '001000000000001AAA'),
+          name: 'Demo Annual Expansion',
+          stage_name: strArg(args, 'stage_name', 'Qualification'),
+          amount_cents: 500000,
+        }],
+      };
+    case 'salesforce_upsert_case': {
+      const ext = strArg(args, 'external_id', 'case_ext_demo_001');
+      const hex = stableHex(ext, 12);
+      return {
+        case_id: `500${hex}AAA`,
+        case_number: `000${hex.slice(0, 5)}`,
+      };
+    }
+    case 'salesforce_log_activity': {
+      const ext = strArg(args, 'external_id', 'act_ext_demo_001');
+      return {
+        activity_id: `00T${stableHex(ext, 12)}AAA`,
+        status: 'Completed',
+      };
+    }
+    case 'salesforce_update_opportunity_stage':
+      return {
+        opportunity_id: strArg(args, 'opportunity_id', '006000000000001AAA'),
+        stage_name: strArg(args, 'stage_name', 'Closed Won'),
+      };
+    case 'attentive_get_subscriber':
+      return {
+        subscriber_id: strArg(args, 'subscriber_id', 'sub_demo_001'),
+        opted_in: true,
+      };
+    case 'attentive_send_event':
+      return {
+        accepted: true,
+        event_id: strArg(args, 'event_id', 'att_evt_demo_001'),
+      };
+    case 'segment_track_event':
+      return {
+        accepted: true,
+        message_id: strArg(args, 'message_id', 'seg_msg_demo_001'),
+      };
+    case 'http_webhook_fetch_feed':
+      return {
+        items: [{
+          id: 'feed_item_demo_001',
+          summary: 'Demo webhook feed event',
+        }],
+      };
+    case 'http_webhook_post_signed':
+      return {
+        delivered: true,
+        status_code: 200,
+      };
     default:
       return undefined;
   }

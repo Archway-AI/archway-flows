@@ -8,11 +8,24 @@ export type ProviderName =
   | 'gorgias'
   | 'zendesk'
   | 'resend'
+  | 'postmark'
+  | 'linear'
+  | 'github'
   | 'hubspot'
   | 'google_sheets'
+  | 'postgres'
+  | 'airtable'
+  | 'twilio'
+  | 'intercom'
+  | 'notion'
+  | 'jira'
+  | 'salesforce'
   | 'shipstation'
   | 'recharge'
   | 'loop_returns'
+  | 'attentive'
+  | 'segment'
+  | 'http_webhook'
   | 'openapi';
 
 export type CommerceMcpMode = 'demo' | 'live';
@@ -20,10 +33,12 @@ export type CommerceMcpMode = 'demo' | 'live';
 export type CommerceMcpErrorCode =
   | 'PROVIDER_UNCONFIGURED'
   | 'INVALID_ARGUMENTS'
+  | 'SSRF_BLOCKED'
   | 'HOLD_ID_REQUIRED'
   | 'TOOL_NOT_FOUND'
   | 'UPSTREAM_ERROR'
   | 'UPSTREAM_HTTP_ERROR'
+  | 'UPSTREAM_RATE_LIMITED'
   | 'UPSTREAM_GRAPHQL_ERROR'
   | 'SHOPIFY_USER_ERRORS'
   | 'SHOPIFY_PAYMENT_FAILED'
@@ -42,17 +57,23 @@ export class CommerceMcpError extends Error {
   readonly code: CommerceMcpErrorCode;
   readonly provider?: ProviderName;
   readonly status?: number;
+  readonly retryAfterMs?: number;
 
   constructor(
     code: CommerceMcpErrorCode,
     message: string,
-    options?: { readonly provider?: ProviderName; readonly status?: number },
+    options?: {
+      readonly provider?: ProviderName;
+      readonly status?: number;
+      readonly retryAfterMs?: number;
+    },
   ) {
     super(message);
     this.name = 'CommerceMcpError';
     this.code = code;
     this.provider = options?.provider;
     this.status = options?.status;
+    this.retryAfterMs = options?.retryAfterMs;
   }
 }
 
@@ -65,6 +86,8 @@ export interface ShopifyProviderConfig {
   readonly baseUrl?: string;
   readonly jobPollDelayMs?: number;
   readonly nowMs?: () => number;
+  readonly sleepMs?: (ms: number, signal: AbortSignal) => Promise<void>;
+  readonly maxThrottleAttempts?: number;
 }
 
 export interface SlackProviderConfig {
@@ -130,6 +153,89 @@ export interface LoopReturnsProviderConfig {
   readonly baseUrl: string;
 }
 
+export interface PostmarkProviderConfig {
+  readonly serverToken: string;
+  readonly baseUrl: string;
+}
+
+export interface LinearProviderConfig {
+  readonly apiKey: string;
+  readonly authorizationHeader: string;
+  readonly baseUrl: string;
+}
+
+export interface GitHubProviderConfig {
+  readonly token: string;
+  readonly baseUrl: string;
+}
+
+export interface PostgresProviderConfig {
+  readonly connectionString: string;
+  readonly views?: Readonly<Record<string, string>>;
+  readonly allowedViews?: readonly string[];
+  readonly maxRows?: number;
+}
+
+export interface AirtableProviderConfig {
+  readonly apiKey: string;
+  readonly baseUrl: string;
+}
+
+export interface TwilioProviderConfig {
+  readonly accountSid: string;
+  readonly authToken: string;
+  readonly baseUrl: string;
+}
+
+export interface IntercomProviderConfig {
+  readonly accessToken: string;
+  readonly apiVersion: string;
+  readonly adminId?: string;
+  readonly baseUrl: string;
+}
+
+export interface NotionProviderConfig {
+  readonly apiKey: string;
+  readonly notionVersion: string;
+  readonly baseUrl: string;
+}
+
+export interface JiraProviderConfig {
+  readonly baseUrl: string;
+  readonly apiToken: string;
+  readonly email?: string;
+}
+
+export interface SalesforceProviderConfig {
+  readonly instanceUrl: string;
+  readonly accessToken: string;
+  readonly apiVersion: string;
+  readonly caseExternalIdField: string;
+  readonly activityExternalIdField: string;
+}
+
+export interface AttentiveProviderConfig {
+  readonly apiKey: string;
+  readonly baseUrl: string;
+}
+
+export interface SegmentProviderConfig {
+  readonly writeKey: string;
+  readonly baseUrl: string;
+}
+
+export interface HttpWebhookProviderConfig {
+  readonly signingSecret?: string;
+  readonly feeds?: Readonly<Record<string, string>>;
+  readonly destinations?: Readonly<Record<string, string>>;
+  readonly feedBaseUrl?: string;
+  readonly destinationBaseUrl?: string;
+  readonly allowedHosts?: readonly string[];
+  readonly allowLoopbackForTest?: boolean;
+  readonly resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
+  readonly nowMs?: () => number;
+}
+
 export interface ProviderConfigs {
   readonly shopify?: ShopifyProviderConfig;
   readonly slack?: SlackProviderConfig;
@@ -138,11 +244,24 @@ export interface ProviderConfigs {
   readonly gorgias?: GorgiasProviderConfig;
   readonly zendesk?: ZendeskProviderConfig;
   readonly resend?: ResendProviderConfig;
+  readonly postmark?: PostmarkProviderConfig;
+  readonly linear?: LinearProviderConfig;
+  readonly github?: GitHubProviderConfig;
   readonly hubspot?: HubSpotProviderConfig;
   readonly google_sheets?: GoogleSheetsProviderConfig;
+  readonly postgres?: PostgresProviderConfig;
+  readonly airtable?: AirtableProviderConfig;
+  readonly twilio?: TwilioProviderConfig;
+  readonly intercom?: IntercomProviderConfig;
+  readonly notion?: NotionProviderConfig;
+  readonly jira?: JiraProviderConfig;
+  readonly salesforce?: SalesforceProviderConfig;
   readonly shipstation?: ShipStationProviderConfig;
   readonly recharge?: RechargeProviderConfig;
   readonly loop_returns?: LoopReturnsProviderConfig;
+  readonly attentive?: AttentiveProviderConfig;
+  readonly segment?: SegmentProviderConfig;
+  readonly http_webhook?: HttpWebhookProviderConfig;
 }
 
 export interface OpenApiPackAuthConfig {
