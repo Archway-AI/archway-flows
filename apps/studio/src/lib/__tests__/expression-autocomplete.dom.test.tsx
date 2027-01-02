@@ -109,11 +109,19 @@ function demoShopifyFlow(): StudioFlow {
     ],
     pinData: {
       start: {
-        id: 'ord_777',
-        order_number: 1099,
-        total_price: '620.00',
-        customer: { email: 'buyer@shop.test', id: 'cust_55' },
-        line_items: [{ sku: 'SKU-42', quantity: 2 }],
+        provider: 'shopify',
+        eventType: 'orders/paid',
+        deliveryId: 'del_777',
+        shopDomain: 'demo-shop.myshopify.com',
+        verified: true,
+        receivedAt: '2026-12-30T00:00:00.000Z',
+        payload: {
+          id: 'ord_777',
+          order_number: 1099,
+          total_price: '620.00',
+          customer: { email: 'buyer@shop.test', id: 'cust_55' },
+          line_items: [{ sku: 'SKU-42', quantity: 2 }],
+        },
       },
       fetch_order: {
         order_id: 'ord_777',
@@ -181,7 +189,7 @@ describe('ExpressionInput keyboard autocomplete', () => {
     expect(parentEscape).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(input);
 
-    await setControlValue(input, 'Order {{ trigger.customer.');
+    await setControlValue(input, 'Order {{ trigger.payload.customer.');
     const options = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="option"]'));
     expect(options.length).toBeGreaterThanOrEqual(2);
     const secondPath = options[1]!.querySelector('.studio-expr-option-path')!.textContent!;
@@ -351,24 +359,24 @@ describe('NodeInspector and CodeNodeEditor wiring', () => {
 
     const http = await mountInspectorFor(flow.nodes[2]!);
     const urlInput = http.host.querySelector<HTMLInputElement>('[data-expression-input="http-url"]')!;
-    await setControlValue(urlInput, 'https://api.example.com/orders/{{ trigger.order_num');
+    await setControlValue(urlInput, 'https://api.example.com/orders/{{ trigger.payload.order_num');
     // Mid-typing unclosed template surfaces inline hint and does NOT overwrite node with literal "{{ ..."
     expect(http.host.querySelector('[data-template-error="true"]')).not.toBeNull();
     expect(http.getCurrent().url).toBe('https://api.example.com/notify');
     expect(http.host.querySelector('[role="listbox"]')).not.toBeNull();
     await pressKey(urlInput, 'Enter');
     expect(http.getCurrent().url).toEqual({
-      $expr: 'concat("https://api.example.com/orders/", trigger.order_number)',
+      $expr: 'concat("https://api.example.com/orders/", trigger.payload.order_number)',
     });
-    expect(urlInput.value).toBe('https://api.example.com/orders/{{ trigger.order_number }}');
+    expect(urlInput.value).toBe('https://api.example.com/orders/{{ trigger.payload.order_number }}');
 
     const bodyInput = http.host.querySelector<HTMLTextAreaElement>('[data-expression-input="http-body"]')!;
-    await setControlValue(bodyInput, '{"email":"{{ trigger.customer.em"}', 32);
+    await setControlValue(bodyInput, '{"email":"{{ trigger.payload.customer.em"}', 40);
     await pressKey(bodyInput, 'Enter');
     expect(http.getCurrent().body).toEqual({
-      $expr: 'concat("{\\"email\\":\\"", trigger.customer.email, "\\"}")',
+      $expr: 'concat("{\\"email\\":\\"", trigger.payload.customer.email, "\\"}")',
     });
-    expect(bodyInput.value).toBe('{"email":"{{ trigger.customer.email }}"}');
+    expect(bodyInput.value).toBe('{"email":"{{ trigger.payload.customer.email }}"}');
 
     const branch = await mountInspectorFor(flow.nodes[1]!);
     const condInput = branch.host.querySelector<HTMLInputElement>('[data-expression-input="branch-condition"]')!;
@@ -380,10 +388,10 @@ describe('NodeInspector and CodeNodeEditor wiring', () => {
     // Consolidated into ONE single instructions editor (no duplicate instructions textarea)
     expect(llm.host.querySelectorAll('[data-expression-input="llm-instructions"]')).toHaveLength(1);
     const llmInstr = llm.host.querySelector<HTMLTextAreaElement>('[data-expression-input="llm-instructions"]')!;
-    await setControlValue(llmInstr, 'Review order {{ trigger.order_num');
+    await setControlValue(llmInstr, 'Review order {{ trigger.payload.order_num');
     await pressKey(llmInstr, 'Enter');
     expect(llm.getCurrent().instructions).toEqual({
-      $expr: 'concat("Review order ", trigger.order_number)',
+      $expr: 'concat("Review order ", trigger.payload.order_number)',
     });
 
     const tagTool = exportTop25ConnectTools().find(tool => tool.name === 'shopify_add_order_tag')!;
@@ -397,14 +405,14 @@ describe('NodeInspector and CodeNodeEditor wiring', () => {
     };
     const connect = await mountInspectorFor(connectNode);
     const orderIdInput = connect.host.querySelector<HTMLInputElement>('[data-expression-input="connect-arg-order_id"]')!;
-    await setControlValue(orderIdInput, '{{ trigger.id }}');
-    expect((connect.getCurrent().args as Record<string, unknown>).order_id).toEqual({ $expr: 'trigger.id' });
+    await setControlValue(orderIdInput, '{{ trigger.payload.id }}');
+    expect((connect.getCurrent().args as Record<string, unknown>).order_id).toEqual({ $expr: 'trigger.payload.id' });
 
     const tagInput = connect.host.querySelector<HTMLInputElement>('[data-expression-input="connect-arg-tag"]')!;
-    await setControlValue(tagInput, 'vip-{{ trigger.customer.em');
+    await setControlValue(tagInput, 'vip-{{ trigger.payload.customer.em');
     await pressKey(tagInput, 'Enter');
     expect((connect.getCurrent().args as Record<string, unknown>).tag).toEqual({
-      $expr: 'concat("vip-", trigger.customer.email)',
+      $expr: 'concat("vip-", trigger.payload.customer.email)',
     });
 
     // End-to-end execution proof: feed the DOM-authored nodes directly into validateFlowDefinition + simulateFlowDryRun
@@ -423,7 +431,7 @@ describe('NodeInspector and CodeNodeEditor wiring', () => {
           ...(http.getCurrent() as unknown as FlowDefinition['nodes'][number]),
           id: 'notify_http',
           sideEffects: 'idempotent',
-          idempotencyKey: { $expr: 'concat("notify:", trigger.id)' },
+          idempotencyKey: { $expr: 'concat("notify:", trigger.payload.id)' },
         },
         {
           ...(llm.getCurrent() as unknown as FlowDefinition['nodes'][number]),
@@ -458,9 +466,13 @@ describe('NodeInspector and CodeNodeEditor wiring', () => {
     const sim = await simulateFlowDryRun(authoredFlow, {
       strictKernelExpr: true,
       triggerPayload: {
-        id: 'gid://shopify/Order/1001',
-        order_number: 1099,
-        customer: { email: 'ada@example.com' },
+        provider: 'shopify',
+        eventType: 'orders/paid',
+        payload: {
+          id: 'gid://shopify/Order/1001',
+          order_number: 1099,
+          customer: { email: 'ada@example.com' },
+        },
       },
     });
     expect(sim.ok, JSON.stringify(sim)).toBe(true);
@@ -1300,5 +1312,89 @@ describe('Astra v20 Studio authoring, preview, envelope, and round-trip parity (
     if (pinnedRun.stage === 'run') {
       expect(pinnedRun.returnJson).toBe('"5678904821"');
     }
+  });
+
+  it('V21-P2-08: preserves invalid template draft across Template -> $expr -> Template switches and clears it on direct $expr edit or fieldKey change', async () => {
+    let stored: string | { readonly $expr: string } | undefined = { $expr: 'trigger.payload.id' };
+    let setExternalFieldKey: ((next: string) => void) | null = null;
+
+    function Harness() {
+      const [val, setVal] = useState<string | { readonly $expr: string } | undefined>(stored);
+      const [fieldKey, setFieldKey] = useState('step-1-tag');
+      setExternalFieldKey = setFieldKey;
+      return (
+        <TemplateExpressionField
+          fieldKey={fieldKey}
+          label="Order tag"
+          ariaLabel="Order tag"
+          value={val}
+          suggestions={[]}
+          dataAttribute="v21-template-draft"
+          onChange={next => {
+            stored = next;
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    const host = await mountNode(<Harness />);
+    const clickMode = async (label: 'Template' | '$expr' | 'Literal') => {
+      const btn = Array.from(
+        host.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="Order tag mode"] button'),
+      ).find(b => b.textContent?.trim() === label)!;
+      await act(async () => {
+        btn.click();
+      });
+    };
+    const getInput = () => host.querySelector<HTMLInputElement>('[data-expression-input="v21-template-draft"]')!;
+
+    // Start in $expr with trigger.payload.id
+    expect(getInput().value).toBe('trigger.payload.id');
+
+    // Switch to Template and type an invalid/incomplete template
+    await clickMode('Template');
+    expect(getInput().value).toBe('{{ trigger.payload.id }}');
+    await setControlValue(getInput(), 'vip-{{ trigger.');
+    expect(getInput().value).toBe('vip-{{ trigger.');
+    expect(host.querySelector('[data-template-error="true"]')).not.toBeNull();
+    expect(stored).toEqual({ $expr: 'trigger.payload.id' });
+
+    // Switch to $expr (without editing $expr) -> stored $expr stays visible with no error
+    await clickMode('$expr');
+    expect(getInput().value).toBe('trigger.payload.id');
+    expect(host.querySelector('[data-template-error="true"]')).toBeNull();
+    expect(stored).toEqual({ $expr: 'trigger.payload.id' });
+
+    // Switch back to Template -> invalid draft and error banner are restored intact
+    await clickMode('Template');
+    expect(getInput().value).toBe('vip-{{ trigger.');
+    expect(host.querySelector('[data-template-error="true"]')).not.toBeNull();
+    expect(stored).toEqual({ $expr: 'trigger.payload.id' });
+
+    // A second round-trip still preserves the uncompiled draft
+    await clickMode('$expr');
+    await clickMode('Template');
+    expect(getInput().value).toBe('vip-{{ trigger.');
+    expect(host.querySelector('[data-template-error="true"]')).not.toBeNull();
+
+    // Direct edit in $expr clears the stale invalid template draft
+    await clickMode('$expr');
+    await setControlValue(getInput(), 'trigger.payload.name');
+    expect(stored).toEqual({ $expr: 'trigger.payload.name' });
+    await clickMode('Template');
+    expect(getInput().value).toBe('{{ trigger.payload.name }}');
+    expect(host.querySelector('[data-template-error="true"]')).toBeNull();
+
+    // Changing fieldKey (selecting another node/field) clears any dirty template draft
+    await setControlValue(getInput(), 'broken-{{ trigger.');
+    expect(host.querySelector('[data-template-error="true"]')).not.toBeNull();
+    await clickMode('$expr');
+    await act(async () => {
+      setExternalFieldKey?.('step-2-tag');
+    });
+    await clickMode('Template');
+    expect(getInput().value).toBe('{{ trigger.payload.name }}');
+    expect(host.querySelector('[data-template-error="true"]')).toBeNull();
   });
 });

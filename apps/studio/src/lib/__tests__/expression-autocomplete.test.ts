@@ -1376,3 +1376,167 @@ describe('V20-P2-01 decompileFlowValueToTemplate preserves concat string coercio
     }
   });
 });
+
+describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root envelope isolation', () => {
+  it('dispatches Stripe customer.subscription.deleted strictly to Stripe payload schema without Shopify customer bleed', () => {
+    for (const trigger of [
+      { id: 'start', type: 'webhook', provider: 'stripe', event: 'customer.subscription.deleted' },
+      { id: 'start', type: 'webhook', provider: 'stripe', eventType: 'customer.subscription.deleted' },
+      { id: 'start', type: 'webhook', provider: ' STRIPE ', eventTypes: ['customer.subscription.deleted'] },
+    ]) {
+      const flow: StudioFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'stripe-sub-deleted',
+        title: 'Stripe subscription deleted',
+        trigger,
+        nodes: [{ id: 'next', type: 'noop' }],
+        edges: [{ from: 'start', port: 'out', to: 'next' }],
+      };
+
+      const paths = collectExpressionSuggestions(flow, 'next')
+        .filter(item => item.source === 'trigger')
+        .map(item => item.path);
+
+      expect(paths).toContain('trigger.provider');
+      expect(paths).toContain('trigger.eventType');
+      expect(paths).toContain('trigger.deliveryId');
+      expect(paths).toContain('trigger.receivedAt');
+      expect(paths).toContain('trigger.verified');
+      expect(paths).toContain('trigger.payload');
+      expect(paths).toContain('trigger.payload.id');
+      expect(paths).toContain('trigger.payload.type');
+      expect(paths).toContain('trigger.payload.data.object.id');
+      expect(paths).toContain('trigger.payload.data.object.customer');
+      expect(paths).toContain('trigger.payload.data.object.status');
+
+      expect(paths).not.toContain('trigger.shopDomain');
+      expect(paths).not.toContain('trigger.payload.orders_count');
+      expect(paths).not.toContain('trigger.payload.total_spent');
+      expect(paths).not.toContain('trigger.payload.default_address');
+      expect(paths).not.toContain('trigger.payload.first_name');
+      expect(paths).not.toContain('trigger.payload.last_name');
+      expect(paths).not.toContain('trigger.payload.total_price');
+    }
+  });
+
+  it('never leaks Shopify topic schemas into other explicit non-Shopify webhook providers', () => {
+    const archwayFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'archway-order-event',
+      title: 'Archway order webhook',
+      trigger: { id: 'start', type: 'webhook', provider: 'archway', eventType: 'order.updated' },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+    };
+    const archwayPaths = collectExpressionSuggestions(archwayFlow, 'next')
+      .filter(item => item.source === 'trigger')
+      .map(item => item.path);
+    expect(archwayPaths).toContain('trigger.payload.amount_cents');
+    expect(archwayPaths).toContain('trigger.payload.customer_id');
+    expect(archwayPaths).not.toContain('trigger.payload.total_price');
+    expect(archwayPaths).not.toContain('trigger.payload.line_items');
+    expect(archwayPaths).not.toContain('trigger.shopDomain');
+
+    const customProviderFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'custom-vendor-customer',
+      title: 'Custom vendor webhook',
+      trigger: { id: 'start', type: 'webhook', provider: 'custom_vendor', event: 'customer.deleted' },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: {
+          provider: 'custom_vendor',
+          eventType: 'customer.deleted',
+          payload: { account_ref: 'acct_9' },
+        },
+      },
+    };
+    const customPaths = collectExpressionSuggestions(customProviderFlow, 'next')
+      .filter(item => item.source === 'trigger')
+      .map(item => item.path);
+    expect(customPaths).toContain('trigger.deliveryId');
+    expect(customPaths).toContain('trigger.payload.account_ref');
+    expect(customPaths).not.toContain('trigger.payload.orders_count');
+    expect(customPaths).not.toContain('trigger.payload.total_spent');
+    expect(customPaths).not.toContain('trigger.shopDomain');
+  });
+
+  it('excludes arbitrary root keys outside the production webhook envelope from pinned trigger samples while keeping trigger.payload.* fields', () => {
+    const shopifyPinnedWithBogusRoot: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'shopify-pinned-bogus-root',
+      title: 'Shopify pinned sample with bogus root',
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventType: 'orders/paid' },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: {
+          bogusRoot: 1,
+          nestedBogus: { leak: 'no' },
+          headers: { 'x-shopify-topic': 'orders/paid' },
+          payload: { id: 42, custom_flag: true },
+        },
+      },
+    };
+    const shopifySuggestions = collectExpressionSuggestions(shopifyPinnedWithBogusRoot, 'next').filter(
+      item => item.source === 'trigger',
+    );
+    const shopifyPaths = shopifySuggestions.map(item => item.path);
+    expect(shopifyPaths).not.toContain('trigger.bogusRoot');
+    expect(shopifyPaths).not.toContain('trigger.nestedBogus');
+    expect(shopifyPaths).not.toContain('trigger.nestedBogus.leak');
+    expect(shopifyPaths).not.toContain('trigger.payload.bogusRoot');
+    expect(shopifyPaths).toContain('trigger.headers');
+    expect(shopifyPaths).toContain('trigger.payload.id');
+    expect(shopifyPaths).toContain('trigger.payload.custom_flag');
+    const pinnedId = shopifySuggestions.find(item => item.path === 'trigger.payload.id');
+    expect(pinnedId?.fromPinData).toBe(true);
+    expect(pinnedId?.preview).toBe('42');
+
+    const stripePinnedWithBogusRoot: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'stripe-pinned-bogus-root',
+      title: 'Stripe pinned sample with bogus root',
+      trigger: { id: 'start', type: 'webhook', provider: 'stripe', event: 'customer.subscription.deleted' },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: {
+          bogusRoot: 1,
+          shopDomain: 'wrong-provider.myshopify.com',
+          payload: { id: 42, data: { object: { id: 'sub_42', status: 'canceled' } } },
+        },
+      },
+    };
+    const stripePaths = collectExpressionSuggestions(stripePinnedWithBogusRoot, 'next')
+      .filter(item => item.source === 'trigger')
+      .map(item => item.path);
+    expect(stripePaths).not.toContain('trigger.bogusRoot');
+    expect(stripePaths).not.toContain('trigger.shopDomain');
+    expect(stripePaths).toContain('trigger.payload.id');
+    expect(stripePaths).toContain('trigger.payload.data.object.id');
+
+    const rawPayloadPinFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'shopify-raw-payload-pin',
+      title: 'Shopify raw payload pin',
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventType: 'orders/paid' },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: {
+          id: 99,
+          custom_raw: 'yes',
+        },
+      },
+    };
+    const rawPinPaths = collectExpressionSuggestions(rawPayloadPinFlow, 'next')
+      .filter(item => item.source === 'trigger')
+      .map(item => item.path);
+    expect(rawPinPaths).not.toContain('trigger.id');
+    expect(rawPinPaths).not.toContain('trigger.custom_raw');
+    expect(rawPinPaths).toContain('trigger.payload.id');
+    expect(rawPinPaths).toContain('trigger.payload.custom_raw');
+  });
+});
