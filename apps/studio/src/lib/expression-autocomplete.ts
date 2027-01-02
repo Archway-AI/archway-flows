@@ -875,9 +875,49 @@ function collectUpstreamScopeData(
   return { upstreamSteps, enclosingLoops, nodeById };
 }
 
+const WEBHOOK_ENVELOPE_MARKER_KEYS = new Set([
+  'payload',
+  'provider',
+  'eventType',
+  'deliveryId',
+  'shopDomain',
+  'receivedAt',
+  'verified',
+  'headers',
+  'rawTopic',
+]);
+
+const BASE_WEBHOOK_ENVELOPE_ROOT_KEYS = [
+  'provider',
+  'eventType',
+  'receivedAt',
+  'verified',
+  'payload',
+  'apiVersion',
+  'triggeredAt',
+  'headers',
+  'rawTopic',
+  'event_id',
+  'topic',
+] as const;
+
+function allowedWebhookEnvelopeRootKeys(
+  providerId: string,
+  supportsDeliveryId: boolean,
+): Set<string> {
+  const keys = new Set<string>(BASE_WEBHOOK_ENVELOPE_ROOT_KEYS);
+  if (supportsDeliveryId) keys.add('deliveryId');
+  if (providerId === 'shopify') keys.add('shopDomain');
+  return keys;
+}
+
+function normalizedTriggerProvider(trigger: StudioNode): string {
+  return typeof trigger.provider === 'string' ? trigger.provider.trim().toLowerCase() : '';
+}
+
 function triggerEventMarkers(trigger: StudioNode): string[] {
   const markers: string[] = [];
-  for (const field of ['eventType', 'eventName', 'topic']) {
+  for (const field of ['eventType', 'eventName', 'topic', 'event']) {
     const val = trigger[field];
     if (typeof val === 'string' && val.trim()) markers.push(val.trim().toLowerCase());
   }
@@ -889,25 +929,16 @@ function triggerEventMarkers(trigger: StudioNode): string[] {
   return markers;
 }
 
-function isShopifyOrderTrigger(trigger: StudioNode): boolean {
-  const provider = typeof trigger.provider === 'string' ? trigger.provider.trim().toLowerCase() : '';
-  const markers = triggerEventMarkers(trigger);
-  if (markers.some(marker => marker.startsWith('orders/') || marker.startsWith('order.') || marker.startsWith('order_'))) {
-    return true;
-  }
-  if (provider === 'shopify') {
-    if (markers.length === 0) return true;
-    return !markers.some(marker => marker.startsWith('customers/') || marker.startsWith('products/') || marker.startsWith('inventory_'));
-  }
-  return false;
-}
-
 function isShopifyCustomerTrigger(trigger: StudioNode): boolean {
+  const provider = normalizedTriggerProvider(trigger);
+  if (provider && provider !== 'shopify') return false;
   const markers = triggerEventMarkers(trigger);
   return markers.some(marker => marker.startsWith('customers/') || marker.startsWith('customer.') || marker.startsWith('customer_'));
 }
 
 function isShopifyProductTrigger(trigger: StudioNode): boolean {
+  const provider = normalizedTriggerProvider(trigger);
+  if (provider && provider !== 'shopify') return false;
   const markers = triggerEventMarkers(trigger);
   return markers.some(
     marker =>
@@ -916,6 +947,20 @@ function isShopifyProductTrigger(trigger: StudioNode): boolean {
       marker.startsWith('inventory_levels/') ||
       marker.startsWith('inventory.'),
   );
+}
+
+function isShopifyOrderTrigger(trigger: StudioNode): boolean {
+  const provider = normalizedTriggerProvider(trigger);
+  if (provider && provider !== 'shopify') return false;
+  const markers = triggerEventMarkers(trigger);
+  if (markers.some(marker => marker.startsWith('orders/') || marker.startsWith('order.') || marker.startsWith('order_'))) {
+    return true;
+  }
+  if (provider === 'shopify') {
+    if (markers.length === 0) return true;
+    return !isShopifyCustomerTrigger(trigger) && !isShopifyProductTrigger(trigger);
+  }
+  return false;
 }
 
 function extractLoopExpressionRef(raw: unknown): string | null {
@@ -1135,22 +1180,46 @@ export function collectExpressionSuggestions(
   const triggerLabel = stepLabelOf(flow.trigger, true);
   const hasPinnedTrigger = Boolean(flow.pinData && Object.hasOwn(flow.pinData, flow.trigger.id));
   const rawPinnedTrigger = hasPinnedTrigger ? flow.pinData![flow.trigger.id] : undefined;
-  const providerId = typeof flow.trigger.provider === 'string' ? flow.trigger.provider.trim().toLowerCase() : '';
-  const providerMeta = flow.trigger.type === 'webhook' && providerId ? getWebhookProvider(providerId) : undefined;
+  const providerId = normalizedTriggerProvider(flow.trigger);
+  const isExplicitWebhookProvider = flow.trigger.type === 'webhook' && providerId.length > 0;
+  const providerMeta = isExplicitWebhookProvider ? getWebhookProvider(providerId) : undefined;
+  const webhookSourceLabel = providerMeta ? `${providerMeta.name} webhook` : triggerLabel;
 
   let pinnedTrigger = rawPinnedTrigger;
-  if (
-    providerMeta &&
-    !providerMeta.supportsDeliveryId &&
-    isPlainRecord(pinnedTrigger) &&
-    Object.hasOwn(pinnedTrigger, 'deliveryId')
-  ) {
-    const sanitized = { ...pinnedTrigger };
-    delete sanitized.deliveryId;
-    pinnedTrigger = sanitized;
-  }
+  let pinnedWebhookPayload: unknown = undefined;
 
-  if (hasPinnedTrigger) {
+  if (isExplicitWebhookProvider) {
+    const supportsDeliveryId = !providerMeta || providerMeta.supportsDeliveryId;
+    const allowedRootKeys = allowedWebhookEnvelopeRootKeys(providerId, supportsDeliveryId);
+    if (isPlainRecord(rawPinnedTrigger)) {
+      const hasEnvelopeMarker = Object.keys(rawPinnedTrigger).some(key => WEBHOOK_ENVELOPE_MARKER_KEYS.has(key));
+      if (hasEnvelopeMarker) {
+        const sanitizedEnvelope: Record<string, unknown> = {};
+        for (const [key, val] of Object.entries(rawPinnedTrigger)) {
+          if (allowedRootKeys.has(key)) sanitizedEnvelope[key] = val;
+        }
+        pinnedTrigger = sanitizedEnvelope;
+        pinnedWebhookPayload = readNestedValue(sanitizedEnvelope, 'payload');
+        if (hasPinnedTrigger) {
+          walkObjectValue(sanitizedEnvelope, 'trigger', {
+            source: 'trigger',
+            sourceLabel: webhookSourceLabel,
+            fromPinData: true,
+          });
+        }
+      } else {
+        pinnedTrigger = undefined;
+        pinnedWebhookPayload = rawPinnedTrigger;
+        if (hasPinnedTrigger) {
+          walkObjectValue(rawPinnedTrigger, 'trigger.payload', {
+            source: 'trigger',
+            sourceLabel: webhookSourceLabel,
+            fromPinData: true,
+          });
+        }
+      }
+    }
+  } else if (hasPinnedTrigger) {
     walkObjectValue(pinnedTrigger, 'trigger', {
       source: 'trigger',
       sourceLabel: triggerLabel,
@@ -1159,14 +1228,13 @@ export function collectExpressionSuggestions(
   }
 
   if (flow.trigger.type === 'webhook') {
-    if (providerMeta) {
-      const webhookSourceLabel = `${providerMeta.name} webhook`;
-      const pinnedPayload = pinnedTrigger !== undefined ? readNestedValue(pinnedTrigger, 'payload') : undefined;
+    if (isExplicitWebhookProvider) {
+      const supportsDeliveryId = !providerMeta || providerMeta.supportsDeliveryId;
       addFieldSpecs(
         [
           { relPath: 'provider', type: 'string', detail: 'Webhook provider' },
           { relPath: 'eventType', type: 'string', detail: 'Webhook event type' },
-          ...(providerMeta.supportsDeliveryId ? [{ relPath: 'deliveryId', type: 'string', detail: 'Delivery ID' }] : []),
+          ...(supportsDeliveryId ? [{ relPath: 'deliveryId', type: 'string', detail: 'Delivery ID' }] : []),
           ...(providerId === 'shopify'
             ? [{ relPath: 'shopDomain', type: 'string', detail: 'Shopify shop domain' }]
             : []),
@@ -1178,74 +1246,41 @@ export function collectExpressionSuggestions(
         { source: 'trigger', sourceLabel: webhookSourceLabel, sampleRoot: pinnedTrigger, fromPinData: hasPinnedTrigger },
       );
 
-      if (isShopifyOrderTrigger(flow.trigger)) {
-        addFieldSpecs(SHOPIFY_ORDER_FIELDS, 'trigger.payload', {
-          source: 'trigger',
-          sourceLabel: webhookSourceLabel,
-          sampleRoot: pinnedPayload,
-          fromPinData: hasPinnedTrigger,
-        });
-      } else if (isShopifyCustomerTrigger(flow.trigger)) {
-        addFieldSpecs(SHOPIFY_CUSTOMER_FIELDS, 'trigger.payload', {
-          source: 'trigger',
-          sourceLabel: webhookSourceLabel,
-          sampleRoot: pinnedPayload,
-          fromPinData: hasPinnedTrigger,
-        });
-      } else if (isShopifyProductTrigger(flow.trigger)) {
-        addFieldSpecs(SHOPIFY_PRODUCT_FIELDS, 'trigger.payload', {
-          source: 'trigger',
-          sourceLabel: webhookSourceLabel,
-          sampleRoot: pinnedPayload,
-          fromPinData: hasPinnedTrigger,
-        });
-      } else if (providerId === 'stripe') {
+      if (providerId === 'stripe') {
         addFieldSpecs(STRIPE_WEBHOOK_FIELDS, 'trigger.payload', {
           source: 'trigger',
           sourceLabel: webhookSourceLabel,
-          sampleRoot: pinnedPayload,
+          sampleRoot: pinnedWebhookPayload,
           fromPinData: hasPinnedTrigger,
         });
-      } else {
+      } else if (providerId === 'shopify') {
+        if (isShopifyCustomerTrigger(flow.trigger)) {
+          addFieldSpecs(SHOPIFY_CUSTOMER_FIELDS, 'trigger.payload', {
+            source: 'trigger',
+            sourceLabel: webhookSourceLabel,
+            sampleRoot: pinnedWebhookPayload,
+            fromPinData: hasPinnedTrigger,
+          });
+        } else if (isShopifyProductTrigger(flow.trigger)) {
+          addFieldSpecs(SHOPIFY_PRODUCT_FIELDS, 'trigger.payload', {
+            source: 'trigger',
+            sourceLabel: webhookSourceLabel,
+            sampleRoot: pinnedWebhookPayload,
+            fromPinData: hasPinnedTrigger,
+          });
+        } else {
+          addFieldSpecs(SHOPIFY_ORDER_FIELDS, 'trigger.payload', {
+            source: 'trigger',
+            sourceLabel: webhookSourceLabel,
+            sampleRoot: pinnedWebhookPayload,
+            fromPinData: hasPinnedTrigger,
+          });
+        }
+      } else if (providerMeta) {
         walkObjectValue(providerMeta.samplePayload, 'trigger.payload', {
           source: 'trigger',
           sourceLabel: webhookSourceLabel,
           fromPinData: false,
-        });
-      }
-    } else if (providerId) {
-      const pinnedPayload = pinnedTrigger !== undefined ? readNestedValue(pinnedTrigger, 'payload') : undefined;
-      addFieldSpecs(
-        [
-          { relPath: 'provider', type: 'string', detail: 'Webhook provider' },
-          { relPath: 'eventType', type: 'string', detail: 'Webhook event type' },
-          { relPath: 'receivedAt', type: 'string', detail: 'Receipt timestamp' },
-          { relPath: 'verified', type: 'boolean', detail: 'Signature verified' },
-          { relPath: 'payload', type: 'object', detail: 'Provider payload' },
-        ],
-        'trigger',
-        { source: 'trigger', sourceLabel: triggerLabel, sampleRoot: pinnedTrigger, fromPinData: hasPinnedTrigger },
-      );
-      if (isShopifyOrderTrigger(flow.trigger)) {
-        addFieldSpecs(SHOPIFY_ORDER_FIELDS, 'trigger.payload', {
-          source: 'trigger',
-          sourceLabel: triggerLabel,
-          sampleRoot: pinnedPayload,
-          fromPinData: hasPinnedTrigger,
-        });
-      } else if (isShopifyCustomerTrigger(flow.trigger)) {
-        addFieldSpecs(SHOPIFY_CUSTOMER_FIELDS, 'trigger.payload', {
-          source: 'trigger',
-          sourceLabel: triggerLabel,
-          sampleRoot: pinnedPayload,
-          fromPinData: hasPinnedTrigger,
-        });
-      } else if (isShopifyProductTrigger(flow.trigger)) {
-        addFieldSpecs(SHOPIFY_PRODUCT_FIELDS, 'trigger.payload', {
-          source: 'trigger',
-          sourceLabel: triggerLabel,
-          sampleRoot: pinnedPayload,
-          fromPinData: hasPinnedTrigger,
         });
       }
     } else {

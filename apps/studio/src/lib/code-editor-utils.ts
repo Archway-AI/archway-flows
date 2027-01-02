@@ -1,5 +1,6 @@
+import { evaluateKernelExpr, parseKernelExpr, type ParsedKernelExpr } from '@archwayai/flows-config';
 import { isCodeInputExpr } from './code-input-draft';
-import type { StudioFlow } from './types';
+import type { StudioFlow, StudioNode } from './types';
 import { upstreamIds } from './upstream-schema';
 
 export type CodeLanguage = 'javascript' | 'typescript';
@@ -898,20 +899,111 @@ export function insertAtSelection(source: string, start: number, end: number, in
 export type CodePreviewInputState =
   | { readonly kind: 'omitted'; readonly value: null }
   | { readonly kind: 'literal'; readonly value: unknown }
-  | { readonly kind: 'bound_pinned'; readonly expr: string; readonly value: unknown }
+  | { readonly kind: 'bound_pinned'; readonly expr: string; readonly value: unknown; readonly error?: string }
   | { readonly kind: 'bound_unpinned'; readonly expr: string; readonly value: null; readonly sourceId?: string };
 
 type PreviewScopeData = {
   trigger: unknown;
   steps: Record<string, { output: unknown }>;
   vars: Record<string, unknown>;
+  loop?: { item: unknown; index: number };
 };
 
 type PreviewScope = {
   readonly data: PreviewScopeData;
   readonly hasPinnedTrigger: boolean;
   readonly pinnedStepIds: ReadonlySet<string>;
+  readonly hasLoopSample: boolean;
+  readonly loopSourceId?: string;
 };
+
+type EvaluatedBoundExpr =
+  | { readonly kind: 'ok'; readonly value: unknown }
+  | { readonly kind: 'unpinned'; readonly sourceId?: string }
+  | { readonly kind: 'error'; readonly error: string };
+
+function findEnclosingEdgeLoop(flow: StudioFlow, nodeId: string): StudioNode | undefined {
+  const incoming = new Map<string, Array<{ from: string; port?: string }>>();
+  for (const edge of flow.edges) {
+    const list = incoming.get(edge.to) ?? [];
+    list.push({ from: edge.from, port: edge.port });
+    incoming.set(edge.to, list);
+  }
+  const visited = new Set<string>([nodeId]);
+  const queue = [nodeId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const edge of incoming.get(current) ?? []) {
+      const pred = flow.nodes.find(entry => entry.id === edge.from);
+      if (pred?.type === 'for_each' && (edge.port === 'item' || edge.port === 'body')) {
+        return pred;
+      }
+      if (!visited.has(edge.from)) {
+        visited.add(edge.from);
+        queue.push(edge.from);
+      }
+    }
+  }
+  return undefined;
+}
+
+function findMissingPinnedSource(
+  parsed: ParsedKernelExpr,
+  flow: StudioFlow,
+  scope: PreviewScope,
+): { readonly unpinned: true; readonly sourceId?: string } | { readonly unpinned: false } {
+  for (const segments of parsed.paths) {
+    const root = segments[0];
+    if (root === 'trigger') {
+      if (!scope.hasPinnedTrigger) {
+        return { unpinned: true, sourceId: flow.trigger.id };
+      }
+    } else if (root === 'steps' && segments.length >= 2) {
+      const stepId = segments[1]!;
+      if (!scope.pinnedStepIds.has(stepId)) {
+        return { unpinned: true, sourceId: stepId };
+      }
+    } else if (root === 'loop') {
+      if (!scope.hasLoopSample) {
+        return {
+          unpinned: true,
+          ...(scope.loopSourceId ? { sourceId: scope.loopSourceId } : {}),
+        };
+      }
+    }
+  }
+  return { unpinned: false };
+}
+
+function evaluateBoundExpr(expr: string, flow: StudioFlow, scope: PreviewScope): EvaluatedBoundExpr {
+  let parsed: ParsedKernelExpr;
+  try {
+    parsed = parseKernelExpr(expr);
+  } catch (err) {
+    return {
+      kind: 'error',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const missing = findMissingPinnedSource(parsed, flow, scope);
+  if (missing.unpinned) {
+    return {
+      kind: 'unpinned',
+      ...(missing.sourceId ? { sourceId: missing.sourceId } : {}),
+    };
+  }
+
+  try {
+    const evaluated = evaluateKernelExpr(expr, scope.data);
+    return { kind: 'ok', value: evaluated === undefined ? null : evaluated };
+  } catch (err) {
+    return {
+      kind: 'error',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 
 function buildPreviewScope(flow: StudioFlow, nodeId: string): PreviewScope {
   const pins = flow.pinData ?? {};
@@ -927,59 +1019,57 @@ function buildPreviewScope(flow: StudioFlow, nodeId: string): PreviewScope {
     flow.vars && typeof flow.vars === 'object' && !Array.isArray(flow.vars)
       ? (flow.vars as Record<string, unknown>)
       : {};
+  const baseData: PreviewScopeData = {
+    trigger: hasPinnedTrigger ? pins[flow.trigger.id] : undefined,
+    steps,
+    vars,
+  };
+
+  let hasLoopSample = false;
+  let loopSourceId: string | undefined;
+  const enclosingLoop = findEnclosingEdgeLoop(flow, nodeId);
+  if (enclosingLoop) {
+    loopSourceId = enclosingLoop.id;
+    const rawItems = enclosingLoop.items ?? enclosingLoop.collection ?? enclosingLoop.input;
+    let items: unknown = undefined;
+    if (Array.isArray(rawItems)) {
+      items = rawItems;
+    } else if (isCodeInputExpr(rawItems)) {
+      const evaluated = evaluateBoundExpr(rawItems.$expr.trim(), flow, {
+        data: baseData,
+        hasPinnedTrigger,
+        pinnedStepIds,
+        hasLoopSample: false,
+      });
+      if (evaluated.kind === 'ok') items = evaluated.value;
+    }
+    if (Array.isArray(items) && items.length > 0) {
+      baseData.loop = { item: items[0], index: 0 };
+      hasLoopSample = true;
+    }
+  }
+
   return {
-    data: {
-      trigger: hasPinnedTrigger ? pins[flow.trigger.id] : undefined,
-      steps,
-      vars,
-    },
+    data: baseData,
     hasPinnedTrigger,
     pinnedStepIds,
+    hasLoopSample,
+    ...(loopSourceId ? { loopSourceId } : {}),
   };
 }
 
-function readPath(scope: unknown, expression: string): unknown {
-  const parts = expression.trim().match(/[^.[\]]+|\[\d+\]/g);
-  if (!parts || parts.join('') === '') return undefined;
-  let current: unknown = scope;
-  for (const part of parts) {
-    const key = part.startsWith('[') ? part.slice(1, -1) : part;
-    if (FORBIDDEN_PATH_KEYS.has(key) || current === null || typeof current !== 'object' || !Object.hasOwn(current, key)) return undefined;
-    current = (current as Record<string, unknown>)[key];
+function resolveInputValue(value: unknown, flow: StudioFlow, scope: PreviewScope, depth: number): unknown {
+  if (isCodeInputExpr(value)) {
+    const evaluated = evaluateBoundExpr(value.$expr.trim(), flow, scope);
+    return evaluated.kind === 'ok' ? evaluated.value : null;
   }
-  return current;
-}
-
-function resolveInputValue(value: unknown, scope: PreviewScopeData, depth: number): unknown {
-  if (isCodeInputExpr(value)) return readPath(scope, value.$expr) ?? null;
   if (depth > 16 || value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(item => resolveInputValue(item, scope, depth + 1));
+  if (Array.isArray(value)) return value.map(item => resolveInputValue(item, flow, scope, depth + 1));
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(value)) {
-    if (!FORBIDDEN_PATH_KEYS.has(key)) out[key] = resolveInputValue((value as Record<string, unknown>)[key], scope, depth + 1);
+    if (!FORBIDDEN_PATH_KEYS.has(key)) out[key] = resolveInputValue((value as Record<string, unknown>)[key], flow, scope, depth + 1);
   }
   return out;
-}
-
-function classifyUnpinnedRoot(
-  expression: string,
-  flow: StudioFlow,
-  scope: PreviewScope,
-): { readonly unpinned: boolean; readonly sourceId?: string } {
-  const parts = expression.trim().match(/[^.[\]]+|\[\d+\]/g);
-  if (!parts || parts.length === 0) return { unpinned: true };
-  const root = parts[0]!;
-  if (root === 'trigger') {
-    return scope.hasPinnedTrigger ? { unpinned: false } : { unpinned: true, sourceId: flow.trigger.id };
-  }
-  if (root === 'steps' && parts.length >= 2) {
-    const stepId = parts[1]!;
-    return scope.pinnedStepIds.has(stepId) ? { unpinned: false } : { unpinned: true, sourceId: stepId };
-  }
-  if (root === 'vars') {
-    return { unpinned: false };
-  }
-  return { unpinned: true };
 }
 
 export function resolveCodePreviewInput(flow: StudioFlow, nodeId: string): CodePreviewInputState {
@@ -990,25 +1080,32 @@ export function resolveCodePreviewInput(flow: StudioFlow, nodeId: string): CodeP
   const scope = buildPreviewScope(flow, nodeId);
   if (isCodeInputExpr(node.input)) {
     const expr = node.input.$expr.trim();
-    const rootCheck = classifyUnpinnedRoot(expr, flow, scope);
-    if (rootCheck.unpinned) {
+    const evaluated = evaluateBoundExpr(expr, flow, scope);
+    if (evaluated.kind === 'unpinned') {
       return {
         kind: 'bound_unpinned',
         expr,
         value: null,
-        ...(rootCheck.sourceId ? { sourceId: rootCheck.sourceId } : {}),
+        ...(evaluated.sourceId ? { sourceId: evaluated.sourceId } : {}),
       };
     }
-    const resolved = readPath(scope.data, expr);
+    if (evaluated.kind === 'error') {
+      return {
+        kind: 'bound_pinned',
+        expr,
+        value: null,
+        error: evaluated.error,
+      };
+    }
     return {
       kind: 'bound_pinned',
       expr,
-      value: resolved === undefined ? null : resolved,
+      value: evaluated.value,
     };
   }
   return {
     kind: 'literal',
-    value: resolveInputValue(node.input, scope.data, 0),
+    value: resolveInputValue(node.input, flow, scope, 0),
   };
 }
 
