@@ -144,7 +144,10 @@ bearer_token_env_var = "COMMERCE_MCP_TOKEN"
 Archway Flows supports three distinct AI step types with strict capability boundaries:
 
 - **`llm`:** Single structured model call with `outputSchema` validation; cannot invoke mutating tools or declare `warrants`.
-- **`agent`:** Bounded multi-step tool-using agent (`instructions`, `input`, `allowedTools`, `maxSteps`, `timeoutMs`, closed `outputSchema`). `packages/agent-worker` runs as the HTTP agent executor (`ARCHWAY_FLOWS_AGENT_WORKER_URL=http://127.0.0.1:4106`, enabled via `docker compose --profile agents up -d` in Compose) with built-in standalone HMAC-SHA256 warrant verification (`ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`, default) or optional external Action Ledger (`ACTION_LEDGER_URL` + `ACTION_LEDGER_API_KEY`), alongside optional Temporal activity-queue routing (`flows-agent`) when using a dedicated Temporal activity worker. For governed writes, route an upstream `approval` node's `approved` port into the `agent` node and declare `allowGovernedWrites: true`, `warrantRef`, `schemaHashes`, `sideEffects: "non_idempotent"`, and a dynamic `$expr` `idempotencyKey`.
+- **`agent`:** Bounded multi-step tool-using agent (`instructions`, `input`, `allowedTools`, `maxSteps`, `timeoutMs`, closed `outputSchema`). `packages/agent-worker` runs as the HTTP agent executor (`ARCHWAY_FLOWS_AGENT_WORKER_URL=http://127.0.0.1:4106`) with built-in standalone HMAC-SHA256 warrant verification (`ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`, default) or optional external Action Ledger (`ACTION_LEDGER_URL` + `ACTION_LEDGER_API_KEY`), alongside optional Temporal activity-queue routing (`flows-agent`) when using a dedicated Temporal activity worker. Enable `agent-worker` in Compose alongside `flows-worker` with your OpenAI-compatible model endpoint (`ARCHWAY_AGENT_LLM_BASE_URL`):
+  - **Source build:** `ARCHWAY_FLOWS_AGENT_WORKER_URL=http://127.0.0.1:4106 ARCHWAY_AGENT_LLM_BASE_URL=<your-openai-compatible-url> docker compose -f compose.quickstart.yml --profile agents up -d --build`
+  - **Prebuilt images:** `ARCHWAY_FLOWS_AGENT_WORKER_URL=http://127.0.0.1:4106 ARCHWAY_AGENT_LLM_BASE_URL=<your-openai-compatible-url> docker compose -f docker-compose.prebuilt.yml --profile agents up -d --no-build`
+  For governed writes, route an upstream `approval` node's `approved` port into the `agent` node and declare `allowGovernedWrites: true`, `warrantRef`, `schemaHashes`, `sideEffects: "non_idempotent"`, and a dynamic `$expr` `idempotencyKey`.
 - **`agent_loop`:** Bounded multi-turn agent loop (`instructions`, `input`, `allowedTools`, `maxTurns`, `maxTokens`, `timeoutMs`, closed `outputSchema`) executed by the same `packages/agent-worker` HTTP executor (or optional `flows-agent` Temporal activity queue) with explicit `mutationPolicy` (`"read_only"` by default or `"warrant_required"`), per-tool `warrants[tool].{warrantRef, schemaHash}` bindings, and Langfuse-compatible OpenTelemetry GenAI spans.
 
 ### Warranted `agent` Flow (Approval Gate + `warrantRef` + `schemaHashes`)
@@ -170,8 +173,14 @@ Both `agent` and `agent_loop` nodes require non-empty `instructions`, a positive
       "id": "approve_capture",
       "type": "approval",
       "ledgerAction": "shopify.order.capture_payment",
+      "target": { "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
       "governedTool": "shopify_capture_payment",
       "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+      "governedArgs": {
+        "order_id": { "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+        "amount": { "$expr": "trigger.payload.total_price" },
+        "currency": { "$expr": "trigger.payload.currency" }
+      },
       "expiresInSec": 3600,
       "summary": { "$expr": "concat('Approve payment capture for order ', trigger.payload.name)" }
     },
@@ -237,8 +246,14 @@ By default, `agent_loop` nodes run with `mutationPolicy: "read_only"` and `sideE
       "id": "approve_capture",
       "type": "approval",
       "ledgerAction": "shopify.order.capture_payment",
+      "target": { "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
       "governedTool": "shopify_capture_payment",
       "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+      "governedArgs": {
+        "order_id": { "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+        "amount": { "$expr": "trigger.payload.total_price" },
+        "currency": { "$expr": "trigger.payload.currency" }
+      },
       "expiresInSec": 3600,
       "summary": { "$expr": "concat('Approve payment capture for order ', trigger.payload.name)" }
     },
@@ -283,7 +298,9 @@ By default, `agent_loop` nodes run with `mutationPolicy: "read_only"` and `sideE
 }
 ```
 
-Both the TypeScript validator and the Rust/WASM kernel reject any flow where `warrants[tool].schemaHash` disagrees with the referenced `approval` node's `governedTool` and `governedSchemaHash`, or where an agent attempts to self-approve.
+Both the TypeScript validator and the Rust/WASM kernel reject any flow where an executable `approval` omits `target`, where an `approval` gating a warranted `agent_loop` omits `governedArgs`, where `warrants[tool].schemaHash` disagrees with the referenced `approval` node's `governedTool` and `governedSchemaHash`, or where an agent attempts to self-approve.
+
+> **Production payment capture note:** The examples above bind `governedArgs` (`order_id`, `amount`, `currency`) directly from the webhook payload to keep the agent-gating structure concise. For production Shopify payment captures, refresh the live authorization (`authorization_transaction_id`, `capturable_amount`, and `capturable_currency`) via `shopify_get_order` before proposing the approval — see [examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json](../examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json).
 
 ### Human-in-the-Loop Approval Backends
 

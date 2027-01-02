@@ -310,6 +310,7 @@ impl<'a> Checker<'a> {
         let child_options = if is_external {
             ValidateOptions {
                 allow_legacy_patterns: true,
+                allow_legacy_approvals: true,
                 ..self.options
             }
         } else {

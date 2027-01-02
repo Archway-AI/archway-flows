@@ -680,3 +680,98 @@ fn a_warranted_loop_requires_a_dynamic_idempotency_key_at_its_own_path() {
         "idempotencyKey",
     );
 }
+
+#[test]
+fn approval_target_and_warranted_agent_loop_governed_args_are_enforced_with_legacy_opt_out() {
+    // Missing target on approval gating warranted agent_loop
+    let mut missing_target = flow(warranted());
+    missing_target["nodes"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("target");
+    let report = validate_flow_value(&missing_target);
+    assert!(!report.valid, "missing target must fail");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.code == "INVALID_APPROVAL" && e.path == "nodes[1].target"),
+        "{report:?}"
+    );
+
+    // Blank / non-string / non-expr target on approval
+    for bad_target in [json!(""), json!("   "), json!(null), json!(42), json!({})] {
+        let mut bad = flow(warranted());
+        bad["nodes"][1]["target"] = bad_target.clone();
+        let report = validate_flow_value(&bad);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_APPROVAL" && e.path == "nodes[1].target"),
+            "bad target {bad_target}: {report:?}"
+        );
+    }
+
+    // Missing or empty governedArgs on approval gating warranted agent_loop
+    let mut missing_args = flow(warranted());
+    missing_args["nodes"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("governedArgs");
+    let report = validate_flow_value(&missing_args);
+    assert!(!report.valid, "missing governedArgs must fail");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.code == "INVALID_AGENT_LOOP" && e.path == "nodes[0].warrants"),
+        "{report:?}"
+    );
+
+    let mut empty_args = flow(warranted());
+    empty_args["nodes"][1]["governedArgs"] = json!({});
+    let report = validate_flow_value(&empty_args);
+    assert!(!report.valid, "empty governedArgs must fail");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.code == "INVALID_AGENT_LOOP" && e.path == "nodes[0].warrants"),
+        "{report:?}"
+    );
+
+    // Missing governedTool / governedSchemaHash on approval gating warranted agent_loop
+    let mut missing_tool = flow(warranted());
+    missing_tool["nodes"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("governedTool");
+    let report = validate_flow_value(&missing_tool);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.code == "INVALID_AGENT_LOOP" && e.path == "nodes[0].warrants"),
+        "{report:?}"
+    );
+
+    // Legacy replay option keeps historical snapshots replaying cleanly
+    let legacy_opts = ValidateOptions {
+        allow_legacy_approvals: true,
+        ..ValidateOptions::default()
+    };
+    assert!(
+        validate_flow_with_schemas_opts(&missing_target, &Default::default(), legacy_opts).valid
+    );
+    assert!(validate_flow_with_schemas_opts(&missing_args, &Default::default(), legacy_opts).valid);
+
+    // WASM dispatch refuses allowLegacyApprovals
+    let wasm_res = flows_kernel::wasm::dispatch_validate_flow_with_schemas(&json!({
+        "flow": missing_target,
+        "schemas": {},
+        "options": { "allowLegacyApprovals": true }
+    }));
+    assert_eq!(wasm_res["ok"], json!(false));
+    assert_eq!(wasm_res["error"]["code"], json!("INVALID_INPUT"));
+}

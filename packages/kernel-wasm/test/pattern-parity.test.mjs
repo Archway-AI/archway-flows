@@ -326,3 +326,160 @@ test("cross-runtime parity: TS validateFlowDefinition and WASM validateFlowWithS
     }
   }
 });
+
+test("V25-P2-05 cross-runtime ECMAScript u-flag regex parity: whitespace, Unicode properties, and 100-node cache", async () => {
+  const { validateFlowDefinition } = await loadTsConfigValidator();
+
+  const patterns = [
+    { name: "ws_plus", pattern: "^\\s+$", cases: [[" ", true], ["\t\n\r", true], ["\u0085", false], ["\u00A0", true], ["\uFEFF", true], ["\u2028", true], ["\u2029", true], ["\u200B", false], ["a", false]] },
+    { name: "non_ws_plus", pattern: "^\\S+$", cases: [["abc", true], ["\u0085", true], ["\u200B", true], ["\u00A0", false], ["\uFEFF", false], ["\u2028", false], [" ", false]] },
+    { name: "class_ws_plus", pattern: "^[\\s]+$", cases: [[" ", true], ["\u0085", false], ["\u00A0", true], ["\uFEFF", true], ["\u2028", true], ["\u200B", false]] },
+    { name: "class_non_ws_plus", pattern: "^[^\\s]+$", cases: [["a", true], ["\u0085", true], ["\u200B", true], ["\u00A0", false], ["\uFEFF", false], ["\u2028", false]] },
+    { name: "unicode_l", pattern: "^\\p{L}+$", cases: [["Café", true], ["Hello", true], ["日本語", true], ["Hello1", false], ["123", false]] },
+    { name: "unicode_letter", pattern: "^\\p{Letter}+$", cases: [["Hello", true], ["Café", true], ["123", false]] },
+    { name: "unicode_gc_letter", pattern: "^\\p{General_Category=Letter}+$", cases: [["Café", true], ["123", false]] },
+    { name: "unicode_n", pattern: "^\\p{N}+$", cases: [["123", true], ["١٢٣", true], ["abc", false]] },
+    { name: "unicode_script_latin", pattern: "^\\p{Script=Latin}+$", cases: [["Café", true], ["Hello", true], ["日本語", false]] },
+    { name: "unicode_class_mix", pattern: "^[\\p{L}\\d]+$", cases: [["Café123", true], ["Café_123", false], ["١٢٣", false]] },
+    { name: "ascii_d", pattern: "^\\d+$", cases: [["12345", true], ["١٢٣", false]] },
+    // Rust-only Unicode property syntax must fail closed identically in TS and WASM
+    { name: "bad_unbraced_prop", pattern: "^\\pL+$", cases: [["Hello", false]] },
+    { name: "bad_caret_prop", pattern: "^\\p{^L}+$", cases: [["123", false]] },
+    { name: "bad_lowercase_prop", pattern: "^\\p{letter}+$", cases: [["Hello", false]] },
+    { name: "bad_bare_script", pattern: "^\\p{Latin}+$", cases: [["Hello", false]] },
+  ];
+
+  const extraWasmSchemas = {};
+  const extraTsSchemas = new Map();
+  const extraHashes = new Map();
+  for (const spec of patterns) {
+    const tool = `v25_${spec.name}`;
+    const desc = {
+      name: tool,
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["v"],
+        properties: { v: { type: "string", pattern: spec.pattern } },
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    };
+    const hash = kernel.toolDigest(desc);
+    extraWasmSchemas[tool] = desc;
+    extraTsSchemas.set(tool, { name: tool, schemaHash: hash, inputSchema: desc.inputSchema, annotations: desc.annotations, readOnly: true });
+    extraHashes.set(tool, hash);
+  }
+
+  for (const spec of patterns) {
+    const tool = `v25_${spec.name}`;
+    const hash = extraHashes.get(tool);
+    for (const [val, expectedOk] of spec.cases) {
+      const flow = makeQueryFlow(tool, hash, { v: val });
+      const tsRes = validateFlowDefinition(flow, { strict: true, toolSchemas: extraTsSchemas });
+      const wasmRes = kernel.validateFlowWithSchemas(flow, extraWasmSchemas);
+      assert.equal(tsRes.ok, expectedOk, `[TS] ${spec.name} ${spec.pattern} val=${JSON.stringify(val)}: ${JSON.stringify(tsRes.findings)}`);
+      assert.equal(wasmRes.valid, expectedOk, `[WASM] ${spec.name} ${spec.pattern} val=${JSON.stringify(val)}: ${JSON.stringify(wasmRes.errors)}`);
+      assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${spec.name} val=${JSON.stringify(val)}`);
+    }
+  }
+
+  // 100-node repeated-pattern cache smoke check
+  const nodes = Array.from({ length: 100 }, (_, i) => ({
+    id: `ship_${i}`,
+    type: "connect_tool",
+    tool: "shipstation_list_awaiting_shipments",
+    schemaHash: shipstationHash,
+    sideEffects: "none",
+    args: { cursor: String((i % 50) + 1) },
+  }));
+  const edges = [
+    { from: "start", port: "out", to: "ship_0" },
+    ...Array.from({ length: 99 }, (_, i) => ({ from: `ship_${i}`, port: "out", to: `ship_${i + 1}` })),
+  ];
+  const benchFlow = {
+    schema: "archway.flows.definition.v1",
+    slug: "shipstation-100-cache",
+    title: "ShipStation 100-node cache check",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes,
+    edges,
+  };
+  const validRes = kernel.validateFlowWithSchemas(benchFlow, wasmSchemas);
+  assert.equal(validRes.valid, true, JSON.stringify(validRes));
+  const badBench = structuredClone(benchFlow);
+  badBench.nodes[99].args.cursor = "01";
+  const invalidRes = kernel.validateFlowWithSchemas(badBench, wasmSchemas);
+  assert.equal(invalidRes.valid, false);
+  assert.ok(invalidRes.errors.some(e => e.code === "INVALID_ARGUMENTS" && e.nodeId === "ship_99"));
+});
+
+test("V25-P1-02 cross-runtime parity: TS and WASM reject missing approval target and missing governedArgs on warranted agent_loop", async () => {
+  const { validateFlowDefinition } = await loadTsConfigValidator();
+  const pin = `sha256:${"b".repeat(64)}`;
+  const baseApproval = {
+    id: "approve_capture",
+    type: "approval",
+    ledgerAction: "shopify.order.capture_payment",
+    target: { $expr: "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+    governedTool: "shopify_capture_payment",
+    governedSchemaHash: pin,
+    governedArgs: { order_id: { $expr: "trigger.payload.id" }, amount: "920.00", currency: "USD" },
+    expiresInSec: 3600,
+  };
+  const makeFlow = approval => ({
+    schema: "archway.flows.definition.v1",
+    slug: "approval-parity-check",
+    title: "Approval Parity Check",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes: [
+      approval,
+      {
+        id: "triage",
+        type: "agent_loop",
+        instructions: "Capture approved payment.",
+        allowedTools: ["shopify_get_order", "shopify_capture_payment"],
+        mutationPolicy: "warrant_required",
+        sideEffects: "non_idempotent",
+        idempotencyKey: { $expr: "trigger.id" },
+        warrants: {
+          shopify_capture_payment: {
+            warrantRef: { $expr: "steps.approve_capture.output.warrant" },
+            schemaHash: pin,
+          },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: "object",
+          properties: { captured: { type: "boolean" } },
+          required: ["captured"],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: "start", port: "out", to: "approve_capture" },
+      { from: "approve_capture", port: "approved", to: "triage" },
+    ],
+  });
+
+  const { target: _t, ...noTarget } = baseApproval;
+  const { governedArgs: _g, ...noArgs } = baseApproval;
+  for (const [label, approval, expectedOk] of [
+    ["valid approval", baseApproval, true],
+    ["missing target", noTarget, false],
+    ["empty target", { ...baseApproval, target: "   " }, false],
+    ["missing governedArgs", noArgs, false],
+    ["empty governedArgs", { ...baseApproval, governedArgs: {} }, false],
+  ]) {
+    const flow = makeFlow(approval);
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+});

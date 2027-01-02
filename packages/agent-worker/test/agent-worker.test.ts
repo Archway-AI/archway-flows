@@ -376,3 +376,48 @@ test('closing the HTTP connection stops a legacy bounded agent before it execute
     await close(server);
   }
 });
+
+test('ConnectMcpToolExecutor preserves prefixed MCP URL paths for both tools/list and tools/call (V25-P2-02)', async () => {
+  const cases = [
+    { input: 'https://app.example.com/commerce-mcp/api/mcp', expectedPath: '/commerce-mcp/api/mcp' },
+    { input: 'https://app.example.com/commerce-mcp/api/mcp/', expectedPath: '/commerce-mcp/api/mcp' },
+    { input: 'https://app.example.com/commerce-mcp', expectedPath: '/commerce-mcp/api/mcp' },
+    { input: 'https://app.example.com/commerce-mcp/', expectedPath: '/commerce-mcp/api/mcp' },
+    { input: 'https://app.example.com/commerce-mcp/api', expectedPath: '/commerce-mcp/api/mcp' },
+    { input: 'https://app.example.com/custom/mcp?token=strip#frag', expectedPath: '/custom/mcp' },
+    { input: 'https://app.example.com', expectedPath: '/api/mcp' },
+    { input: 'https://app.example.com/', expectedPath: '/api/mcp' },
+  ];
+
+  for (const { input, expectedPath } of cases) {
+    const seen: Array<{ pathname: string; search: string; hash: string; method: string }> = [];
+    const executor = new ConnectMcpToolExecutor({
+      baseUrl: input,
+      tokenResolver: () => 'profile-token',
+      fetch: async (rawUrl, init) => {
+        const u = rawUrl instanceof URL ? rawUrl : new URL(String(rawUrl));
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; id: number };
+        seen.push({ pathname: u.pathname, search: u.search, hash: u.hash, method: body.method });
+        return Response.json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: body.method === 'tools/list'
+            ? { tools: [descriptor] }
+            : { content: [{ type: 'text', text: 'ok-prefixed' }] },
+        });
+      },
+    });
+    const tools = await executor.listTools(ctx, new AbortController().signal);
+    assert.equal(tools.length, 1, input);
+    const callRes = await executor.callTool(ctx, { name: 'lookup', arguments: {} }, new AbortController().signal);
+    assert.equal(callRes.content, 'ok-prefixed', input);
+    assert.deepEqual(
+      seen,
+      [
+        { pathname: expectedPath, search: '', hash: '', method: 'tools/list' },
+        { pathname: expectedPath, search: '', hash: '', method: 'tools/call' },
+      ],
+      `unexpected paths for ${input}`,
+    );
+  }
+});

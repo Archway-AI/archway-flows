@@ -38,6 +38,8 @@ pub struct AgentWarrantPayload {
     pub org_id: String,
     pub tool: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<crate::ledger::WarrantClaims>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +52,8 @@ pub struct AgentLoopWarrantPayload {
     pub expires_at: String,
     pub schema_hash: String,
     pub args_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<crate::ledger::WarrantClaims>,
 }
 
 impl std::fmt::Debug for AgentLoopWarrantPayload {
@@ -1155,11 +1159,15 @@ impl FlowActivities {
             if warrant.org_id != org_id {
                 return Err(failure("WARRANT_ORG_MISMATCH", true));
             }
+            let claims = warrant.claims.take();
             warrant.warrant_token = self
-                .require_ledger()?
-                .resolve_warrant(&org_id, &warrant.action_id, &warrant.warrant_token)
-                .await
-                .map_err(|_| failure("WARRANT_INVALID", true))?;
+                .resolve_agent_warrant_token(
+                    &org_id,
+                    &warrant.action_id,
+                    &warrant.warrant_token,
+                    claims.as_ref(),
+                )
+                .await?;
         }
         if req.mutation_policy != Some(MutationPolicy::WarrantRequired) {
             req.resolved_warrants = None;
@@ -1176,11 +1184,15 @@ impl FlowActivities {
             if &warrant.tool != tool {
                 return Err(failure("WARRANT_BINDING_MISMATCH", true));
             }
+            let claims = warrant.claims.take();
             warrant.warrant_token = self
-                .require_ledger()?
-                .resolve_warrant(&org_id, &warrant.action_id, &warrant.warrant_token)
-                .await
-                .map_err(|_| failure("WARRANT_INVALID", true))?;
+                .resolve_agent_warrant_token(
+                    &org_id,
+                    &warrant.action_id,
+                    &warrant.warrant_token,
+                    claims.as_ref(),
+                )
+                .await?;
         }
         let oversized =
             serde_json::to_vec(&req).map_or(true, |body| body.len() > MAX_AGENT_REQUEST_BYTES);
