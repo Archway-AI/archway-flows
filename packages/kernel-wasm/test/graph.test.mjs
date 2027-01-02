@@ -68,7 +68,7 @@ function stale(...nodes) {
 }
 
 const wait = { id: "pause", type: "wait" };
-const approval = { id: "review", type: "approval", amountCents: { $expr: "trigger.properties.total_cents" } };
+const approval = { id: "review", type: "approval", ledgerAction: "org.action.review", target: "item:1", amountCents: { $expr: "trigger.properties.total_cents" } };
 const branch = { id: "check", type: "branch", condition: { $expr: "trigger.properties.status" } };
 
 test("approval checks incoming state and starts a new stale interval", () => {

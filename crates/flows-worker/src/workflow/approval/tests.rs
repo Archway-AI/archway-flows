@@ -946,3 +946,88 @@ fn standalone_child_approval_attempt_and_payload_preserve_per_item_metadata() {
         "gid://shopify/Order/1:gid://shopify/FulfillmentOrder/95001"
     );
 }
+
+#[test]
+fn unified_binding_alias_null_and_conflict_policy_matches_validators() {
+    let valid_args = json!({"order_id": "ord_1", "amount": "920.00"});
+
+    // V26-P2-02 exact repro: top-level governedArgs = null must NEVER fall back to input.governedArgs
+    let mut input = json!({"governedArgs": valid_args.clone()});
+    let extra: Config = serde_json::from_value(json!({"governedArgs": null})).unwrap();
+    assert_eq!(
+        Binding::resolve(&mut input, &extra, &Value::Null, "org_01").err(),
+        Some(MISMATCH)
+    );
+
+    // Explicit null on top-level governedArgs alone is rejected
+    let mut empty_input = json!({});
+    assert_eq!(
+        Binding::resolve(&mut empty_input, &extra, &Value::Null, "org_01").err(),
+        Some(MISMATCH)
+    );
+
+    // Explicit null in input.governedArgs or input._governed_args is rejected
+    for alias in ["governedArgs", "_governed_args"] {
+        let mut inp = json!({ alias: null });
+        assert_eq!(
+            Binding::resolve(&mut inp, &Config::new(), &Value::Null, "org_01").err(),
+            Some(MISMATCH),
+            "null in input.{alias}"
+        );
+    }
+
+    // Non-object governedArgs is rejected
+    for bad in [json!("str"), json!(123), json!([]), json!(true)] {
+        let mut inp = json!({});
+        let ex: Config = serde_json::from_value(json!({"governedArgs": bad})).unwrap();
+        assert_eq!(
+            Binding::resolve(&mut inp, &ex, &Value::Null, "org_01").err(),
+            Some(MISMATCH)
+        );
+    }
+
+    // Explicit null or blank string on governedTool / governedSchemaHash never falls back
+    for (field, alias, good) in [
+        ("governedTool", "tool", "note"),
+        ("governedSchemaHash", "schemaHash", "pin"),
+    ] {
+        let mut inp = json!({ alias: good });
+        let ex_null: Config = serde_json::from_value(json!({ field: null })).unwrap();
+        assert_eq!(
+            Binding::resolve(&mut inp, &ex_null, &Value::Null, "org_01").err(),
+            Some(MISMATCH)
+        );
+        let mut inp2 = json!({ alias: good });
+        let ex_blank: Config = serde_json::from_value(json!({ field: "   " })).unwrap();
+        assert_eq!(
+            Binding::resolve(&mut inp2, &ex_blank, &Value::Null, "org_01").err(),
+            Some(MISMATCH)
+        );
+    }
+
+    // Structurally equal reordered aliases agree; unequal aliases fail with MISMATCH
+    let mut equal_input = json!({
+        "tool": "note",
+        "schemaHash": "pin",
+        "_governed_args": {"amount": "920.00", "order_id": "ord_1"}
+    });
+    let equal_extra: Config = serde_json::from_value(json!({
+        "governedTool": "note",
+        "governedSchemaHash": "pin",
+        "governedArgs": valid_args
+    }))
+    .unwrap();
+    let resolved =
+        Binding::resolve(&mut equal_input, &equal_extra, &Value::Null, "org_01").unwrap();
+    assert_eq!(resolved.tool.as_deref(), Some("note"));
+    assert_eq!(resolved.schema_hash.as_deref(), Some("pin"));
+    assert!(resolved.args.is_some());
+
+    let mut conflict_input = json!({
+        "_governed_args": {"order_id": "ord_2", "amount": "920.00"}
+    });
+    assert_eq!(
+        Binding::resolve(&mut conflict_input, &equal_extra, &Value::Null, "org_01").err(),
+        Some(MISMATCH)
+    );
+}

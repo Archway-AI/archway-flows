@@ -121,7 +121,7 @@ fn ports_by_kind() {
             vec!["red", "default"],
         ),
         (
-            json!({"id":"a","type":"approval"}),
+            json!({"id":"a","type":"approval","ledgerAction":"org.action.review","target":"item:1"}),
             vec!["approved", "expired", "rejected", "error"],
         ),
         (
