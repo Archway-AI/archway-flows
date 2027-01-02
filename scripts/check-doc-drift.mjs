@@ -1,10 +1,124 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+async function loadBuiltRegistryMetrics(baseRoot = ROOT) {
+  const extensionsDistPath = path.join(baseRoot, 'packages', 'extensions', 'dist', 'index.js');
+  if (!existsSync(extensionsDistPath)) {
+    throw new Error(
+      `Built @archwayai/flows-extensions is missing at ${extensionsDistPath}. Run "pnpm run build:js" (or "pnpm build") before running scripts/check-doc-drift.mjs.`,
+    );
+  }
+  const extensionsMod = await import(pathToFileURL(extensionsDistPath).href);
+  if (
+    typeof extensionsMod.exportTop25ConnectTools !== 'function' ||
+    !Array.isArray(extensionsMod.TOP25_CONNECTOR_PACK)
+  ) {
+    throw new Error(
+      `Built @archwayai/flows-extensions at ${extensionsDistPath} must export exportTop25ConnectTools() and TOP25_CONNECTOR_PACK.`,
+    );
+  }
+  const top25Tools = extensionsMod.exportTop25ConnectTools();
+  const catalogToolCount = top25Tools.length;
+  const catalogProviderCount = extensionsMod.TOP25_CONNECTOR_PACK.length;
+  const shopifyEntry = extensionsMod.TOP25_CONNECTOR_PACK.find((entry) => entry.slug === 'shopify');
+  const shopifyToolCount = shopifyEntry
+    ? shopifyEntry.tools.length
+    : top25Tools.filter((tool) => tool.connectorSlug === 'shopify').length;
+
+  let toolCount = catalogToolCount;
+  let providerCount = catalogProviderCount;
+  let workflowTestedCount = null;
+  let contractTestedCount = null;
+  let catalogOnlyCount = 0;
+
+  const commerceMcpDistPath = path.join(baseRoot, 'packages', 'commerce-mcp', 'dist', 'index.js');
+  if (existsSync(commerceMcpDistPath)) {
+    const commerceMcpMod = await import(pathToFileURL(commerceMcpDistPath).href);
+    if (
+      typeof commerceMcpMod.buildCommerceToolRegistry === 'function' &&
+      Array.isArray(commerceMcpMod.BUILTIN_COMMERCE_PROVIDERS)
+    ) {
+      const registry = commerceMcpMod.buildCommerceToolRegistry({
+        host: '127.0.0.1',
+        port: 0,
+        bearerToken: 'doc-drift-introspection-placeholder',
+        mode: 'live',
+        demoMode: false,
+        timeoutMs: 10_000,
+        maxResponseBytes: 1_048_576,
+        maxRequestBytes: 1_048_576,
+        providers: {},
+        openApiPacks: [],
+        openApiAuth: {},
+        credentials: [],
+      });
+      toolCount = registry.tools.size;
+      providerCount = commerceMcpMod.BUILTIN_COMMERCE_PROVIDERS.length;
+      if (Array.isArray(commerceMcpMod.WORKFLOW_TESTED_TOOLS)) {
+        workflowTestedCount = commerceMcpMod.WORKFLOW_TESTED_TOOLS.length;
+        contractTestedCount = toolCount - workflowTestedCount;
+      }
+      catalogOnlyCount = catalogToolCount - toolCount;
+    }
+  }
+
+  return Object.freeze({
+    catalogToolCount,
+    catalogProviderCount,
+    toolCount,
+    providerCount,
+    shopifyToolCount,
+    workflowTestedCount,
+    contractTestedCount,
+    catalogOnlyCount,
+  });
+}
+
+export const LIVE_REGISTRY_METRICS = await loadBuiltRegistryMetrics(ROOT);
+
+function countFlowJsonFiles(dirPath) {
+  if (!existsSync(dirPath)) return 0;
+  return readdirSync(dirPath, { withFileTypes: true }).filter(
+    (entry) => entry.isFile() && entry.name.endsWith('.flow.json'),
+  ).length;
+}
+
+export function resolveLiveCounts(root = ROOT) {
+  const isRealRoot = path.resolve(root) === path.resolve(ROOT);
+  const resolveFlowCount = (relDir) => {
+    const countInRoot = countFlowJsonFiles(path.join(root, relDir));
+    if (countInRoot > 0 || isRealRoot) {
+      return countInRoot;
+    }
+    return countFlowJsonFiles(path.join(ROOT, relDir));
+  };
+
+  const standaloneExampleCount = resolveFlowCount(path.join('examples', 'standalone'));
+  const estateTemplateCount = resolveFlowCount(path.join('examples', 'templates'));
+  const extensionStarterCount = resolveFlowCount(path.join('examples', 'extensions'));
+  const rootExampleCount = resolveFlowCount('examples');
+
+  if (standaloneExampleCount <= 0 || estateTemplateCount <= 0) {
+    throw new Error(
+      `Could not resolve live example counts under ${root}: standalone=${standaloneExampleCount}, templates=${estateTemplateCount}.`,
+    );
+  }
+
+  return Object.freeze({
+    ...LIVE_REGISTRY_METRICS,
+    standaloneExampleCount,
+    estateTemplateCount,
+    extensionStarterCount,
+    rootExampleCount,
+    totalExampleCount:
+      standaloneExampleCount + estateTemplateCount + extensionStarterCount + rootExampleCount,
+  });
+}
 
 export const CHECKED_DOC_FILES = [
   'README.md',
@@ -26,12 +140,12 @@ const GLOBAL_FORBIDDEN_RULES = [
   {
     id: 'stale-tool-count-52',
     pattern: /\b52\s+executable\s+tools\b|\b52-tool\b/i,
-    message: 'Stale tool count ("52 executable tools" / "52-tool"); must reflect 88 executable tools across 25 built-in providers.',
+    message: `Stale tool count ("52 executable tools" / "52-tool"); must reflect ${LIVE_REGISTRY_METRICS.toolCount} executable tools across ${LIVE_REGISTRY_METRICS.providerCount} built-in providers.`,
   },
   {
     id: 'stale-shopify-count-18',
     pattern: /\bShopify\s+18\b|\b18\s+Shopify\b/i,
-    message: 'Stale Shopify tool count ("Shopify 18"); must reflect 26 Shopify Admin 2026-10 tools.',
+    message: `Stale Shopify tool count ("Shopify 18"); must reflect ${LIVE_REGISTRY_METRICS.shopifyToolCount} Shopify Admin 2026-10 tools.`,
   },
   {
     id: 'stale-ledger-required',
@@ -319,9 +433,107 @@ function findLineNumber(text, index) {
   return line;
 }
 
+function checkStaleConnectorCountsOnCheckedDoc(relPath, content, live, errors) {
+  const staleExecToolRe = /\b(\d+)\s+(?:built-in\s+)?executable\s+tools\b|\b(\d+)-tool\b/gi;
+  let match;
+  while ((match = staleExecToolRe.exec(content)) !== null) {
+    const found = Number(match[1] ?? match[2]);
+    if (found !== live.toolCount) {
+      const line = findLineNumber(content, match.index);
+      errors.push(
+        `[stale-executable-tool-count] ${relPath}:${line}: Stale executable tool count (${found}); live registry has ${live.toolCount} executable tools across ${live.providerCount} providers (matched "${match[0]}").`,
+      );
+    }
+  }
+
+  const staleExecAcrossProvidersRe =
+    /\b(\d+)\s+(?:built-in\s+)?executable\s+tools\s+across\s+(\d+)\s+(?:built-in\s+)?(?:commerce\s+)?providers\b/gi;
+  while ((match = staleExecAcrossProvidersRe.exec(content)) !== null) {
+    const foundProviders = Number(match[2]);
+    if (foundProviders !== live.providerCount) {
+      const line = findLineNumber(content, match.index);
+      errors.push(
+        `[stale-provider-count] ${relPath}:${line}: Stale provider count (${foundProviders}); live registry has ${live.providerCount} built-in providers (matched "${match[0]}").`,
+      );
+    }
+  }
+
+  const staleTypedProviderRe = /\b(\d+)\s+(?:built-in\s+(?:commerce\s+)?|commerce\s+)providers\b/gi;
+  while ((match = staleTypedProviderRe.exec(content)) !== null) {
+    const foundProviders = Number(match[1]);
+    if (foundProviders !== live.providerCount) {
+      const line = findLineNumber(content, match.index);
+      errors.push(
+        `[stale-provider-count] ${relPath}:${line}: Stale provider count (${foundProviders}); live registry has ${live.providerCount} built-in providers (matched "${match[0]}").`,
+      );
+    }
+  }
+
+  const legacy12ProvidersRe = /\b12\s+(?:built-in\s+)?(?:commerce\s+)?providers\b/gi;
+  while ((match = legacy12ProvidersRe.exec(content)) !== null) {
+    const line = findLineNumber(content, match.index);
+    errors.push(
+      `[stale-provider-count-12] ${relPath}:${line}: Stale legacy provider count ("${match[0]}"); live registry has ${live.providerCount} built-in providers.`,
+    );
+  }
+
+  const staleShopifyToolRe = /\b(\d+)\s+(?:live\s+)?Shopify(?:\s+Admin(?:\s+`?2026-10`?)?)?\s+tools\b/gi;
+  while ((match = staleShopifyToolRe.exec(content)) !== null) {
+    const foundShopify = Number(match[1]);
+    if (foundShopify !== live.shopifyToolCount) {
+      const line = findLineNumber(content, match.index);
+      errors.push(
+        `[stale-shopify-tool-count] ${relPath}:${line}: Stale Shopify tool count (${foundShopify}); live registry has ${live.shopifyToolCount} Shopify tools (matched "${match[0]}").`,
+      );
+    }
+  }
+}
+
+function checkRelativeMarkdownLinks(relPath, content, root, errors) {
+  const stripped = content.replace(/^```[^\n]*\n[\s\S]*?^```[ \t]*$/gm, (m) =>
+    m.replace(/[^\n]/g, ' '),
+  );
+  const absRoot = path.resolve(root);
+  const absRepo = path.resolve(ROOT);
+  const isRealRoot = absRoot === absRepo;
+  const docDirInRoot = path.dirname(path.join(absRoot, relPath));
+  const docDirInRepo = path.dirname(path.join(absRepo, relPath));
+  const rootPrefix = `${absRoot}${path.sep}`;
+  const repoPrefix = `${absRepo}${path.sep}`;
+  const linkRe = /(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  let match;
+  while ((match = linkRe.exec(stripped)) !== null) {
+    const rawTarget = match[1];
+    if (
+      rawTarget.startsWith('#') ||
+      /^(?:https?:|mailto:|tel:|data:)/i.test(rawTarget)
+    ) {
+      continue;
+    }
+    const targetWithoutFragment = rawTarget.split('#')[0].split('?')[0];
+    if (!targetWithoutFragment) continue;
+    const resolvedInRoot = path.resolve(docDirInRoot, targetWithoutFragment);
+    const resolvedInRepo = path.resolve(docDirInRepo, targetWithoutFragment);
+    const inRootOk =
+      (resolvedInRoot === absRoot || resolvedInRoot.startsWith(rootPrefix)) &&
+      existsSync(resolvedInRoot);
+    const inRepoOk =
+      !isRealRoot &&
+      (resolvedInRepo === absRepo || resolvedInRepo.startsWith(repoPrefix)) &&
+      existsSync(resolvedInRepo);
+    if (!inRootOk && !inRepoOk) {
+      const line = findLineNumber(content, match.index);
+      errors.push(
+        `[broken-doc-link] ${relPath}:${line}: Relative Markdown link "${rawTarget}" does not resolve to an existing file.`,
+      );
+    }
+  }
+}
+
 export function checkDocDrift(root = ROOT) {
   const errors = [];
   const docs = new Map();
+  const live = resolveLiveCounts(root);
 
   const checkGlobalRulesOnFile = (relPath, content) => {
     for (const rule of GLOBAL_FORBIDDEN_RULES) {
@@ -344,6 +556,7 @@ export function checkDocDrift(root = ROOT) {
     const content = readFileSync(fullPath, 'utf8');
     docs.set(relPath, content);
     checkGlobalRulesOnFile(relPath, content);
+    checkStaleConnectorCountsOnCheckedDoc(relPath, content, live, errors);
   }
 
   // Optional docs (guarded with existsSync so standalone CI on PR #87 / origin/main passes when absent,
@@ -356,18 +569,35 @@ export function checkDocDrift(root = ROOT) {
     checkGlobalRulesOnFile(relPath, content);
   }
 
-  // Tool count consistency (88 executable tools, 26 Shopify tools, 25 built-in providers) across README + migration guides
-  for (const relPath of ['README.md', 'docs/MIGRATING-FROM-N8N.md', 'docs/MIGRATING-FROM-SHOPIFY-FLOW.md']) {
+  // Tool count consistency (derived from live registry) across README, migration guides, and estate compatibility
+  const liveToolCountRe = new RegExp(
+    `\\b${live.toolCount}\\s+(?:executable|built-in(?:\\s+executable)?)\\s+tools\\b|\\b${live.toolCount}-tool\\b`,
+    'i',
+  );
+  const liveShopifyCountRe = new RegExp(
+    `\\b(?:Shopify(?:\\s+Admin(?:\\s+\`?2026-10\`?)?)?\\s+${live.shopifyToolCount}|${live.shopifyToolCount}\\s+Shopify)\\b`,
+    'i',
+  );
+  const liveProviderCountRe = new RegExp(
+    `\\b${live.providerCount}\\s+(?:built-in\\s+)?(?:commerce\\s+)?providers\\b`,
+    'i',
+  );
+  for (const relPath of [
+    'README.md',
+    'docs/MIGRATING-FROM-N8N.md',
+    'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
+    'docs/ESTATE-COMPATIBILITY.md',
+  ]) {
     const content = docs.get(relPath);
     if (!content) continue;
-    if (!/\b88\s+(?:executable|built-in(?:\s+executable)?)\s+tools\b|\b88-tool\b/i.test(content)) {
-      errors.push(`[tool-count-88] ${relPath}: must consistently state 88 executable tools.`);
+    if (!liveToolCountRe.test(content)) {
+      errors.push(`[tool-count-${live.toolCount}] ${relPath}: must consistently state ${live.toolCount} executable tools.`);
     }
-    if (!/\b(?:Shopify(?:\s+Admin(?:\s+`?2026-10`?)?)?\s+26|26\s+Shopify)\b/i.test(content)) {
-      errors.push(`[shopify-count-26] ${relPath}: must consistently state 26 Shopify tools.`);
+    if (!liveShopifyCountRe.test(content)) {
+      errors.push(`[shopify-count-${live.shopifyToolCount}] ${relPath}: must consistently state ${live.shopifyToolCount} Shopify tools.`);
     }
-    if (!/\b25\s+(?:built-in\s+)?(?:commerce\s+)?providers\b/i.test(content)) {
-      errors.push(`[provider-count-25] ${relPath}: must consistently state 25 built-in providers.`);
+    if (!liveProviderCountRe.test(content)) {
+      errors.push(`[provider-count-${live.providerCount}] ${relPath}: must consistently state ${live.providerCount} built-in providers.`);
     }
   }
 
@@ -540,6 +770,93 @@ export function checkDocDrift(root = ROOT) {
     if (!/Action\s+Ledger[\s\S]{0,60}\boptional\b/i.test(estateCompat)) {
       errors.push('[estate-ledger-optional] docs/ESTATE-COMPATIBILITY.md: must state that external Action Ledger is optional for standalone deployments.');
     }
+
+    const standaloneRecipeCountRe = new RegExp(
+      `\\b${live.standaloneExampleCount}\\s+(?:ready-to-run\\s+)?(?:standalone\\s+)?(?:(?:commerce|Shopify)\\s+)?(?:webhook\\s+)?(?:recipes|examples|workflows)\\b`,
+      'i',
+    );
+    if (!standaloneRecipeCountRe.test(estateCompat)) {
+      errors.push(
+        `[estate-standalone-recipe-count] docs/ESTATE-COMPATIBILITY.md: must state the live standalone example count (${live.standaloneExampleCount} recipes/examples in examples/standalone/).`,
+      );
+    }
+
+    const staleStandaloneCountRe =
+      /\b(\d+)\s+(?:ready-to-run\s+(?:(?:standalone|commerce|Shopify)\s+)*(?:webhook\s+)?(?:recipes|examples|workflows)|standalone\s+(?:(?:commerce|Shopify)\s+)*(?:webhook\s+)?(?:recipes|examples|workflows))\b/gi;
+    let standaloneMatch;
+    while ((standaloneMatch = staleStandaloneCountRe.exec(estateCompat)) !== null) {
+      const found = Number(standaloneMatch[1]);
+      if (found !== live.standaloneExampleCount) {
+        const line = findLineNumber(estateCompat, standaloneMatch.index);
+        errors.push(
+          `[estate-stale-standalone-recipe-count] docs/ESTATE-COMPATIBILITY.md:${line}: Stale standalone recipe count (${found}); examples/standalone/ contains ${live.standaloneExampleCount} .flow.json files (matched "${standaloneMatch[0]}").`,
+        );
+      }
+    }
+
+    const estateTemplateCountRe = new RegExp(
+      `\\b${live.estateTemplateCount}\\s+(?:paired\\s+)?(?:estate\\s+)?(?:starter\\s+)?templates\\b`,
+      'i',
+    );
+    if (!estateTemplateCountRe.test(estateCompat)) {
+      errors.push(
+        `[estate-template-count] docs/ESTATE-COMPATIBILITY.md: must state the live paired estate template count (${live.estateTemplateCount} templates in examples/templates/).`,
+      );
+    }
+
+    const staleEstateTemplateRe = /\b(\d+)\s+(?:paired\s+)?estate\s+(?:starter\s+)?templates\b/gi;
+    let templateMatch;
+    while ((templateMatch = staleEstateTemplateRe.exec(estateCompat)) !== null) {
+      const found = Number(templateMatch[1]);
+      if (found !== live.estateTemplateCount) {
+        const line = findLineNumber(estateCompat, templateMatch.index);
+        errors.push(
+          `[estate-stale-template-count] docs/ESTATE-COMPATIBILITY.md:${line}: Stale estate template count (${found}); examples/templates/ contains ${live.estateTemplateCount} .flow.json files (matched "${templateMatch[0]}").`,
+        );
+      }
+    }
+
+    if (live.workflowTestedCount !== null) {
+      const wtRe = /\b(\d+)\s+Workflow\s+tested\b/gi;
+      let wtMatch;
+      while ((wtMatch = wtRe.exec(estateCompat)) !== null) {
+        const found = Number(wtMatch[1]);
+        if (found !== live.workflowTestedCount) {
+          const line = findLineNumber(estateCompat, wtMatch.index);
+          errors.push(
+            `[estate-stale-workflow-tested-count] docs/ESTATE-COMPATIBILITY.md:${line}: Stale Workflow tested count (${found}); live registry has ${live.workflowTestedCount} Workflow tested tools (matched "${wtMatch[0]}").`,
+          );
+        }
+      }
+    }
+    if (live.contractTestedCount !== null) {
+      const ctRe = /\b(\d+)\s+Contract\s+tested\b/gi;
+      let ctMatch;
+      while ((ctMatch = ctRe.exec(estateCompat)) !== null) {
+        const found = Number(ctMatch[1]);
+        if (found !== live.contractTestedCount) {
+          const line = findLineNumber(estateCompat, ctMatch.index);
+          errors.push(
+            `[estate-stale-contract-tested-count] docs/ESTATE-COMPATIBILITY.md:${line}: Stale Contract tested count (${found}); live registry has ${live.contractTestedCount} Contract tested tools (matched "${ctMatch[0]}").`,
+          );
+        }
+      }
+    }
+    if (live.catalogOnlyCount !== null) {
+      const coRe = /\b(\d+)\s+Cataloged(?:-only)?\b/gi;
+      let coMatch;
+      while ((coMatch = coRe.exec(estateCompat)) !== null) {
+        const found = Number(coMatch[1]);
+        if (found !== live.catalogOnlyCount) {
+          const line = findLineNumber(estateCompat, coMatch.index);
+          errors.push(
+            `[estate-stale-catalog-only-count] docs/ESTATE-COMPATIBILITY.md:${line}: Stale Cataloged-only count (${found}); live registry has ${live.catalogOnlyCount} Cataloged-only tools (matched "${coMatch[0]}").`,
+          );
+        }
+      }
+    }
+
+    checkRelativeMarkdownLinks('docs/ESTATE-COMPATIBILITY.md', estateCompat, root, errors);
   }
 
   // Optional packages/commerce-mcp/README.md Klaviyo revision drift guard
