@@ -483,3 +483,302 @@ test("V25-P1-02 cross-runtime parity: TS and WASM reject missing approval target
     assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
   }
 });
+
+test("V26-P2-01 cross-runtime ECMAScript regex parity: all 8 Astra v26 counterexamples + escapes + Unicode 16.0 boundaries", async () => {
+  const { checkSchemaPattern, validateFlowDefinition } = await loadTsConfigValidator();
+
+  const cases = [
+    // All 8 Astra v26 counterexamples
+    { name: "v26_1_La_Tin", pattern: "^\\p{Script=La_Tin}+$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "v26_2_Lat_In", pattern: "^\\p{Script=Lat_In}+$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "v26_3_Olditalic", pattern: "^\\p{Script=Olditalic}+$", expectedValidPattern: false, samples: [["\u{10300}", false]] },
+    { name: "v26_4_Canadianaboriginal", pattern: "^\\p{Script=Canadianaboriginal}+$", expectedValidPattern: false, samples: [["\u{1401}", false]] },
+    { name: "v26_5_ctrl_A", pattern: "^\\cA$", expectedValidPattern: true, samples: [["\u0001", true], ["A", false], ["\u0002", false]] },
+    { name: "v26_6_rust_anchor_A", pattern: "^\\A.$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "v26_7_pL_u16EA0", pattern: "^\\p{L}+$", expectedValidPattern: true, samples: [["abc", true], ["\u{16D40}", true], ["\u{16EA0}", false], ["\u{10940}", false]] },
+    { name: "v26_8_pLetter_u16EA0", pattern: "^\\p{Letter}+$", expectedValidPattern: true, samples: [["abc", true], ["\u{16D40}", true], ["\u{16EA0}", false], ["\u{10940}", false]] },
+
+    // Canonical Unicode 16.0 scripts & ISO-15924 aliases
+    { name: "canonical_Old_Italic", pattern: "^\\p{Script=Old_Italic}+$", expectedValidPattern: true, samples: [["\u{10300}", true], ["a", false]] },
+    { name: "canonical_Ital", pattern: "^\\p{Script=Ital}+$", expectedValidPattern: true, samples: [["\u{10300}", true], ["a", false]] },
+    { name: "canonical_Canadian_Aboriginal", pattern: "^\\p{Script=Canadian_Aboriginal}+$", expectedValidPattern: true, samples: [["\u{1401}", true], ["a", false]] },
+    { name: "canonical_Cans", pattern: "^\\p{Script=Cans}+$", expectedValidPattern: true, samples: [["\u{1401}", true], ["a", false]] },
+    { name: "canonical_Qaac", pattern: "^\\p{Script=Qaac}+$", expectedValidPattern: true, samples: [["\u2C80", true], ["a", false]] },
+    { name: "canonical_Qaai", pattern: "^\\p{Script=Qaai}+$", expectedValidPattern: true, samples: [["\u0301", true], ["a", false]] },
+    { name: "negated_PL_u16EA0", pattern: "^\\P{L}+$", expectedValidPattern: true, samples: [["\u{16EA0}", true], ["123", true], ["a", false]] },
+    { name: "class_pL_and_P_Latin", pattern: "^[\\p{L}\\P{Script=Latin}]+$", expectedValidPattern: true, samples: [["\u{16EA0}", true], ["a", true]] },
+
+    // Escapes, groups, character classes, and Unicode 17.0-only scripts
+    { name: "ctrl_lower_a", pattern: "^\\ca$", expectedValidPattern: true, samples: [["\u0001", true], ["a", false]] },
+    { name: "ctrl_Z", pattern: "^\\cZ$", expectedValidPattern: true, samples: [["\u001a", true], ["Z", false]] },
+    { name: "ctrl_invalid_digit", pattern: "^\\c0$", expectedValidPattern: false, samples: [["0", false]] },
+    { name: "rust_z", pattern: "^a\\z$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "rust_Z", pattern: "^a\\Z$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "rust_G", pattern: "^\\Ga$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "rust_QE", pattern: "^\\Qa\\E$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "escape_hyphen_outside", pattern: "^\\-$", expectedValidPattern: false, samples: [["-", false]] },
+    { name: "escape_hyphen_inside", pattern: "^[\\-]$", expectedValidPattern: true, samples: [["-", true], ["a", false]] },
+    { name: "class_backspace", pattern: "^[\\b]$", expectedValidPattern: true, samples: [["\b", true], ["b", false]] },
+    { name: "rust_braced_x", pattern: "^\\x{41}$", expectedValidPattern: false, samples: [["A", false]] },
+    { name: "long_braced_u", pattern: "^\\u{000000041}$", expectedValidPattern: true, samples: [["A", true], ["B", false]] },
+    { name: "inline_modifier", pattern: "^(?i:abc)$", expectedValidPattern: false, samples: [["ABC", false]] },
+    { name: "unicode17_Sidetic", pattern: "^\\p{Script=Sidetic}+$", expectedValidPattern: false, samples: [["\u{10940}", false]] },
+    { name: "script_Unknown", pattern: "^\\p{Script=Unknown}+$", expectedValidPattern: false, samples: [["\u{16EA0}", false]] },
+    { name: "gc_Cs", pattern: "^\\p{Cs}$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "class_range_from_esc", pattern: "^[\\d-a]$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "class_range_to_esc", pattern: "^[a-\\d]$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "class_trailing_hyphen", pattern: "^[\\d-]+$", expectedValidPattern: true, samples: [["1-2", true], ["a", false]] },
+    { name: "empty_class", pattern: "^[]$", expectedValidPattern: false, samples: [["a", false]] },
+    { name: "empty_neg_class", pattern: "^[^]$", expectedValidPattern: false, samples: [["a", false]] },
+  ];
+
+  for (const spec of cases) {
+    // 1. Form-schema pattern acceptance parity (TS form-schema vs WASM form trigger)
+    const tsPatternOk = checkSchemaPattern(spec.pattern) === null;
+    assert.equal(tsPatternOk, spec.expectedValidPattern, `[TS checkSchemaPattern] ${spec.name} (${spec.pattern})`);
+
+    const formFlow = {
+      schema: "archway.flows.definition.v1",
+      slug: `v26-form-${spec.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+      title: `V26 Form ${spec.name}`,
+      tenant: { connectProfileSlug: "store-primary" },
+      trigger: {
+        id: "start",
+        type: "form",
+        inputSchema: {
+          type: "object",
+          properties: { v: { type: "string", pattern: spec.pattern } },
+          required: ["v"],
+          additionalProperties: false,
+        },
+      },
+      nodes: [{ id: "done", type: "noop" }],
+      edges: [{ from: "start", port: "out", to: "done" }],
+    };
+    const tsFormRes = validateFlowDefinition(formFlow, { strict: true });
+    const wasmFormRes = kernel.validateFlow(formFlow);
+    assert.equal(tsFormRes.ok, spec.expectedValidPattern, `[TS form] ${spec.name}: ${JSON.stringify(tsFormRes.findings)}`);
+    assert.equal(wasmFormRes.valid, spec.expectedValidPattern, `[WASM form] ${spec.name}: ${JSON.stringify(wasmFormRes.errors)}`);
+    assert.equal(wasmFormRes.valid, tsFormRes.ok, `TS/WASM form divergence on ${spec.name}`);
+
+    // 2. Static tool schema matching parity
+    const toolName = `v26_tool_${spec.name}`;
+    const descriptor = {
+      name: toolName,
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["v"],
+        properties: { v: { type: "string", pattern: spec.pattern } },
+      },
+    };
+    const hash = kernel.toolDigest(descriptor);
+    const localWasmSchemas = { [toolName]: descriptor };
+    const localTsSchemas = new Map([
+      [toolName, { name: toolName, schemaHash: hash, inputSchema: descriptor.inputSchema, readOnly: true }],
+    ]);
+    for (const [val, expectedMatch] of spec.samples) {
+      const flow = {
+        schema: "archway.flows.definition.v1",
+        slug: `v26-match-${spec.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+        title: `V26 Match ${spec.name}`,
+        tenant: { connectProfileSlug: "store-primary" },
+        trigger: { id: "start", type: "manual" },
+        nodes: [
+          {
+            id: "call",
+            type: "connect_tool",
+            tool: toolName,
+            schemaHash: hash,
+            sideEffects: "none",
+            args: { v: val },
+          },
+        ],
+        edges: [{ from: "start", port: "out", to: "call" }],
+      };
+      const tsRes = validateFlowDefinition(flow, { strict: true, toolSchemas: localTsSchemas });
+      const wasmRes = kernel.validateFlowWithSchemas(flow, localWasmSchemas);
+      assert.equal(tsRes.ok, expectedMatch, `[TS match] ${spec.name} val=${JSON.stringify(val)}: ${JSON.stringify(tsRes.findings)}`);
+      assert.equal(wasmRes.valid, expectedMatch, `[WASM match] ${spec.name} val=${JSON.stringify(val)}: ${JSON.stringify(wasmRes.errors)}`);
+      assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM match divergence on ${spec.name} val=${JSON.stringify(val)}`);
+    }
+  }
+});
+
+test("V26-P1-01 / V26-P1-02 / V26-P2-02 cross-runtime TS vs WASM parity for plain approvals, governed agents, and alias/null conflicts", async () => {
+  const { validateFlowDefinition } = await loadTsConfigValidator();
+
+  // 1. V26-P1-01 plain approval parity
+  const makePlainFlow = approval => ({
+    schema: "archway.flows.definition.v1",
+    slug: "v26-plain-approval-parity",
+    title: "V26 Plain Approval Parity",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes: [approval],
+    edges: [{ from: "start", port: "out", to: "a" }],
+  });
+
+  for (const [label, approval, expectedOk] of [
+    ["bare approval", { id: "a", type: "approval" }, false],
+    ["only target", { id: "a", type: "approval", target: "ord_1" }, false],
+    ["only ledgerAction", { id: "a", type: "approval", ledgerAction: "orders.review" }, false],
+    ["expiresInSec=0", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1", expiresInSec: 0 }, false],
+    ["expiresInSec=604801", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1", expiresInSec: 604801 }, false],
+    ["expiresInSec=1.5", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1", expiresInSec: 1.5 }, false],
+    ["expiresInSec=null", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1", expiresInSec: null }, false],
+    ["input=[]", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1", input: [] }, false],
+    ["input=null", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1", input: null }, false],
+    ["input='str'", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1", input: "str" }, false],
+    ["input=123", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1", input: 123 }, false],
+    ["valid minimal", { id: "a", type: "approval", ledgerAction: "orders.review", target: "ord_1" }, true],
+    ["valid full", { id: "a", type: "approval", ledgerAction: "orders.review", target: { $expr: "trigger.id" }, expiresInSec: 604800, input: { note: "ok" } }, true],
+  ]) {
+    const flow = makePlainFlow(approval);
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+
+  // 2. V26-P1-02 verbatim shopify-warranted-agent-capture parity
+  const baseShopifyApproval = {
+    id: "approve_capture",
+    type: "approval",
+    ledgerAction: "shopify.order.capture_payment",
+    target: { $expr: "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+    governedTool: "shopify_capture_payment",
+    governedSchemaHash: "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+    governedArgs: {
+      order_id: { $expr: "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+      amount: { $expr: "trigger.payload.total_price" },
+      currency: { $expr: "trigger.payload.currency" },
+    },
+    expiresInSec: 3600,
+    summary: { $expr: "concat('Approve payment capture for order ', trigger.payload.name)" },
+  };
+  const makeShopifyAgentFlow = approval => ({
+    schema: "archway.flows.definition.v1",
+    slug: "shopify-warranted-agent-capture",
+    title: "Warranted Agent Payment Capture",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "on_order_created", type: "webhook", provider: "shopify", eventTypes: ["orders/create"] },
+    nodes: [
+      approval,
+      {
+        id: "triage_and_capture",
+        type: "agent",
+        instructions: "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+        input: {
+          orderId: { $expr: "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+          orderName: { $expr: "trigger.payload.name" },
+          totalPrice: { $expr: "trigger.payload.total_price" },
+          currency: { $expr: "trigger.payload.currency" },
+        },
+        allowedTools: ["shopify_get_order", "shopify_capture_payment"],
+        schemaHashes: {
+          shopify_get_order: "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+          shopify_capture_payment: "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+        },
+        allowGovernedWrites: true,
+        warrantRef: { $expr: "steps.approve_capture.output.warrant" },
+        sideEffects: "non_idempotent",
+        idempotencyKey: { $expr: "concat('capture:', trigger.payload.id)" },
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: "object",
+          properties: { captured: { type: "boolean" }, summary: { type: "string" } },
+          required: ["captured", "summary"],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: "on_order_created", port: "out", to: "approve_capture" },
+      { from: "approve_capture", port: "approved", to: "triage_and_capture" },
+    ],
+  });
+
+  const { governedTool: _delTool, ...noGovernedTool } = baseShopifyApproval;
+  for (const [label, approval, expectedOk] of [
+    ["verbatim shopify-warranted-agent-capture", baseShopifyApproval, true],
+    ["delete approval.governedTool", noGovernedTool, false],
+    ["governedTool not in allowlist", { ...baseShopifyApproval, governedTool: "not_in_allowlist" }, false],
+    ["governedTool=null with input.governedTool fallback", { ...baseShopifyApproval, governedTool: null, input: { governedTool: "shopify_capture_payment" } }, false],
+    ["conflicting governedTool vs input.tool", { ...baseShopifyApproval, input: { tool: "shopify_get_order" } }, false],
+    ["single valid input.tool alias", { ...noGovernedTool, input: { tool: "shopify_capture_payment" } }, true],
+    ["mismatched governedSchemaHash vs agent.schemaHashes", { ...baseShopifyApproval, governedSchemaHash: `sha256:${"e".repeat(64)}` }, false],
+  ]) {
+    const flow = makeShopifyAgentFlow(approval);
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+
+  // 3. V26-P2-02 exact repro + unified alias/null/conflict matrix on agent_loop
+  const makeLoopFlow = approval => ({
+    schema: "archway.flows.definition.v1",
+    slug: "v26-p2-02-parity",
+    title: "V26 P2-02 Parity",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes: [
+      approval,
+      {
+        id: "triage",
+        type: "agent_loop",
+        instructions: "Capture approved payment.",
+        allowedTools: ["shopify_get_order", "shopify_capture_payment"],
+        mutationPolicy: "warrant_required",
+        sideEffects: "non_idempotent",
+        idempotencyKey: { $expr: "trigger.id" },
+        warrants: {
+          shopify_capture_payment: {
+            warrantRef: { $expr: "steps.approve_capture.output.warrant" },
+            schemaHash: baseShopifyApproval.governedSchemaHash,
+          },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: "object",
+          properties: { captured: { type: "boolean" } },
+          required: ["captured"],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: "start", port: "out", to: "approve_capture" },
+      { from: "approve_capture", port: "approved", to: "triage" },
+    ],
+  });
+
+  const { governedArgs: _delArgs, ...noTopArgs } = baseShopifyApproval;
+  for (const [label, approval, expectedOk] of [
+    ["exact V26-P2-02 repro: governedArgs=null + input.governedArgs", { ...baseShopifyApproval, input: { governedArgs: baseShopifyApproval.governedArgs }, governedArgs: null }, false],
+    ["input.governedArgs=null", { ...baseShopifyApproval, input: { governedArgs: null } }, false],
+    ["input._governed_args=null", { ...noTopArgs, input: { _governed_args: null } }, false],
+    ["conflicting governedArgs vs input._governed_args", { ...baseShopifyApproval, input: { _governed_args: { order_id: "other" } } }, false],
+    ["equal reordered governedArgs + input._governed_args", { ...baseShopifyApproval, input: { _governed_args: { currency: baseShopifyApproval.governedArgs.currency, amount: baseShopifyApproval.governedArgs.amount, order_id: baseShopifyApproval.governedArgs.order_id } } }, true],
+    ["single valid input.governedArgs", { ...noTopArgs, input: { governedArgs: baseShopifyApproval.governedArgs } }, true],
+    ["input.ledgerAction=null", { ...baseShopifyApproval, input: { ledgerAction: null } }, false],
+    ["input.ledgerAction conflict", { ...baseShopifyApproval, input: { ledgerAction: "other.action" } }, false],
+    ["input.target=null", { ...baseShopifyApproval, input: { target: null } }, false],
+    ["input.expiresInSec=null", { ...baseShopifyApproval, input: { expiresInSec: null } }, false],
+    ["input.expiresInSec conflict", { ...baseShopifyApproval, input: { expiresInSec: 60 } }, false],
+  ]) {
+    const flow = makeLoopFlow(approval);
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+});

@@ -1,4 +1,5 @@
 import { canonicalizeJson } from './canonical-json.js';
+import { resolveUnicode16PropertyClassFragment } from './unicode16-properties.js';
 
 function hasForbiddenKeysRecursive(value: unknown, depth = 0): boolean {
   if (depth > 64) return true;
@@ -35,13 +36,363 @@ export interface SchemaPatternIssue {
   readonly reason: SchemaPatternIssueReason;
 }
 
-export function checkSchemaPattern(
+const SCHEMA_REGEX_CACHE_MAX_ENTRIES = 256;
+const compiledSchemaRegexCache = new Map<string, RegExp | null>();
+
+const ECMA_SYNTAX_CHARS = new Set([
+  '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/',
+]);
+
+function isAsciiDigit(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return ch.length === 1 && c >= 0x30 && c <= 0x39;
+}
+
+function isAsciiHexDigit(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return ch.length === 1 && (
+    (c >= 0x30 && c <= 0x39) ||
+    (c >= 0x41 && c <= 0x46) ||
+    (c >= 0x61 && c <= 0x66)
+  );
+}
+
+function isAsciiAlpha(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return ch.length === 1 && ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a));
+}
+
+function isAsciiIdentStart(ch: string): boolean {
+  return isAsciiAlpha(ch) || ch === '_';
+}
+
+function isAsciiIdentContinue(ch: string): boolean {
+  return isAsciiAlpha(ch) || isAsciiDigit(ch) || ch === '_';
+}
+
+function decGt(a: string, b: string): boolean {
+  const at = a.replace(/^0+/, '');
+  const bt = b.replace(/^0+/, '');
+  return at.length !== bt.length ? at.length > bt.length : at > bt;
+}
+
+/**
+ * Validates and rewrites an ECMAScript `'u'`-flag schema regex to pinned Unicode 16.0.0
+ * semantics matching `crates/flows-kernel/src/validate/ecma_regex.rs`:
+ * - Exact ECMAScript `'u'` escape whitelist (supports `\cA`-`\cZ`/`\ca`-`\cz`, `\xHH`, `\uHHHH`,
+ *   `\u{H+}`, `[\b]`; rejects Rust-only escapes such as `\A`, `\z`, `\Z`, `\G`, `\Q`, `\E`,
+ *   `\x{...}`, and non-syntax escapes like `\-` outside `[...]`)
+ * - Rewrites `\p{...}` / `\P{...}` against pinned Unicode 16.0.0 ranges (identical across
+ *   Node 22, Node 24, Node 26+, and Rust/WASM `regex-syntax 0.8.12`)
+ * - Rejects empty character classes `[]`/`[^]`, invalid class ranges `[\d-a]`/`[a-\d]`,
+ *   lone `]`/`}`/`{`, lone surrogates, inline modifier groups `(?i:...)`, and duplicate group names
+ */
+function rewriteEcmaUnicode16Pattern(pattern: string): string | null {
+  const chars = Array.from(pattern);
+  const len = chars.length;
+  let i = 0;
+  let out = '';
+  let inClass = false;
+  let classStart = false;
+  let sawCaret = false;
+  let classHasAtom = false;
+  let rangeState: 'start' | 'single' | 'classEsc' | 'hyphen' = 'start';
+  const seenGroupNames = new Set<string>();
+
+  const parseFixedHex = (count: number): number | null => {
+    let val = 0;
+    for (let k = 0; k < count; k++) {
+      if (i >= len) return null;
+      const ch = chars[i++]!;
+      if (!isAsciiHexDigit(ch)) return null;
+      val = (val << 4) | Number.parseInt(ch, 16);
+    }
+    return val;
+  };
+
+  const parseBracedHex = (): number | null => {
+    if (i >= len || chars[i] !== '{') return null;
+    i += 1;
+    let sawDigit = false;
+    let val = 0;
+    let overflow = false;
+    while (i < len) {
+      const ch = chars[i++]!;
+      if (ch === '}') {
+        if (!sawDigit || overflow || val > 0x10ffff) return null;
+        return val;
+      }
+      if (!isAsciiHexDigit(ch)) return null;
+      sawDigit = true;
+      if (val > 0x10ffff) overflow = true;
+      else val = (val << 4) | Number.parseInt(ch, 16);
+    }
+    return null;
+  };
+
+  const parseEscape = (insideClass: boolean): { text: string; isClassEsc: boolean } | null => {
+    if (i >= len) return null;
+    const next = chars[i++]!;
+    switch (next) {
+      case 'd':
+      case 'D':
+      case 'w':
+      case 'W':
+      case 's':
+      case 'S':
+        return { text: `\\${next}`, isClassEsc: true };
+      case 'p':
+      case 'P': {
+        if (i >= len || chars[i] !== '{') return null;
+        i += 1;
+        let spec = '';
+        let closed = false;
+        while (i < len) {
+          const ch = chars[i++]!;
+          if (ch === '}') {
+            closed = true;
+            break;
+          }
+          spec += ch;
+        }
+        if (!closed || !spec) return null;
+        const fragment = resolveUnicode16PropertyClassFragment(spec, next === 'P');
+        if (fragment === null) return null;
+        return { text: insideClass ? fragment : `[${fragment}]`, isClassEsc: true };
+      }
+      case '0':
+        if (i < len && isAsciiDigit(chars[i]!)) return null;
+        return { text: '\\x00', isClassEsc: false };
+      case 'c': {
+        if (i >= len) return null;
+        const ctrl = chars[i++]!;
+        if (!isAsciiAlpha(ctrl)) return null;
+        const byte = ctrl.charCodeAt(0) & 0x1f;
+        return { text: `\\x${byte.toString(16).padStart(2, '0')}`, isClassEsc: false };
+      }
+      case 'x': {
+        const byte = parseFixedHex(2);
+        if (byte === null) return null;
+        return { text: `\\x${byte.toString(16).padStart(2, '0')}`, isClassEsc: false };
+      }
+      case 'u': {
+        if (i < len && chars[i] === '{') {
+          const cp = parseBracedHex();
+          if (cp === null || (cp >= 0xd800 && cp <= 0xdfff)) return null;
+          return { text: `\\u{${cp.toString(16).toUpperCase()}}`, isClassEsc: false };
+        }
+        const first = parseFixedHex(4);
+        if (first === null) return null;
+        if (first >= 0xd800 && first <= 0xdbff) {
+          if (i + 1 >= len || chars[i] !== '\\' || chars[i + 1] !== 'u') return null;
+          i += 2;
+          const second = parseFixedHex(4);
+          if (second === null || second < 0xdc00 || second > 0xdfff) return null;
+          const cp = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+          return { text: `\\u{${cp.toString(16).toUpperCase()}}`, isClassEsc: false };
+        }
+        if (first >= 0xdc00 && first <= 0xdfff) return null;
+        return { text: `\\u{${first.toString(16).toUpperCase()}}`, isClassEsc: false };
+      }
+      case 'f':
+      case 'n':
+      case 'r':
+      case 't':
+      case 'v':
+        return { text: `\\${next}`, isClassEsc: false };
+      case 'b':
+        return { text: insideClass ? '\\x08' : '\\b', isClassEsc: false };
+      case 'B':
+        if (insideClass) return null;
+        return { text: '\\B', isClassEsc: false };
+      case '-':
+        if (!insideClass) return null;
+        return { text: '\\-', isClassEsc: false };
+      default:
+        if (ECMA_SYNTAX_CHARS.has(next)) {
+          return { text: `\\${next}`, isClassEsc: false };
+        }
+        return null;
+    }
+  };
+
+  while (i < len) {
+    const c = chars[i++]!;
+    const cp = c.codePointAt(0)!;
+    if (cp >= 0xd800 && cp <= 0xdfff) return null;
+
+    if (inClass) {
+      if (c === '\\') {
+        const esc = parseEscape(true);
+        if (!esc) return null;
+        if (rangeState === 'hyphen') {
+          if (esc.isClassEsc) return null;
+          rangeState = 'start';
+        } else {
+          rangeState = esc.isClassEsc ? 'classEsc' : 'single';
+        }
+        out += esc.text;
+        classStart = false;
+        classHasAtom = true;
+        continue;
+      }
+      if (c === ']') {
+        if (!classHasAtom) return null;
+        inClass = false;
+        classStart = false;
+        sawCaret = false;
+        classHasAtom = false;
+        rangeState = 'start';
+        out += ']';
+        continue;
+      }
+      if (c === '^' && classStart && !sawCaret) {
+        sawCaret = true;
+        out += '^';
+        continue;
+      }
+      if (c === '-') {
+        if (rangeState === 'start') {
+          out += '\\-';
+          rangeState = 'single';
+        } else if (rangeState === 'single') {
+          if (i < len && chars[i] === ']') {
+            out += '\\-';
+            rangeState = 'start';
+          } else {
+            out += '-';
+            rangeState = 'hyphen';
+          }
+        } else if (rangeState === 'classEsc') {
+          if (i < len && chars[i] === ']') {
+            out += '\\-';
+            rangeState = 'start';
+          } else {
+            return null;
+          }
+        } else {
+          out += '\\-';
+          rangeState = 'start';
+        }
+        classStart = false;
+        classHasAtom = true;
+        continue;
+      }
+      out += c;
+      rangeState = rangeState === 'hyphen' ? 'start' : 'single';
+      classStart = false;
+      classHasAtom = true;
+      continue;
+    }
+
+    if (c === '\\') {
+      const esc = parseEscape(false);
+      if (!esc) return null;
+      out += esc.text;
+      continue;
+    }
+    if (c === '[') {
+      inClass = true;
+      classStart = true;
+      sawCaret = false;
+      classHasAtom = false;
+      rangeState = 'start';
+      out += '[';
+      continue;
+    }
+    if (c === ']' || c === '}') return null;
+    if (c === '{') {
+      let inner = '';
+      let closed = false;
+      while (i < len) {
+        const ch = chars[i++]!;
+        if (ch === '}') {
+          closed = true;
+          break;
+        }
+        if (!isAsciiDigit(ch) && ch !== ',') return null;
+        inner += ch;
+      }
+      if (!closed || !inner) return null;
+      const comma = inner.indexOf(',');
+      if (comma !== -1) {
+        const lo = inner.slice(0, comma);
+        const hi = inner.slice(comma + 1);
+        if (!lo || hi.includes(',')) return null;
+        if (hi && decGt(lo, hi)) return null;
+      }
+      out += `{${inner}}`;
+      continue;
+    }
+    if (c === '(') {
+      out += '(';
+      if (i < len && chars[i] === '?') {
+        i += 1;
+        if (i >= len) return null;
+        const kind = chars[i++]!;
+        if (kind === ':') {
+          out += '?:';
+        } else if (kind === '<') {
+          let name = '';
+          let closed = false;
+          while (i < len) {
+            const ch = chars[i++]!;
+            if (ch === '>') {
+              closed = true;
+              break;
+            }
+            name += ch;
+          }
+          if (
+            !closed ||
+            !name ||
+            !isAsciiIdentStart(name[0]!) ||
+            !Array.from(name).every(isAsciiIdentContinue) ||
+            seenGroupNames.has(name)
+          ) {
+            return null;
+          }
+          seenGroupNames.add(name);
+          out += `?<${name}>`;
+        } else {
+          return null;
+        }
+      }
+      continue;
+    }
+    out += c;
+  }
+  if (inClass) return null;
+  return out;
+}
+
+function compileSchemaPatternUncached(pattern: string): RegExp | null {
+  const rewritten = rewriteEcmaUnicode16Pattern(pattern);
+  if (rewritten === null) return null;
+  try {
+    return new RegExp(rewritten, 'u');
+  } catch {
+    return null;
+  }
+}
+
+function getCompiledSchemaPattern(pattern: string): RegExp | null {
+  if (compiledSchemaRegexCache.has(pattern)) {
+    return compiledSchemaRegexCache.get(pattern) ?? null;
+  }
+  const compiled = compileSchemaPatternUncached(pattern);
+  if (compiledSchemaRegexCache.size >= SCHEMA_REGEX_CACHE_MAX_ENTRIES) {
+    compiledSchemaRegexCache.clear();
+  }
+  compiledSchemaRegexCache.set(pattern, compiled);
+  return compiled;
+}
+
+function checkSchemaPatternStructure(
   pattern: string,
-  options: SchemaPatternOptions = {},
+  allowLegacy: boolean,
 ): SchemaPatternIssueReason | null {
-  const allowLegacy = options.allowLegacyPatterns === true;
   if (!pattern || utf8.encode(pattern).byteLength > SCHEMA_PATTERN_MAX_BYTES) return 'invalid';
-  if (/\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return 'unsafe';
   let inClass = false;
   let escaped = false;
   let unbounded = 0;
@@ -90,6 +441,7 @@ export function checkSchemaPattern(
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i]!;
     if (escaped) {
+      if ((c >= '1' && c <= '9') || (c === 'k' && !inClass)) return 'unsafe';
       escaped = false;
       lastGroupComplex = false;
       branchStart = false;
@@ -122,11 +474,16 @@ export function checkSchemaPattern(
       continue;
     }
     if (c === '(') {
+      if (pattern[i + 1] === '?') {
+        const next = pattern[i + 2];
+        if (next === '=' || next === '!') return 'unsafe';
+        if (next === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) return 'unsafe';
+        if (next === ':') i += 2;
+      }
       groups.push({ complex: false });
       lastGroupComplex = false;
       branchStart = false;
       prevWasQuantifier = false;
-      if (pattern.slice(i, i + 3) === '(?:') i += 2;
       continue;
     }
     if (c === ')') {
@@ -203,11 +560,26 @@ export function checkSchemaPattern(
     const err = finishBranch();
     if (err) return err;
   }
-  try {
-    new RegExp(pattern, 'u');
-  } catch {
-    return 'invalid';
+  return null;
+}
+
+export function compileSchemaPattern(
+  pattern: string,
+  options: SchemaPatternOptions = {},
+): RegExp | null {
+  if (checkSchemaPatternStructure(pattern, options.allowLegacyPatterns === true) !== null) {
+    return null;
   }
+  return getCompiledSchemaPattern(pattern);
+}
+
+export function checkSchemaPattern(
+  pattern: string,
+  options: SchemaPatternOptions = {},
+): SchemaPatternIssueReason | null {
+  const err = checkSchemaPatternStructure(pattern, options.allowLegacyPatterns === true);
+  if (err !== null) return err;
+  if (getCompiledSchemaPattern(pattern) === null) return 'invalid';
   return null;
 }
 

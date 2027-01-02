@@ -171,10 +171,13 @@ fn approval_checks_incoming_freshness_then_makes_state_stale() {
     for field in ["target", "subject", "amountCents", "currency", "input"] {
         let field_val = if field == "target" {
             json!({"$expr":"trigger.properties.status"})
+        } else if field == "input" {
+            json!({"status":{"$expr":"trigger.properties.status"}})
         } else {
             json!([{"$expr":"trigger.properties.status"}])
         };
-        let approval = json!({"id":"review","type":"approval",(field):field_val});
+        let mut approval = json!({"id":"review","type":"approval","ledgerAction":"org.action.review","target":"item:1"});
+        approval[field] = field_val;
         expect_stale(&[approval.clone(), branch.clone()], &["choose"]);
         expect_stale(
             &[wait.clone(), approval, branch.clone()],
@@ -299,7 +302,7 @@ fn continue_cannot_add_a_default_exit_to_routing_nodes() {
     for mut node in [
         json!({"id":"split","type":"branch","condition":{"$expr":"trigger.x"}}),
         json!({"id":"split","type":"switch","cases":[]}),
-        json!({"id":"split","type":"approval"}),
+        json!({"id":"split","type":"approval","ledgerAction":"org.action.review","target":"item:1"}),
         json!({"id":"split","type":"hold_until"}),
     ] {
         node["onError"] = json!({"strategy":"continue"});
@@ -410,7 +413,7 @@ fn routed_error_does_not_count_as_a_parallel_branch() {
 
 #[test]
 fn event_metadata_and_entity_ids_survive_approval() {
-    let approval = json!({"id":"review","type":"approval"});
+    let approval = json!({"id":"review","type":"approval","ledgerAction":"org.action.review","target":"item:1"});
     for path in [
         "trigger.id",
         "trigger.event_id",

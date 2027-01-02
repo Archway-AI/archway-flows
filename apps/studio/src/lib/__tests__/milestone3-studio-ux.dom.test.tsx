@@ -820,7 +820,7 @@ describe('Dry-run step provenance clarity', () => {
         { id: 'check_val', type: 'branch', condition: { op: 'gte', path: 'trigger.amount', value: 100 } },
         { id: 'lookup_mock', type: 'query', tool: 'shopify_get_order', schemaHash: `sha256:${'a'.repeat(64)}`, args: {} },
         { id: 'pinned_lookup', type: 'query', tool: 'shopify_get_order', schemaHash: `sha256:${'a'.repeat(64)}`, args: {} },
-        { id: 'approve_step', type: 'approval', title: 'Approve refund', risk: 'high', input: { action: 'refund' } },
+        { id: 'approve_step', type: 'approval', title: 'Approve refund', ledgerAction: 'commerce.order.refund', target: 'ord_1', risk: 'high', input: { action: 'refund' } },
         {
           id: 'write_step',
           type: 'connect_tool',

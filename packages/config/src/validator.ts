@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ALLOWED_SECRET_PREFIXES, isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import { canonicalizeJson } from './canonical-json.js';
-import { checkSchemaPattern, findSchemaPatternIssue, formatSchemaPatternIssue, matchesStaticType, validFormInputSchema, validJsonSchemaSubset, type SchemaPatternOptions } from './form-schema.js';
+import { checkSchemaPattern, compileSchemaPattern, findSchemaPatternIssue, formatSchemaPatternIssue, matchesStaticType, validFormInputSchema, validJsonSchemaSubset, type SchemaPatternOptions } from './form-schema.js';
 import { validateFilterAst } from './filter.js';
 import { isWebhookProviderId } from './webhook-providers.js';
 import {
@@ -177,12 +177,8 @@ function matchesStaticStringConstraints(
   if (typeof rec.pattern === 'string') {
     if (len > 4096) return false;
     if (rec.pattern.length > 0) {
-      if (checkSchemaPattern(rec.pattern, { allowLegacyPatterns: true }) !== null) return false;
-      try {
-        if (!new RegExp(rec.pattern, 'u').test(value)) return false;
-      } catch {
-        return false;
-      }
+      const compiled = compileSchemaPattern(rec.pattern, { allowLegacyPatterns: true });
+      if (!compiled || !compiled.test(value)) return false;
     }
   }
   return true;
@@ -303,8 +299,10 @@ export interface AgentLoopValidationOptions extends SchemaPatternOptions {
   readonly allowLegacyApprovals?: boolean;
 }
 
-function validApprovalTarget(value: unknown): boolean {
-  if (typeof value === 'string') return value.trim().length > 0;
+const APPROVAL_EXPIRY_MIN_SEC = 1;
+const APPROVAL_EXPIRY_MAX_SEC = 604_800;
+
+function validApprovalExpr(value: unknown): boolean {
   const source = kernelExprSource(value);
   if (source === null) return false;
   try {
@@ -315,28 +313,107 @@ function validApprovalTarget(value: unknown): boolean {
   }
 }
 
+function validApprovalTarget(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  return validApprovalExpr(value);
+}
+
+function validApprovalExpiry(value: unknown): boolean {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    !Object.is(value, -0) &&
+    value >= APPROVAL_EXPIRY_MIN_SEC &&
+    value <= APPROVAL_EXPIRY_MAX_SEC
+  );
+}
+
+function validApprovalInputObject(value: unknown): value is Record<string, unknown> {
+  return isPlainRecord(value) && !Object.hasOwn(value, '$secretRef');
+}
+
+function approvalInputAliasRecord(approval: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!validApprovalInputObject(approval.input)) return undefined;
+  if (Object.hasOwn(approval.input, '$expr')) return undefined;
+  return approval.input;
+}
+
+type ApprovalBindingFieldResult =
+  | { readonly state: 'absent' }
+  | { readonly state: 'present'; readonly value: unknown }
+  | { readonly state: 'invalid'; readonly reason: 'null' | 'type' | 'conflict' };
+
+/**
+ * Unified approval field alias, null, and conflict policy matching `crates/flows-kernel` and
+ * `crates/flows-worker/src/workflow/approval.rs` (`Binding::resolve`):
+ * 1. Explicit `null` at top-level or in any `input` alias is ALWAYS rejected (never falls back).
+ * 2. Wrong value kind / empty string / invalid `$expr` is ALWAYS rejected.
+ * 3. Multiple present sources (top-level + `input` canonical/legacy aliases) must be structurally
+ *    equal under canonical JSON; any mismatch is rejected as a conflicting alias.
+ * 4. If a single value (or multiple structurally equal values) is present and valid, resolves it.
+ */
+function resolveApprovalBindingField(
+  approval: Record<string, unknown>,
+  name: string,
+  aliases: readonly string[],
+  kind: 'string_or_expr' | 'object_or_expr',
+): ApprovalBindingFieldResult {
+  const candidates: unknown[] = [];
+  if (Object.hasOwn(approval, name) && approval[name] !== undefined) {
+    candidates.push(approval[name]);
+  }
+  const input = approvalInputAliasRecord(approval);
+  if (input) {
+    if (Object.hasOwn(input, name) && input[name] !== undefined) {
+      candidates.push(input[name]);
+    }
+    for (const alias of aliases) {
+      if (Object.hasOwn(input, alias) && input[alias] !== undefined) {
+        candidates.push(input[alias]);
+      }
+    }
+  }
+  if (candidates.length === 0) return { state: 'absent' };
+
+  let firstValue: unknown;
+  let firstCanon: string | undefined;
+  for (const candidate of candidates) {
+    if (candidate === null) return { state: 'invalid', reason: 'null' };
+    if (kind === 'string_or_expr') {
+      const ok = (typeof candidate === 'string' && candidate.trim().length > 0) || validApprovalExpr(candidate);
+      if (!ok) return { state: 'invalid', reason: 'type' };
+    } else {
+      if (!isPlainRecord(candidate) || Object.hasOwn(candidate, '$secretRef')) {
+        return { state: 'invalid', reason: 'type' };
+      }
+      if (Object.hasOwn(candidate, '$expr') && !validApprovalExpr(candidate)) {
+        return { state: 'invalid', reason: 'type' };
+      }
+    }
+    let canon: string;
+    try {
+      canon = canonicalizeJson(candidate);
+    } catch {
+      return { state: 'invalid', reason: 'type' };
+    }
+    if (firstCanon === undefined) {
+      firstCanon = canon;
+      firstValue = candidate;
+    } else if (canon !== firstCanon) {
+      return { state: 'invalid', reason: 'conflict' };
+    }
+  }
+  return { state: 'present', value: firstValue };
+}
+
 function approvalWarrantRefId(value: unknown): string | undefined {
   return AGENT_LOOP_WARRANT_REF.exec(kernelExprSource(value) ?? '')?.[1];
 }
 
-function approvalBoundString(
-  approval: Record<string, unknown>,
-  name: string,
-  aliases: readonly string[],
-): string | undefined {
-  if (typeof approval[name] === 'string') return approval[name] as string;
-  const input = isPlainRecord(approval.input) ? approval.input : undefined;
-  if (!input) return undefined;
-  if (typeof input[name] === 'string') return input[name] as string;
-  for (const alias of aliases) {
-    if (typeof input[alias] === 'string') return input[alias] as string;
-  }
-  return undefined;
-}
-
 function approvalHasGovernedArgs(approval: Record<string, unknown>): boolean {
-  const input = isPlainRecord(approval.input) ? approval.input : undefined;
-  const candidate = approval.governedArgs ?? input?.governedArgs ?? input?._governed_args;
+  const resolved = resolveApprovalBindingField(approval, 'governedArgs', ['_governed_args'], 'object_or_expr');
+  if (resolved.state !== 'present') return false;
+  const candidate = resolved.value;
   return isPlainRecord(candidate)
     && Object.keys(candidate).length > 0
     && !Object.hasOwn(candidate, '$expr')
@@ -356,13 +433,16 @@ function warrantBindingConflict(
 ): boolean {
   const approval = warrantRefApproval(warrant.warrantRef, approvals);
   if (approval === undefined) return false;
-  const governedTool = approvalBoundString(approval, 'governedTool', ['tool', '_governed_tool']);
-  const governedSchemaHash = approvalBoundString(approval, 'governedSchemaHash', ['schemaHash', '_governed_schema_hash']);
+  const toolRes = resolveApprovalBindingField(approval, 'governedTool', ['tool', '_governed_tool'], 'string_or_expr');
+  const hashRes = resolveApprovalBindingField(approval, 'governedSchemaHash', ['schemaHash', '_governed_schema_hash'], 'string_or_expr');
   if (allowLegacyApprovals) {
-    return (governedTool !== undefined && governedTool !== tool)
-      || (governedSchemaHash !== undefined && governedSchemaHash !== warrant.schemaHash);
+    const toolBad = toolRes.state === 'present' && typeof toolRes.value === 'string' && toolRes.value !== tool;
+    const hashBad = hashRes.state === 'present' && typeof hashRes.value === 'string' && hashRes.value !== warrant.schemaHash;
+    return toolBad || hashBad;
   }
-  return governedTool !== tool || governedSchemaHash !== warrant.schemaHash;
+  if (toolRes.state !== 'present' || typeof toolRes.value !== 'string' || toolRes.value !== tool) return true;
+  if (hashRes.state !== 'present' || typeof hashRes.value !== 'string' || hashRes.value !== warrant.schemaHash) return true;
+  return false;
 }
 
 function warrantMissingGovernedArgs(warrant: Record<string, unknown>, approvals: ApprovalNodes): boolean {
@@ -2483,38 +2563,93 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         }
       }
       if (n.type === 'approval' && this.options.allowLegacyApprovals !== true) {
-        const isWarrantedAgentGate = flow.nodes.some(candidate => {
-          if (candidate.type === 'agent' && candidate.allowGovernedWrites === true) {
-            return approvalWarrantRefId(candidate.warrantRef) === n.id;
-          }
-          if (candidate.type === 'agent_loop' && candidate.mutationPolicy === 'warrant_required' && isPlainRecord(candidate.warrants)) {
-            return Object.values(candidate.warrants).some(
-              warrant => isPlainRecord(warrant) && approvalWarrantRefId(warrant.warrantRef) === n.id,
-            );
-          }
-          return false;
-        });
-        const hasLedgerActionKey = Object.hasOwn(n, 'ledgerAction') && n.ledgerAction !== undefined;
-        const hasGovernedToolKey = !legacyCompat && Object.hasOwn(n, 'governedTool') && n.governedTool !== undefined;
+        const hasInputKey = Object.hasOwn(n, 'input') && n.input !== undefined;
+        if (hasInputKey && !validApprovalInputObject(n.input)) {
+          add('INVALID_APPROVAL', `${path}.input`, 'Approval input must be a JSON object.');
+        }
+        const inputObj = approvalInputAliasRecord(n);
 
-        if (hasLedgerActionKey) {
-          if (typeof n.ledgerAction !== 'string' || n.ledgerAction.trim().length === 0) {
-            add('INVALID_APPROVAL', `${path}.ledgerAction`, 'Approval ledgerAction must be a non-empty string.');
+        // Top-level ledgerAction is unconditionally required by approval.rs:decide.
+        const hasLedgerActionKey = Object.hasOwn(n, 'ledgerAction') && n.ledgerAction !== undefined;
+        let validLedgerAction: string | undefined;
+        if (!hasLedgerActionKey) {
+          add('INVALID_APPROVAL', `${path}.ledgerAction`, 'Approval node requires a non-empty ledgerAction.');
+        } else if (typeof n.ledgerAction !== 'string' || n.ledgerAction.trim().length === 0) {
+          add('INVALID_APPROVAL', `${path}.ledgerAction`, 'Approval ledgerAction must be a non-empty string.');
+        } else {
+          validLedgerAction = n.ledgerAction;
+        }
+        if (inputObj && Object.hasOwn(inputObj, 'ledgerAction') && inputObj.ledgerAction !== undefined) {
+          if (inputObj.ledgerAction === null || typeof inputObj.ledgerAction !== 'string' || inputObj.ledgerAction.trim().length === 0 || (validLedgerAction !== undefined && inputObj.ledgerAction !== validLedgerAction)) {
+            add('INVALID_APPROVAL', `${path}.ledgerAction`, 'Approval input.ledgerAction cannot be null or conflict with ledgerAction.');
           }
-        } else if (isWarrantedAgentGate) {
-          add('INVALID_APPROVAL', `${path}.ledgerAction`, 'Approval node governing an agent requires a non-empty ledgerAction.');
         }
 
-        if (Object.hasOwn(n, 'target') && n.target !== undefined) {
-          if (!validApprovalTarget(n.target)) {
+        // Top-level target is unconditionally required by approval.rs:decide.
+        const hasTargetKey = Object.hasOwn(n, 'target') && n.target !== undefined;
+        let validTargetCanon: string | undefined;
+        if (!hasTargetKey) {
+          add('INVALID_APPROVAL', `${path}.target`, 'Approval node requires a non-empty string or $expr target.');
+        } else if (!validApprovalTarget(n.target)) {
+          add('INVALID_APPROVAL', `${path}.target`, 'Approval target must be a non-empty string or valid $expr.');
+        } else {
+          try {
+            validTargetCanon = canonicalizeJson(n.target);
+          } catch {
             add('INVALID_APPROVAL', `${path}.target`, 'Approval target must be a non-empty string or valid $expr.');
           }
-        } else if (hasLedgerActionKey || hasGovernedToolKey || isWarrantedAgentGate) {
-          add('INVALID_APPROVAL', `${path}.target`, 'Approval node requires a non-empty string or $expr target.');
+        }
+        if (inputObj && Object.hasOwn(inputObj, 'target') && inputObj.target !== undefined) {
+          let inputTargetCanon: string | undefined;
+          if (inputObj.target !== null && validApprovalTarget(inputObj.target)) {
+            try { inputTargetCanon = canonicalizeJson(inputObj.target); } catch { inputTargetCanon = undefined; }
+          }
+          if (inputTargetCanon === undefined || (validTargetCanon !== undefined && inputTargetCanon !== validTargetCanon)) {
+            add('INVALID_APPROVAL', `${path}.target`, 'Approval input.target cannot be null or conflict with target.');
+          }
+        }
+
+        // Top-level expiresInSec must be a safe integer in 1..=604800 when present (defaults to 86400).
+        const hasExpiryKey = Object.hasOwn(n, 'expiresInSec') && n.expiresInSec !== undefined;
+        if (hasExpiryKey && !validApprovalExpiry(n.expiresInSec)) {
+          add('INVALID_EXPIRY', `${path}.expiresInSec`, 'Approval expiresInSec must be an integer from 1 to 604800 seconds.');
+        }
+        if (inputObj && Object.hasOwn(inputObj, 'expiresInSec') && inputObj.expiresInSec !== undefined) {
+          if (!validApprovalExpiry(inputObj.expiresInSec) || (hasExpiryKey && validApprovalExpiry(n.expiresInSec) && inputObj.expiresInSec !== n.expiresInSec)) {
+            add('INVALID_EXPIRY', `${path}.expiresInSec`, 'Approval input.expiresInSec cannot be null, out of range, or conflict with expiresInSec.');
+          }
+        }
+
+        // Unified alias, null, and conflict checks for governance binding fields.
+        const governedToolRes = resolveApprovalBindingField(n, 'governedTool', ['tool', '_governed_tool'], 'string_or_expr');
+        if (governedToolRes.state === 'invalid') {
+          add('INVALID_APPROVAL', `${path}.governedTool`, 'Approval governedTool cannot be null, empty, or conflict across aliases.');
+        }
+        const governedHashRes = resolveApprovalBindingField(n, 'governedSchemaHash', ['schemaHash', '_governed_schema_hash'], 'string_or_expr');
+        if (governedHashRes.state === 'invalid') {
+          add('INVALID_APPROVAL', `${path}.governedSchemaHash`, 'Approval governedSchemaHash cannot be null, empty, or conflict across aliases.');
+        }
+        const governedArgsRes = resolveApprovalBindingField(n, 'governedArgs', ['_governed_args'], 'object_or_expr');
+        if (governedArgsRes.state === 'invalid') {
+          add('INVALID_APPROVAL', `${path}.governedArgs`, 'Approval governedArgs cannot be null, non-object, or conflict across aliases.');
         }
       }
       if (n.type === 'agent') {
-        if (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema) || Object.keys(n.outputSchema).length === 0) {
+        const agentBoundsOk =
+          Array.isArray(n.allowedTools) &&
+          n.allowedTools.length > 0 &&
+          !n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) &&
+          typeof n.maxSteps === 'number' &&
+          Number.isFinite(n.maxSteps) &&
+          n.maxSteps > 0 &&
+          typeof (n.timeoutMs ?? n.timeout) === 'number' &&
+          Number.isFinite(n.timeoutMs ?? n.timeout) &&
+          Number(n.timeoutMs ?? n.timeout) > 0 &&
+          Boolean(n.outputSchema) &&
+          typeof n.outputSchema === 'object' &&
+          !Array.isArray(n.outputSchema) &&
+          Object.keys(n.outputSchema as Record<string, unknown>).length > 0;
+        if (!agentBoundsOk) {
           add('R08_AGENT_BOUNDS', path, 'Agent requires tool, step, timeout and output bounds');
         } else if (!patternOpts.allowLegacyPatterns && !validJsonSchemaSubset(n.outputSchema, 0, false, patternOpts)) {
           const patternIssue = findSchemaPatternIssue(n.outputSchema, patternOpts);
@@ -2525,6 +2660,38 @@ export class PureTsFlowValidator implements FlowValidatorPort {
               ? formatSchemaPatternIssue(patternIssue)
               : 'Agent outputSchema uses a JSON Schema keyword that Flows does not support.',
           );
+        }
+        if (n.allowGovernedWrites === true && this.options.allowLegacyApprovals !== true) {
+          const loopScope = possibleLoopBindings.get(n.id) ?? new Set<string>();
+          const inScope = flow.nodes.filter(candidate =>
+            candidate.type === 'approval' && setsEqual(possibleLoopBindings.get(candidate.id) ?? new Set<string>(), loopScope));
+          const approvals: ApprovalNodes = new Map(inScope.map(candidate => [candidate.id, candidate as Record<string, unknown>]));
+          const approval = warrantRefApproval(n.warrantRef, approvals);
+          if (approval === undefined) {
+            add('R08_AGENT_BOUNDS', `${path}.warrantRef`, 'Governed agent requires warrantRef pointing to an in-scope approval node (steps.<approvalId>.output.warrant).');
+          } else {
+            const toolRes = resolveApprovalBindingField(approval, 'governedTool', ['tool', '_governed_tool'], 'string_or_expr');
+            if (toolRes.state === 'absent') {
+              add('R08_AGENT_BOUNDS', `${path}.warrantRef`, 'Approval gating a governed agent must declare governedTool matching one of the agent allowedTools.');
+            } else if (toolRes.state === 'invalid') {
+              add('R08_AGENT_BOUNDS', `${path}.warrantRef`, 'Approval gating a governed agent has an invalid, null, or conflicting governedTool binding.');
+            } else if (typeof toolRes.value === 'string') {
+              const allowed = Array.isArray(n.allowedTools) ? n.allowedTools : [];
+              if (!allowed.includes(toolRes.value)) {
+                add('R08_AGENT_BOUNDS', `${path}.warrantRef`, `Approval governedTool "${toolRes.value}" must be included in the governed agent's allowedTools.`);
+              } else {
+                const hashRes = resolveApprovalBindingField(approval, 'governedSchemaHash', ['schemaHash', '_governed_schema_hash'], 'string_or_expr');
+                if (hashRes.state === 'invalid') {
+                  add('R08_AGENT_BOUNDS', `${path}.warrantRef`, 'Approval gating a governed agent has an invalid, null, or conflicting governedSchemaHash binding.');
+                } else if (hashRes.state === 'present' && typeof hashRes.value === 'string' && isPlainRecord(n.schemaHashes)) {
+                  const agentHash = n.schemaHashes[toolRes.value];
+                  if (typeof agentHash === 'string' && agentHash !== hashRes.value) {
+                    add('R08_AGENT_BOUNDS', `${path}.warrantRef`, `Approval governedSchemaHash must match agent schemaHashes["${toolRes.value}"].`);
+                  }
+                }
+              }
+            }
+          }
         }
       }
       if (n.type === 'agent_loop') {

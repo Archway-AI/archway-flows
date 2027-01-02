@@ -271,7 +271,7 @@ test('dry-run resolves expressions, routes approvals and never executes external
     nodes: [
       { id: 'read', type: 'query', tool: 'lookup', schemaHash: `sha256:${'a'.repeat(64)}`, args: { id: { $expr: 'trigger.id' } } },
       { id: 'choose', type: 'branch', condition: { $expr: 'steps.read.output.value >= 2 && startsWith(lower(trigger.name), "a")' } },
-      { id: 'approve', type: 'approval' },
+      { id: 'approve', type: 'approval', ledgerAction: 'org.action.review', target: 'item:1' },
       { id: 'write', type: 'connect_tool', tool: 'change', schemaHash: `sha256:${'b'.repeat(64)}`, sideEffects: 'non_idempotent', idempotencyKey: 'key', args: {} },
       { id: 'respond', type: 'respond_to_webhook', status: 201, headers: { 'x-result': 'yes' }, body: { $expr: 'concat("id:", trigger.id)' } },
     ], edges: [ { from: 'start', port: 'out', to: 'read' }, { from: 'read', port: 'out', to: 'choose' }, { from: 'choose', port: 'true', to: 'approve' }, { from: 'approve', port: 'approved', to: 'write' }, { from: 'write', port: 'out', to: 'respond' } ] };
@@ -3263,7 +3263,7 @@ test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary
       { id: 'wait_step', type: 'wait', durationSec: 5 },
       { id: 'pinned_http', type: 'http_request', method: 'POST', url: 'https://api.example.com/pinned', sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
       { id: 'draft_step', type: 'transform', input: { $expr: 'trigger' }, runMode: 'draft' },
-      { id: 'approve', type: 'approval', input: { order_id: 'ord_1' } },
+      { id: 'approve', type: 'approval', ledgerAction: 'org.action.review', target: 'ord_1', input: { order_id: 'ord_1' } },
       { id: 'write_tool', type: 'connect_tool', tool: 'slack_post_message', schemaHash, args: { channel: '#ops', text: 'hi' }, sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
       { id: 'http_post', type: 'http_request', method: 'POST', url: 'https://api.example.com/orders', sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
       { id: 'blob_store', type: 'file_transform', operation: 'blob_put', url: 'https://files.example.com/upload', source: { $expr: 'trigger.payload' }, idempotencyKey: { $expr: 'trigger.event_id' } },
@@ -5100,8 +5100,8 @@ test('diffFlowDefinitions matches strict runtime reachability for for_each after
   });
 
   // approval (draft -> live) activates downstream write on approved port
-  const approvalBefore = makeGateFlow({ id: 'gate', type: 'approval', action: 'payments.charge' }, 'approved', true);
-  const approvalAfter = makeGateFlow({ id: 'gate', type: 'approval', action: 'payments.charge' }, 'approved', false);
+  const approvalBefore = makeGateFlow({ id: 'gate', type: 'approval', ledgerAction: 'payments.charge', target: 'ord_1' }, 'approved', true);
+  const approvalAfter = makeGateFlow({ id: 'gate', type: 'approval', ledgerAction: 'payments.charge', target: 'ord_1' }, 'approved', false);
   const simApprovalBefore = await simulateFlowDryRun(approvalBefore, { strictKernelExpr: true, triggerPayload });
   const simApprovalAfter = await simulateFlowDryRun(approvalAfter, { strictKernelExpr: true, triggerPayload });
   assert.equal(simApprovalBefore.ok, true);
@@ -5278,7 +5278,7 @@ test('diffFlowDefinitions compares manual confirmation, requireApproval, approva
       title: 'Replace Approval Node',
       tenant: { connectProfileSlug: 'store-primary' },
       trigger: { id: 'start', type: 'manual' },
-      nodes: [{ id: 'gate', type: 'approval' }],
+      nodes: [{ id: 'gate', type: 'approval', ledgerAction: 'org.action.review', target: 'item:1' }],
       edges: [{ from: 'start', port: 'out', to: 'gate' }],
     },
     {
@@ -5849,4 +5849,252 @@ test('TS validator rejects missing/empty approval target and missing/empty gover
   // Legacy replay opt-out preserves compatibility for historical pinned definitions
   assert.equal(validateFlowDefinition(makeAgentLoopFlow(noTarget), { strict: true, allowLegacyApprovals: true }).ok, true);
   assert.equal(validateFlowDefinition(makeAgentLoopFlow(noArgs), { strict: true, allowLegacyApprovals: true }).ok, true);
+});
+
+test('V26-P1-01 / V26-P1-02 / V26-P2-02: plain approval contract, governed agent tool-binding, and unified alias/null/conflict policy', () => {
+  const pin = `sha256:${'d'.repeat(64)}`;
+  const plainFlow = approval => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'v26-plain-approval',
+    title: 'V26 Plain Approval',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [approval],
+    edges: [{ from: 'start', port: 'out', to: 'a' }],
+  });
+
+  // V26-P1-01: all five runtime-fatal plain approval shapes rejected at publish time
+  for (const [label, approval, expectedRule, expectedSuffix] of [
+    ['bare approval', { id: 'a', type: 'approval' }, 'INVALID_APPROVAL', '.ledgerAction'],
+    ['only target', { id: 'a', type: 'approval', target: 'ord_1' }, 'INVALID_APPROVAL', '.ledgerAction'],
+    ['only ledgerAction', { id: 'a', type: 'approval', ledgerAction: 'orders.review' }, 'INVALID_APPROVAL', '.target'],
+    ['expiresInSec=0', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', expiresInSec: 0 }, 'INVALID_EXPIRY', '.expiresInSec'],
+    ['expiresInSec=-1', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', expiresInSec: -1 }, 'INVALID_EXPIRY', '.expiresInSec'],
+    ['expiresInSec=1.5', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', expiresInSec: 1.5 }, 'INVALID_EXPIRY', '.expiresInSec'],
+    ['expiresInSec=604801', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', expiresInSec: 604801 }, 'INVALID_EXPIRY', '.expiresInSec'],
+    ['expiresInSec=null', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', expiresInSec: null }, 'INVALID_EXPIRY', '.expiresInSec'],
+    ['input=[]', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', input: [] }, 'INVALID_APPROVAL', '.input'],
+    ['input=null', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', input: null }, 'INVALID_APPROVAL', '.input'],
+    ['input="str"', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', input: 'str' }, 'INVALID_APPROVAL', '.input'],
+    ['input=123', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', input: 123 }, 'INVALID_APPROVAL', '.input'],
+  ]) {
+    const res = validateFlowDefinition(plainFlow(approval), { strict: true });
+    assert.equal(res.ok, false, `${label} must fail`);
+    assert.ok(
+      res.findings.some(f => f.rule === expectedRule && f.path.endsWith(expectedSuffix)),
+      `${label}: ${JSON.stringify(res.findings)}`,
+    );
+  }
+
+  assert.equal(
+    validateFlowDefinition(plainFlow({ id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1' }), { strict: true }).ok,
+    true,
+  );
+  assert.equal(
+    validateFlowDefinition(plainFlow({ id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'ord_1', expiresInSec: 604800, input: {} }), { strict: true }).ok,
+    true,
+  );
+  // Legacy replay opt-out still allows bare historical approvals
+  assert.equal(
+    validateFlowDefinition(plainFlow({ id: 'a', type: 'approval' }), { strict: true, allowLegacyApprovals: true }).ok,
+    true,
+  );
+
+  // V26-P1-02: verbatim shopify-warranted-agent-capture workflow and negative mutations
+  const baseShopifyApproval = {
+    id: 'approve_capture',
+    type: 'approval',
+    ledgerAction: 'shopify.order.capture_payment',
+    target: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+    governedTool: 'shopify_capture_payment',
+    governedSchemaHash: 'sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca',
+    governedArgs: {
+      order_id: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+      amount: { $expr: 'trigger.payload.total_price' },
+      currency: { $expr: 'trigger.payload.currency' },
+    },
+    expiresInSec: 3600,
+    summary: { $expr: "concat('Approve payment capture for order ', trigger.payload.name)" },
+  };
+  const makeShopifyAgentFlow = approval => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'shopify-warranted-agent-capture',
+    title: 'Warranted Agent Payment Capture',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order_created', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] },
+    nodes: [
+      approval,
+      {
+        id: 'triage_and_capture',
+        type: 'agent',
+        instructions: 'Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.',
+        input: {
+          orderId: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+          orderName: { $expr: 'trigger.payload.name' },
+          totalPrice: { $expr: 'trigger.payload.total_price' },
+          currency: { $expr: 'trigger.payload.currency' },
+        },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        schemaHashes: {
+          shopify_get_order: 'sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0',
+          shopify_capture_payment: 'sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca',
+        },
+        allowGovernedWrites: true,
+        warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('capture:', trigger.payload.id)" },
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' }, summary: { type: 'string' } },
+          required: ['captured', 'summary'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_created', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage_and_capture' },
+    ],
+  });
+
+  assert.equal(validateFlowDefinition(makeShopifyAgentFlow(baseShopifyApproval), { strict: true }).ok, true);
+
+  const { governedTool: _delTool, ...noGovernedTool } = baseShopifyApproval;
+  const noToolRes = validateFlowDefinition(makeShopifyAgentFlow(noGovernedTool), { strict: true });
+  assert.equal(noToolRes.ok, false);
+  assert.ok(noToolRes.findings.some(f => f.rule === 'R08_AGENT_BOUNDS' && f.path.endsWith('.warrantRef')));
+
+  const badToolRes = validateFlowDefinition(
+    makeShopifyAgentFlow({ ...baseShopifyApproval, governedTool: 'not_in_allowlist' }),
+    { strict: true },
+  );
+  assert.equal(badToolRes.ok, false);
+  assert.ok(badToolRes.findings.some(f => f.rule === 'R08_AGENT_BOUNDS' && f.path.endsWith('.warrantRef')));
+
+  // Single non-null alias in input.tool works; explicit null top-level or conflicting alias fails
+  assert.equal(
+    validateFlowDefinition(makeShopifyAgentFlow({ ...noGovernedTool, input: { tool: 'shopify_capture_payment' } }), { strict: true }).ok,
+    true,
+  );
+  assert.equal(
+    validateFlowDefinition(makeShopifyAgentFlow({ ...baseShopifyApproval, governedTool: null, input: { governedTool: 'shopify_capture_payment' } }), { strict: true }).ok,
+    false,
+  );
+  assert.equal(
+    validateFlowDefinition(makeShopifyAgentFlow({ ...baseShopifyApproval, input: { tool: 'shopify_get_order' } }), { strict: true }).ok,
+    false,
+  );
+  assert.equal(
+    validateFlowDefinition(makeShopifyAgentFlow({ ...baseShopifyApproval, governedSchemaHash: pin }), { strict: true }).ok,
+    false,
+  );
+
+  // V26-P2-02: exact repro (approval.input = { governedArgs }; approval.governedArgs = null)
+  const loopFlow = approval => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'v26-p2-02-alias-check',
+    title: 'V26 P2-02 Alias Check',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      approval,
+      {
+        id: 'triage',
+        type: 'agent_loop',
+        instructions: 'Capture approved payment.',
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        warrants: {
+          shopify_capture_payment: {
+            warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+            schemaHash: baseShopifyApproval.governedSchemaHash,
+          },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' } },
+          required: ['captured'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage' },
+    ],
+  });
+
+  const reproApproval = {
+    ...baseShopifyApproval,
+    input: { governedArgs: baseShopifyApproval.governedArgs },
+    governedArgs: null,
+  };
+  assert.equal(validateFlowDefinition(loopFlow(reproApproval), { strict: true }).ok, false);
+  assert.equal(
+    validateFlowDefinition(loopFlow({ ...baseShopifyApproval, input: { governedArgs: null } }), { strict: true }).ok,
+    false,
+  );
+  assert.equal(
+    validateFlowDefinition(loopFlow({ ...baseShopifyApproval, input: { _governed_args: { order_id: 'other' } } }), { strict: true }).ok,
+    false,
+  );
+  const { governedArgs: _omitArgs, ...noTopArgs } = baseShopifyApproval;
+  assert.equal(
+    validateFlowDefinition(loopFlow({ ...noTopArgs, input: { _governed_args: baseShopifyApproval.governedArgs } }), { strict: true }).ok,
+    true,
+  );
+});
+
+test('V26-P2-01: TS schema pattern validation enforces exact Unicode 16.0 property allowlist, escapes, and pinned matching', async () => {
+  const { checkSchemaPattern, compileSchemaPattern } = await import('../dist/index.js');
+
+  // Counterexamples 1-4 & 6: malformed script aliases and Rust-only escapes rejected
+  for (const bad of [
+    '^\\p{Script=La_Tin}+$',
+    '^\\p{Script=Lat_In}+$',
+    '^\\p{Script=Olditalic}+$',
+    '^\\p{Script=Canadianaboriginal}+$',
+    '^\\A.$',
+    '^\\z$',
+    '^\\Z$',
+    '^\\G$',
+    '^\\Qabc\\E$',
+    '^\\-$',
+    '^\\x{41}$',
+    '^\\c0$',
+    '^(?i:abc)$',
+    '^\\p{Script=Sidetic}+$',
+    '^\\p{Script=Unknown}+$',
+    '^\\p{Cs}$',
+  ]) {
+    assert.notEqual(checkSchemaPattern(bad), null, `expected reject for ${bad}`);
+    assert.equal(compileSchemaPattern(bad), null, `expected null compiled regex for ${bad}`);
+  }
+
+  // Counterexample 5: \cA control escape accepted and matches \u0001
+  assert.equal(checkSchemaPattern('^\\cA$'), null);
+  const ctrlRe = compileSchemaPattern('^\\cA$');
+  assert.ok(ctrlRe);
+  assert.equal(ctrlRe.test('\u0001'), true);
+  assert.equal(ctrlRe.test('A'), false);
+
+  // Counterexamples 7-8: U+16EA0 (Unicode 17.0 letter) is unassigned in pinned Unicode 16.0
+  for (const pat of ['^\\p{L}+$', '^\\p{Letter}+$']) {
+    assert.equal(checkSchemaPattern(pat), null);
+    const re = compileSchemaPattern(pat);
+    assert.ok(re);
+    assert.equal(re.test('abc'), true);
+    assert.equal(re.test('\u{16D40}'), true, 'U+16D40 (Unicode 16.0 Kirat Rai) must match');
+    assert.equal(re.test('\u{16EA0}'), false, 'U+16EA0 (Unicode 17.0 Beria Erfe) must not match under pinned Unicode 16.0');
+  }
+  const nonLetter = compileSchemaPattern('^\\P{L}+$');
+  assert.ok(nonLetter);
+  assert.equal(nonLetter.test('\u{16EA0}'), true);
 });

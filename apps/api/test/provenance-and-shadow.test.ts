@@ -1527,7 +1527,7 @@ test('shadow replay never lets simulated approvals or skipped writes clear downs
   const approvalDef = flowDef(
     'order-router',
     [
-      { id: 'gate', type: 'approval', title: 'Gate' },
+      { id: 'gate', type: 'approval', title: 'Gate', ledgerAction: 'org.action.review', target: 'item:1' },
       { id: 'after', type: 'transform', output: { x: 1 } },
     ],
     [
@@ -2804,7 +2804,7 @@ test('shadow replay counts approval nodes without governedTool as predicted Acti
   const post = shadowClient(store);
   const plainApprovalDef = flowDef(
     'plain-approval-flow',
-    [{ id: 'gate', type: 'approval', title: 'Human review' }],
+    [{ id: 'gate', type: 'approval', title: 'Human review', ledgerAction: 'org.action.review', target: 'item:1' }],
     [{ from: 'start', port: 'out', to: 'gate' }],
   );
   addHistoricalFlow(store, 'plain-approval-flow', plainApprovalDef, ['gate'], 'succeeded', 'run_plain_appr', 27);
@@ -3140,7 +3140,7 @@ test('shadow replay marks synthetic approval with only rejected outgoing edge in
   const rejectOnlyDef = flowDef(
     'reject-only-approval',
     [
-      { id: 'gate', type: 'approval', title: 'Review' },
+      { id: 'gate', type: 'approval', title: 'Review', ledgerAction: 'org.action.review', target: 'item:1' },
       { id: 'on_reject', type: 'noop' },
     ],
     [

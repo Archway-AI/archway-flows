@@ -287,10 +287,20 @@ impl Binding {
                 .chain(rendered.as_ref());
             let mut expected = None;
             for value in values {
+                if value.is_null() {
+                    return Err(MISMATCH);
+                }
                 let actual = if name == "governedArgs" {
+                    if !value.is_object() {
+                        return Err(MISMATCH);
+                    }
                     canonicalize_json(value).map_err(|_| MISMATCH)?
                 } else {
-                    value.as_str().ok_or(MISMATCH)?.to_owned()
+                    let text = value.as_str().ok_or(MISMATCH)?;
+                    if text.trim().is_empty() {
+                        return Err(MISMATCH);
+                    }
+                    text.to_owned()
                 };
                 if expected.as_ref().is_some_and(|prior| prior != &actual) {
                     return Err(MISMATCH);

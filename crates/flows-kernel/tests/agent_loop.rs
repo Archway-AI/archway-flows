@@ -775,3 +775,312 @@ fn approval_target_and_warranted_agent_loop_governed_args_are_enforced_with_lega
     assert_eq!(wasm_res["ok"], json!(false));
     assert_eq!(wasm_res["error"]["code"], json!("INVALID_INPUT"));
 }
+
+#[test]
+fn v26_plain_approval_governed_agent_and_unified_alias_contracts() {
+    let plain_flow = |approval: Value| {
+        json!({
+            "schema": "archway.flows.definition.v1",
+            "title": "Plain Approval Check",
+            "slug": "plain-approval-check",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [approval],
+            "edges": [{ "from": "start", "port": "out", "to": "a" }]
+        })
+    };
+
+    // V26-P1-01: all five runtime-fatal plain approval shapes are rejected at publish time
+    for (label, approval, expected_code, expected_path) in [
+        (
+            "bare approval",
+            json!({"id":"a","type":"approval"}),
+            "INVALID_APPROVAL",
+            "nodes[0].ledgerAction",
+        ),
+        (
+            "only target",
+            json!({"id":"a","type":"approval","target":"ord_1"}),
+            "INVALID_APPROVAL",
+            "nodes[0].ledgerAction",
+        ),
+        (
+            "only ledgerAction",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review"}),
+            "INVALID_APPROVAL",
+            "nodes[0].target",
+        ),
+        (
+            "blank ledgerAction",
+            json!({"id":"a","type":"approval","ledgerAction":"   ","target":"ord_1"}),
+            "INVALID_APPROVAL",
+            "nodes[0].ledgerAction",
+        ),
+        (
+            "null ledgerAction",
+            json!({"id":"a","type":"approval","ledgerAction":null,"target":"ord_1"}),
+            "INVALID_APPROVAL",
+            "nodes[0].ledgerAction",
+        ),
+        (
+            "null target",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":null}),
+            "INVALID_APPROVAL",
+            "nodes[0].target",
+        ),
+        (
+            "expiry 0",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","expiresInSec":0}),
+            "INVALID_EXPIRY",
+            "nodes[0].expiresInSec",
+        ),
+        (
+            "expiry negative",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","expiresInSec":-1}),
+            "INVALID_EXPIRY",
+            "nodes[0].expiresInSec",
+        ),
+        (
+            "expiry float",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","expiresInSec":1.5}),
+            "INVALID_EXPIRY",
+            "nodes[0].expiresInSec",
+        ),
+        (
+            "expiry > 604800",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","expiresInSec":604801}),
+            "INVALID_EXPIRY",
+            "nodes[0].expiresInSec",
+        ),
+        (
+            "expiry null",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","expiresInSec":null}),
+            "INVALID_EXPIRY",
+            "nodes[0].expiresInSec",
+        ),
+        (
+            "expiry string",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","expiresInSec":"3600"}),
+            "INVALID_EXPIRY",
+            "nodes[0].expiresInSec",
+        ),
+        (
+            "input array",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","input":[]}),
+            "INVALID_APPROVAL",
+            "nodes[0].input",
+        ),
+        (
+            "input null",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","input":null}),
+            "INVALID_APPROVAL",
+            "nodes[0].input",
+        ),
+        (
+            "input string",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","input":"str"}),
+            "INVALID_APPROVAL",
+            "nodes[0].input",
+        ),
+        (
+            "input number",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","input":123}),
+            "INVALID_APPROVAL",
+            "nodes[0].input",
+        ),
+    ] {
+        let report = validate_flow_value(&plain_flow(approval));
+        assert!(!report.valid, "{label} must fail: {report:?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.code == expected_code && e.path == expected_path),
+            "{label}: expected ({expected_code}, {expected_path}), got {report:?}"
+        );
+    }
+
+    // Valid plain approvals (default expiry, min=1, max=604800, plain object input) pass
+    for valid_approval in [
+        json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1"}),
+        json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":{"$expr":"trigger.id"},"expiresInSec":1,"input":{}}),
+        json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"ord_1","expiresInSec":604800,"input":{"orderId":"ord_1"}}),
+    ] {
+        let report = validate_flow_value(&plain_flow(valid_approval.clone()));
+        assert!(
+            report.valid,
+            "valid approval {valid_approval} failed: {report:?}"
+        );
+    }
+
+    // Legacy replay opt-out preserves historical bare approvals
+    let legacy_opts = ValidateOptions {
+        allow_legacy_approvals: true,
+        ..ValidateOptions::default()
+    };
+    assert!(
+        validate_flow_with_schemas_opts(
+            &plain_flow(json!({"id":"a","type":"approval"})),
+            &Default::default(),
+            legacy_opts
+        )
+        .valid
+    );
+
+    // V26-P1-02: governed `agent` (shopify-warranted-agent-capture) tool-binding parity
+    let shopify_agent_flow = |approval: Value, agent_override: Option<Value>| {
+        let mut agent = json!({
+            "id": "triage_and_capture",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": { "orderId": { "$expr": "trigger.payload.id" } },
+            "allowedTools": ["shopify_get_order", "shopify_capture_payment"],
+            "schemaHashes": {
+                "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+                "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": { "$expr": "steps.approve_capture.output.warrant" },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": { "$expr": "concat('capture:', trigger.payload.id)" },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "captured": { "type": "boolean" },
+                    "summary": { "type": "string" }
+                },
+                "required": ["captured", "summary"],
+                "additionalProperties": false
+            }
+        });
+        if let Some(patch) = agent_override {
+            for (k, v) in patch.as_object().unwrap() {
+                agent[k] = v.clone();
+            }
+        }
+        json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "shopify-warranted-agent-capture",
+            "title": "Warranted Agent Payment Capture",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": {
+                "id": "on_order_created",
+                "type": "webhook",
+                "provider": "shopify",
+                "eventTypes": ["orders/create"]
+            },
+            "nodes": [approval, agent],
+            "edges": [
+                { "from": "on_order_created", "port": "out", "to": "approve_capture" },
+                { "from": "approve_capture", "port": "approved", "to": "triage_and_capture" }
+            ]
+        })
+    };
+
+    let base_shopify_approval = json!({
+        "id": "approve_capture",
+        "type": "approval",
+        "ledgerAction": "shopify.order.capture_payment",
+        "target": { "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+        "governedTool": "shopify_capture_payment",
+        "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+        "governedArgs": {
+            "order_id": { "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+            "amount": { "$expr": "trigger.payload.total_price" },
+            "currency": { "$expr": "trigger.payload.currency" }
+        },
+        "expiresInSec": 3600
+    });
+
+    assert!(validate_flow_value(&shopify_agent_flow(base_shopify_approval.clone(), None)).valid);
+
+    let mut missing_tool = base_shopify_approval.clone();
+    missing_tool.as_object_mut().unwrap().remove("governedTool");
+    let report = validate_flow_value(&shopify_agent_flow(missing_tool.clone(), None));
+    assert!(
+        !report.valid,
+        "missing governedTool on governed agent must fail"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.code == "INVALID_AGENT" && e.path == "nodes[1].warrantRef"),
+        "{report:?}"
+    );
+    // Legacy replay opt-out still allows missing governedTool on historical snapshots
+    assert!(
+        validate_flow_with_schemas_opts(
+            &shopify_agent_flow(missing_tool.clone(), None),
+            &Default::default(),
+            legacy_opts
+        )
+        .valid
+    );
+
+    let mut not_in_allowlist = base_shopify_approval.clone();
+    not_in_allowlist["governedTool"] = json!("not_in_allowlist");
+    let report = validate_flow_value(&shopify_agent_flow(not_in_allowlist, None));
+    assert!(!report.valid, "governedTool outside allowedTools must fail");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.code == "INVALID_AGENT" && e.path == "nodes[1].warrantRef"),
+        "{report:?}"
+    );
+
+    // Single valid alias in input.tool passes cleanly
+    let mut input_tool_only = missing_tool.clone();
+    input_tool_only["input"] = json!({"tool": "shopify_capture_payment"});
+    assert!(
+        validate_flow_value(&shopify_agent_flow(input_tool_only, None)).valid,
+        "single valid input.tool alias must pass"
+    );
+
+    // Top-level null governedTool must NOT fall back to input.governedTool
+    let mut null_top_tool = base_shopify_approval.clone();
+    null_top_tool["governedTool"] = json!(null);
+    null_top_tool["input"] = json!({"governedTool": "shopify_capture_payment"});
+    assert!(!validate_flow_value(&shopify_agent_flow(null_top_tool, None)).valid);
+
+    // Conflicting governedTool vs input.tool must fail
+    let mut conflict_tool = base_shopify_approval.clone();
+    conflict_tool["input"] = json!({"tool": "shopify_get_order"});
+    assert!(!validate_flow_value(&shopify_agent_flow(conflict_tool, None)).valid);
+
+    // Mismatched governedSchemaHash vs agent.schemaHashes[governedTool] must fail
+    let mut mismatch_hash = base_shopify_approval.clone();
+    mismatch_hash["governedSchemaHash"] = json!(pin("f"));
+    assert!(!validate_flow_value(&shopify_agent_flow(mismatch_hash, None)).valid);
+
+    // V26-P2-02: exact governedArgs null + input.governedArgs repro and conflict matrix on agent_loop
+    let mut repro = flow(warranted());
+    let saved_args = repro["nodes"][1]["governedArgs"].clone();
+    repro["nodes"][1]["input"] = json!({"governedArgs": saved_args});
+    repro["nodes"][1]["governedArgs"] = json!(null);
+    let report = validate_flow_value(&repro);
+    assert!(
+        !report.valid,
+        "governedArgs: null + input.governedArgs must fail"
+    );
+
+    let mut null_in_input = flow(warranted());
+    null_in_input["nodes"][1]["input"] = json!({"governedArgs": null});
+    assert!(!validate_flow_value(&null_in_input).valid);
+
+    let mut conflict_args = flow(warranted());
+    conflict_args["nodes"][1]["input"] = json!({"_governed_args": {"orderId": "other"}});
+    assert!(!validate_flow_value(&conflict_args).valid);
+
+    let mut equal_reordered_args = flow(warranted());
+    equal_reordered_args["nodes"][1]["input"] = json!({
+        "_governed_args": {"amountCents": 500, "orderId": {"$expr": "trigger.order_id"}}
+    });
+    assert!(
+        validate_flow_value(&equal_reordered_args).valid,
+        "structurally equal reordered _governed_args alias must pass"
+    );
+}
