@@ -3,7 +3,11 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use temporalio_common::ActivityCloseTimeouts;
 
-use super::{Execution, Output, State, Step, StepResult, template};
+use super::{
+    Execution, Output, State, Step, StepResult,
+    step::{ECMA_WHITESPACE_STEP_LLM_V1_PATCH, trim_step_or_llm_str},
+    template,
+};
 use crate::activities::{FlowActivities, LlmCompleteInput, LlmSpec};
 
 const INVALID: &str = "INVALID_LLM_CONFIG";
@@ -250,7 +254,9 @@ impl<W: State> Execution<'_, W> {
         let instructions = template(config.get("instructions").ok_or(INVALID)?, data)?;
         let instructions = instructions
             .as_str()
-            .map(str::trim)
+            .map(|s| {
+                trim_step_or_llm_str(s, || self.ctx.patched(ECMA_WHITESPACE_STEP_LLM_V1_PATCH))
+            })
             .filter(|text| !text.is_empty() && text.chars().count() <= MAX_INSTRUCTION_CHARS)
             .ok_or(INVALID)?
             .to_owned();
@@ -414,5 +420,37 @@ mod tests {
             extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm, &json!({})).err(),
             Some(INVALID)
         );
+    }
+
+    #[test]
+    fn native_llm_instructions_ecma_whitespace_parity_and_patch_gating() {
+        let resolve_trimmed = |raw: &str, patched: bool| -> (Option<String>, bool) {
+            let mut consulted = false;
+            let trimmed = trim_step_or_llm_str(raw, || {
+                consulted = true;
+                patched
+            });
+            let out = (!trimmed.is_empty() && trimmed.chars().count() <= MAX_INSTRUCTION_CHARS)
+                .then(|| trimmed.to_owned());
+            (out, consulted)
+        };
+
+        // Normal ASCII never consults the Temporal patch gate.
+        assert_eq!(
+            resolve_trimmed("  Summarize order  ", true),
+            (Some("Summarize order".to_owned()), false)
+        );
+        // U+FEFF (BOM): rejected when patched, preserved on legacy unpatched replay.
+        assert_eq!(resolve_trimmed("\u{FEFF}", true), (None, true));
+        assert_eq!(
+            resolve_trimmed("\u{FEFF}", false),
+            (Some("\u{FEFF}".to_owned()), true)
+        );
+        // U+0085 (NEL): accepted when patched, rejected on legacy unpatched replay.
+        assert_eq!(
+            resolve_trimmed("\u{0085}", true),
+            (Some("\u{0085}".to_owned()), true)
+        );
+        assert_eq!(resolve_trimmed("\u{0085}", false), (None, true));
     }
 }

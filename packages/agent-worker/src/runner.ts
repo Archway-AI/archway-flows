@@ -44,6 +44,7 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
       request.allowedTools.length < 1 ||
       request.allowedTools.length > AGENT_EXECUTION_LIMITS.maxTools ||
       request.allowedTools.some(n => typeof n !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(n)) ||
+      new Set(request.allowedTools).size !== request.allowedTools.length ||
       !validInt(request.maxSteps, AGENT_EXECUTION_LIMITS.minSteps, AGENT_EXECUTION_LIMITS.maxSteps) ||
       !validInt(request.timeoutMs, AGENT_EXECUTION_LIMITS.minTimeoutMs, AGENT_EXECUTION_LIMITS.maxTimeoutMs) ||
       (request.maxTotalTokens !== undefined &&
@@ -84,7 +85,7 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
     ) bad();
     const allowedTools = [...new Set(request.allowedTools)];
     if (allowedTools.some(name => isSelfApprovalForbidden(name))) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Self-approval is forbidden');
-    if (!validateJsonSchema(request.outputSchema)) throw new AgentError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid output schema');
+    if (!isObject(request.outputSchema) || Object.keys(request.outputSchema).length === 0 || !validateJsonSchema(request.outputSchema)) throw new AgentError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid output schema');
     if (request.schemaHashes !== undefined && (!isObject(request.schemaHashes) || Object.entries(request.schemaHashes).some(([k, v]) => !allowedTools.includes(k) || typeof v !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(v)))) bad();
     if (scanRawSecrets(allowedTools).length || scanRawSecrets(request.instructions).length || scanRawSecrets(request.input).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Request contains a secret');
     if (request.input !== undefined) { try { canonicalizeJson(request.input); } catch { bad(); } if (!assertSafeObject(request.input)) bad(); }

@@ -613,10 +613,15 @@ fn valid_agent_model(value: &Value) -> bool {
     })
 }
 
-fn agent_loop_text(value: &Value, max_chars: usize, allow_legacy: bool) -> bool {
+pub(crate) fn agent_loop_text(value: &Value, max_chars: usize, allow_legacy: bool) -> bool {
     match value {
         Value::String(text) => {
-            !trim_ecma_whitespace(text).is_empty() && text.chars().count() <= max_chars
+            let trimmed = if allow_legacy {
+                text.trim()
+            } else {
+                trim_ecma_whitespace(text)
+            };
+            !trimmed.is_empty() && text.chars().count() <= max_chars
         }
         other if allow_legacy => is_expression(other),
         other => match inspect_approval_expr(other) {
@@ -1926,7 +1931,12 @@ fn check_agent_loop(
     match node.get("stopCondition") {
         None => {}
         Some(Value::String(phrase))
-            if trim_ecma_whitespace(phrase).is_empty()
+            if (if options.allow_legacy_approvals {
+                phrase.trim()
+            } else {
+                trim_ecma_whitespace(phrase)
+            })
+            .is_empty()
                 || phrase.chars().count() > AGENT_LOOP_MAX_STOP_PHRASE_CHARS =>
         {
             reject(
@@ -4310,12 +4320,17 @@ fn node_config(
             timeout_sec,
             timeout,
             output_schema,
-            ..
+            extra,
         } => {
             if allowed_tools.is_empty()
-                || allowed_tools
-                    .iter()
-                    .any(|s| trim_ecma_whitespace(s).is_empty())
+                || allowed_tools.iter().any(|s| {
+                    let trimmed = if options.allow_legacy_approvals {
+                        s.trim()
+                    } else {
+                        trim_ecma_whitespace(s)
+                    };
+                    trimmed.is_empty()
+                })
                 || *max_steps == 0
                 || ![timeout_ms, timeout_sec, timeout]
                     .iter()
@@ -4341,6 +4356,100 @@ fn node_config(
                         &format!("{path}.outputSchema"),
                         id,
                         &message,
+                    );
+                }
+            }
+            if (!schemas.is_empty() || options.strict_tools)
+                && let Some(schema_hashes) = extra.get("schemaHashes").and_then(Value::as_object)
+            {
+                for (tool, hash) in schema_hashes {
+                    if let Some(pin) = hash.as_str().filter(|pin| valid_schema_hash(pin)) {
+                        check_descriptor_schema_hash(
+                            tool,
+                            pin,
+                            &format!("{path}.schemaHashes.{tool}"),
+                            id,
+                            schemas,
+                            options,
+                            report,
+                        );
+                    }
+                }
+            }
+        }
+        NodeKind::AgentLoop(extra) => {
+            if !schemas.is_empty() || options.strict_tools {
+                if let Some(warrants) = extra.get("warrants").and_then(Value::as_object) {
+                    for (tool, warrant) in warrants {
+                        if let Some(pin) = warrant
+                            .get("schemaHash")
+                            .and_then(Value::as_str)
+                            .filter(|pin| valid_schema_hash(pin))
+                        {
+                            check_descriptor_schema_hash(
+                                tool,
+                                pin,
+                                &format!("{path}.warrants.{tool}.schemaHash"),
+                                id,
+                                schemas,
+                                options,
+                                report,
+                            );
+                        }
+                    }
+                }
+                if let Some(schema_hashes) = extra.get("schemaHashes").and_then(Value::as_object) {
+                    for (tool, hash) in schema_hashes {
+                        if let Some(pin) = hash.as_str().filter(|pin| valid_schema_hash(pin)) {
+                            check_descriptor_schema_hash(
+                                tool,
+                                pin,
+                                &format!("{path}.schemaHashes.{tool}"),
+                                id,
+                                schemas,
+                                options,
+                                report,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        NodeKind::Approval { input, extra, .. } => {
+            if !schemas.is_empty() || options.strict_tools {
+                let mut approval_obj = extra.clone();
+                if let Some(input_val) = input {
+                    approval_obj.insert("input".to_owned(), input_val.clone());
+                }
+                let approval_val = Value::Object(approval_obj);
+                if let (
+                    ApprovalBindingField::Present(tool_val),
+                    ApprovalBindingField::Present(hash_val),
+                ) = (
+                    resolve_approval_binding_field(
+                        &approval_val,
+                        "governedTool",
+                        &["tool", "_governed_tool"],
+                        ApprovalBindingKind::String,
+                    ),
+                    resolve_approval_binding_field(
+                        &approval_val,
+                        "governedSchemaHash",
+                        &["schemaHash", "_governed_schema_hash"],
+                        ApprovalBindingKind::SchemaHash,
+                    ),
+                ) && let (Some(static_tool), Some(static_hash)) = (
+                    static_approval_string(tool_val),
+                    static_approval_string(hash_val),
+                ) {
+                    check_descriptor_schema_hash(
+                        &static_tool,
+                        &static_hash,
+                        &format!("{path}.governedSchemaHash"),
+                        id,
+                        schemas,
+                        options,
+                        report,
                     );
                 }
             }
@@ -4747,6 +4856,45 @@ pub fn query_args<'a>(
         return Err("INVALID_ARGUMENTS");
     }
     Ok(first)
+}
+
+fn check_descriptor_schema_hash(
+    tool: &str,
+    pin: &str,
+    path: &str,
+    id: Option<&str>,
+    schemas: &BTreeMap<String, Value>,
+    options: ValidateOptions,
+    report: &mut ValidationReport,
+) {
+    if let Some(entry) = schemas.get(tool) {
+        if let Some(name) = entry.get("name") {
+            if name != tool || canonical::tool_digest(entry).as_deref() != Ok(pin) {
+                report.error(
+                    "SCHEMA_HASH_MISMATCH",
+                    path,
+                    id,
+                    "Tool name or schema hash does not match the Connect descriptor.",
+                );
+            }
+        } else if let Some(expected_hash) = entry.get("schemaHash").and_then(Value::as_str)
+            && expected_hash != pin
+        {
+            report.error(
+                "SCHEMA_HASH_MISMATCH",
+                path,
+                id,
+                "Tool name or schema hash does not match the Connect descriptor.",
+            );
+        }
+    } else if options.strict_tools {
+        report.error(
+            "UNKNOWN_TOOL",
+            path,
+            id,
+            "Tool is absent from the supplied schemas.",
+        );
+    }
 }
 
 fn validate_tool(

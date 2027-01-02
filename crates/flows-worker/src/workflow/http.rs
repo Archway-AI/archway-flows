@@ -1,7 +1,7 @@
 use super::{
     Execution, Output, State, Step, StepResult,
     step::{
-        LOCAL_READ_TIMEOUT, idempotency_key, local_activity_timeout, reconcile_local_payload,
+        LOCAL_READ_TIMEOUT, local_activity_timeout, reconcile_local_payload,
         within_local_read_limits,
     },
     template,
@@ -150,6 +150,7 @@ fn prepare_request(
     prepare_request_with_identity(org_id, connect_profile_slug, strict_http, None, node, data)
 }
 
+#[cfg(test)]
 pub(super) fn prepare_request_with_identity(
     org_id: &str,
     connect_profile_slug: &str,
@@ -157,6 +158,26 @@ pub(super) fn prepare_request_with_identity(
     trigger_identity: Option<&TriggerIdentityContext>,
     node: &NodeSpec,
     data: &Value,
+) -> StepResult<HttpInput> {
+    prepare_request_with_identity_and_ecma(
+        org_id,
+        connect_profile_slug,
+        strict_http,
+        trigger_identity,
+        node,
+        data,
+        || true,
+    )
+}
+
+pub(super) fn prepare_request_with_identity_and_ecma(
+    org_id: &str,
+    connect_profile_slug: &str,
+    strict_http: bool,
+    trigger_identity: Option<&TriggerIdentityContext>,
+    node: &NodeSpec,
+    data: &Value,
+    mut use_ecma: impl FnMut() -> bool,
 ) -> StepResult<HttpInput> {
     let NodeKind::HttpRequest {
         headers,
@@ -220,9 +241,11 @@ pub(super) fn prepare_request_with_identity(
     } else {
         node.side_effects
     };
-    if let Some(key) = idempotency_key(node, data)? {
+    let mut ecma_cached: Option<bool> = None;
+    let mut check_ecma = || -> bool { *ecma_cached.get_or_insert_with(&mut use_ecma) };
+    if let Some(key) = super::step::idempotency_key_with_ecma(node, data, &mut check_ecma)? {
         if strict_http {
-            if key.trim().is_empty() {
+            if super::step::trim_step_or_llm_str(&key, &mut check_ecma).is_empty() {
                 return Err("MISSING_IDEMPOTENCY_KEY");
             }
             if needs_idempotency_key(node)
@@ -239,7 +262,8 @@ pub(super) fn prepare_request_with_identity(
             let header = values
                 .entry("idempotency-key".into())
                 .or_insert(HeaderValueSpec::Literal(key));
-            if matches!(header, HeaderValueSpec::Literal(value) if value.trim().is_empty()) {
+            if matches!(header, HeaderValueSpec::Literal(value) if super::step::trim_step_or_llm_str(value, &mut check_ecma).is_empty())
+            {
                 return Err("MISSING_IDEMPOTENCY_KEY");
             }
         }
@@ -316,13 +340,17 @@ impl<W: State> Execution<'_, W> {
                 flow.http_dedupe_deadline_ms,
             )
         });
-        let mut request = prepare_request_with_identity(
+        let mut request = prepare_request_with_identity_and_ecma(
             &self.run.org_id,
             self.graph.profile,
             strict_http,
             trigger_identity.as_ref(),
             node,
             data,
+            || {
+                self.ctx
+                    .patched(super::step::ECMA_WHITESPACE_STEP_LLM_V1_PATCH)
+            },
         )?;
         let mut remaining_dedupe_window: Option<std::time::Duration> = None;
         if strict_http
@@ -476,6 +504,7 @@ impl<W: State> Execution<'_, W> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::step::idempotency_key;
     use super::*;
     use crate::workflow::FlowRunInput;
 

@@ -4,9 +4,7 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use temporalio_common::ActivityCloseTimeouts;
 
-use super::{
-    Execution, Output, State, Step, StepResult, data::json_size, step::idempotency_key, template,
-};
+use super::{Execution, Output, State, Step, StepResult, data::json_size, template};
 use crate::activities::{FileTransformInput, FlowActivities};
 
 const INVALID: &str = "INVALID_FILE_TRANSFORM";
@@ -75,13 +73,18 @@ impl<W: State> Execution<'_, W> {
             Some(_) => return Err(INVALID),
         };
         let key = if operation == "blob_put" {
-            Some(match idempotency_key(node, data)? {
-                Some(key) => key,
-                None => {
-                    let info = self.ctx.info();
-                    derived_key(info.workflow_id(), info.run_id(), &node.id, data)
-                }
-            })
+            Some(
+                match super::step::idempotency_key_with_ecma(node, data, || {
+                    self.ctx
+                        .patched(super::step::ECMA_WHITESPACE_STEP_LLM_V1_PATCH)
+                })? {
+                    Some(key) => key,
+                    None => {
+                        let info = self.ctx.info();
+                        derived_key(info.workflow_id(), info.run_id(), &node.id, data)
+                    }
+                },
+            )
         } else {
             None
         };

@@ -1316,3 +1316,77 @@ fn step_live_attested_patch_preserves_192kib_three_record_batch_boundary() {
     crate::workflow::FlowRun::set_drain_unpatched_0b082ad0_live_attested(false);
     assert!(!crate::workflow::FlowRun::drain_unpatched_0b082ad0_live_attested());
 }
+
+#[test]
+fn idempotency_key_ecma_whitespace_parity_and_patch_gating() {
+    let make_node = |key: Value| -> NodeSpec {
+        serde_json::from_value(json!({
+            "id": "capture",
+            "type": "connect_tool",
+            "tool": "shopify_capture_payment",
+            "schemaHash": format!("sha256:{}", "a".repeat(64)),
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": key,
+            "args": {}
+        }))
+        .unwrap()
+    };
+
+    // 1. Normal ASCII keys never invoke the patch gate closure (zero patch markers on normal histories).
+    let ascii_node = make_node(json!({ "$expr": "trigger.id" }));
+    let mut patch_checked = false;
+    let ascii_res = idempotency_key_with_ecma(
+        &ascii_node,
+        &json!({ "trigger": { "id": "tx-123" } }),
+        || {
+            patch_checked = true;
+            true
+        },
+    );
+    assert_eq!(ascii_res, Ok(Some("tx-123".to_owned())));
+    assert!(
+        !patch_checked,
+        "normal ASCII key must not consult ECMA whitespace patch"
+    );
+
+    // 2. U+FEFF (BOM): rejected when patched, preserved when unpatched (replay compat).
+    let expr_node = make_node(json!({ "$expr": "trigger.id" }));
+    let bom_data = json!({ "trigger": { "id": "\u{FEFF}" } });
+    assert_eq!(
+        idempotency_key_with_ecma(&expr_node, &bom_data, || true),
+        Err("MISSING_IDEMPOTENCY_KEY")
+    );
+    assert_eq!(
+        idempotency_key_with_ecma(&expr_node, &bom_data, || false),
+        Ok(Some("\u{FEFF}".to_owned()))
+    );
+    let literal_bom = make_node(json!("\u{FEFF}"));
+    assert_eq!(
+        idempotency_key_with_ecma(&literal_bom, &json!({}), || true),
+        Err("MISSING_IDEMPOTENCY_KEY")
+    );
+    assert_eq!(
+        idempotency_key_with_ecma(&literal_bom, &json!({}), || false),
+        Ok(Some("\u{FEFF}".to_owned()))
+    );
+
+    // 3. U+0085 (NEL): accepted when patched, rejected when unpatched (replay compat).
+    let nel_data = json!({ "trigger": { "id": "\u{0085}" } });
+    assert_eq!(
+        idempotency_key_with_ecma(&expr_node, &nel_data, || true),
+        Ok(Some("\u{0085}".to_owned()))
+    );
+    assert_eq!(
+        idempotency_key_with_ecma(&expr_node, &nel_data, || false),
+        Err("MISSING_IDEMPOTENCY_KEY")
+    );
+    let literal_nel = make_node(json!("\u{0085}"));
+    assert_eq!(
+        idempotency_key_with_ecma(&literal_nel, &json!({}), || true),
+        Ok(Some("\u{0085}".to_owned()))
+    );
+    assert_eq!(
+        idempotency_key_with_ecma(&literal_nel, &json!({}), || false),
+        Err("MISSING_IDEMPOTENCY_KEY")
+    );
+}
