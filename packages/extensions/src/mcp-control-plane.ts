@@ -2,6 +2,7 @@ import { canonicalizeJson, scanRawSecrets } from '@archwayai/flows-config';
 import type { ConsoleAuthSuccess } from './console-auth.js';
 import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
 import { hasMintedFlowsCredential } from './provenance-bundle.js';
+import { attachSimulationVerificationSummary } from './simulation-verification.js';
 import {
   CONNECT_TOOL_DIGEST_ALGORITHM,
   buildMcpEnvelopeOutputSchema,
@@ -872,8 +873,8 @@ async function dispatchControlPlaneTool(
         },
         auth,
       );
-    case 'archway_flows_simulate':
-      return handlers.simulateFlow(
+    case 'archway_flows_simulate': {
+      const simResult = await handlers.simulateFlow(
         auth.orgId,
         {
           slug: String(args.slug),
@@ -883,6 +884,8 @@ async function dispatchControlPlaneTool(
         },
         auth,
       );
+      return attachSimulationVerificationSummary(simResult);
+    }
     case 'archway_flows_publish':
       return handlers.publishFlow(
         auth.orgId,

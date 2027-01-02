@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
 import { buildFlowsConfigEnvelope, classifyDryRunStepExecutionKind, diffFlowDocuments, findUnresolvedMigrationBlockers, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
-import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
+import { computeSimulationVerificationSummary, exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind, type SimulationVerificationSummary } from '@archwayai/flows-extensions';
 import { attachImportWarningHints, attachValidationHints, formatValidationDiagnosticsHuman, suggestImportWarningHint, suggestValidationHint } from './diagnostics.js';
 import { runDoctorCommand, type DoctorProbeOverrides } from './doctor.js';
 import { buildSampleTriggerFixture, DEFAULT_FLOW_DIFF_GUARD_REF, renderFlowsGuardWorkflow, runInitMigrationScaffold } from './init-scaffold.js';
@@ -1263,6 +1263,7 @@ async function runCliDryRun(
   readonly result: DryRunSimulationResult & { readonly steps: readonly DryRunStepTraceWithExecutionKind[] };
   readonly provenance: DryRunProvenanceSummary;
   readonly pinWarnings: readonly string[];
+  readonly verification: SimulationVerificationSummary;
 }> {
   const triggerId =
     isRecord(definition) && isRecord(definition.trigger) && typeof definition.trigger.id === 'string'
@@ -1405,14 +1406,21 @@ async function runCliDryRun(
     ...step,
     executionKind: step.executionKind ?? provenance.steps[index]?.provenance ?? 'simulated',
   }));
-
-  return {
-    result: {
-      ...normalizedResult,
-      steps: stepsWithExecutionKind,
-    },
+  const finalResult = {
+    ...normalizedResult,
+    steps: stepsWithExecutionKind,
+  };
+  const verification = computeSimulationVerificationSummary({
+    ...finalResult,
     provenance,
     pinWarnings,
+  });
+
+  return {
+    result: finalResult,
+    provenance,
+    pinWarnings,
+    verification,
   };
 }
 
@@ -2346,15 +2354,13 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       }
       const definition = await readJson(options.path);
       const triggerPayload = await readTestInput(options);
-      const { result, provenance, pinWarnings } = await runCliDryRun(definition, triggerPayload, {
+      const { result, provenance, pinWarnings, verification } = await runCliDryRun(definition, triggerPayload, {
         ignorePins: options.ignorePins,
         strict: options.strict,
       });
       const requiredFixtures = computeRequiredFixtures(provenance, result.steps);
-      const simulatedDecisionPathVerified =
-        result.ok && provenance.inconclusive.length === 0 && pinWarnings.length === 0;
+      const { simulatedDecisionPathVerified, liveProviderVerified } = verification;
       const businessOutcomeVerified = simulatedDecisionPathVerified;
-      const liveProviderVerified = false as const;
       if (pinWarnings.length > 0) {
         for (const warning of pinWarnings) {
           io.stderr(`Warning: ${warning}\n`);

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { Pool } from 'pg';
+import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import {
   classifySimulationStepExecutionKind as indexClassifySimulationStepExecutionKind,
+  createApp,
+  createStaticTokenAuthResolver,
   enrichSimulationResponse as indexEnrichSimulationResponse,
 } from '../dist/index.js';
 import {
@@ -70,6 +74,8 @@ test('simulation-enrichment builds graph index and propagates inconclusive branc
     executed_external_writes: 0,
     inconclusive: ['route'],
   });
+  assert.equal(enriched.liveProviderVerified, false);
+  assert.equal(enriched.simulatedDecisionPathVerified, false);
 
   const summary = resolveSimulationProvenanceSummary(
     { executedExternalWrites: 0 },
@@ -77,6 +83,55 @@ test('simulation-enrichment builds graph index and propagates inconclusive branc
     definition,
   );
   assert.deepEqual(summary, enriched.provenance_summary);
+
+  // Pinning the upstream lookup resolves the inconclusive branch and verifies the simulated decision path
+  const pinnedEnriched = enrichSimulationResponse(
+    {
+      ok: true,
+      dryRun: true,
+      executedExternalWrites: 0,
+      steps: [
+        { nodeId: 'lookup', type: 'query', status: 'succeeded', usedPinData: true, output: { total: 250 } },
+        { nodeId: 'route', type: 'branch', status: 'succeeded', output: { matched: true } },
+        { nodeId: 'notify', type: 'connect_tool', status: 'succeeded', skippedWrite: true },
+      ],
+    },
+    definition,
+  );
+  assert.deepEqual(pinnedEnriched.provenance_summary.inconclusive, []);
+  assert.equal(pinnedEnriched.liveProviderVerified, false);
+  assert.equal(pinnedEnriched.simulatedDecisionPathVerified, true);
+
+  // Shadowed static pinWarnings, disabled code execution, and failed runs always report simulatedDecisionPathVerified=false
+  const warnedEnriched = enrichSimulationResponse({
+    ok: true,
+    dryRun: true,
+    executedExternalWrites: 0,
+    pinWarnings: ['Static definition.pinData shadowed custom triggerPayload on step(s): lookup.'],
+    steps: [{ nodeId: 'lookup', type: 'query', status: 'succeeded', usedPinData: true, output: { total: 250 } }],
+  });
+  assert.equal(warnedEnriched.liveProviderVerified, false);
+  assert.equal(warnedEnriched.simulatedDecisionPathVerified, false);
+
+  const codeDisabledEnriched = enrichSimulationResponse({
+    ok: true,
+    dryRun: true,
+    executedExternalWrites: 0,
+    steps: [{ nodeId: 'calc', type: 'code', status: 'succeeded', output: { dryRun: true, codeExecutionDisabled: true } }],
+  });
+  assert.equal(codeDisabledEnriched.liveProviderVerified, false);
+  assert.equal(codeDisabledEnriched.simulatedDecisionPathVerified, false);
+
+  const failedEnriched = enrichSimulationResponse({
+    ok: false,
+    dryRun: true,
+    finalStatus: 'failed',
+    error: 'CODE_EVALUATION_TIMEOUT',
+    executedExternalWrites: 0,
+    steps: [{ nodeId: 'calc', type: 'code', status: 'failed', error: 'CODE_EVALUATION_TIMEOUT' }],
+  });
+  assert.equal(failedEnriched.liveProviderVerified, false);
+  assert.equal(failedEnriched.simulatedDecisionPathVerified, false);
 });
 
 test('runSimulationWithCodeEvaluator invokes codeEvaluator and records executed provenance', async () => {
@@ -116,6 +171,8 @@ test('runSimulationWithCodeEvaluator invokes codeEvaluator and records executed 
   assert.equal(enriched.steps[0]?.execution_kind, 'executed');
   assert.equal(enriched.provenance_summary.executed, 1);
   assert.equal(enriched.provenance_summary.executed_external_writes, 0);
+  assert.equal(enriched.liveProviderVerified, false);
+  assert.equal(enriched.simulatedDecisionPathVerified, true);
 });
 
 test('shadow-replay parseShadowReplayRequest enforces strict schema, bounds, and secret hygiene', () => {
@@ -153,4 +210,233 @@ test('shadow-replay parseShadowReplayRequest enforces strict schema, bounds, and
       runIds: ['run_a', 'run_b'],
     },
   });
+});
+
+test('POST /v1/flows/:slug/simulate and MCP archway_flows_simulate emit unified liveProviderVerified and simulatedDecisionPathVerified contract', async () => {
+  const top25 = exportTop25ConnectTools();
+  const shopifyGetOrder = top25.find(t => t.name === 'shopify_get_order');
+  const shopifyCapture = top25.find(t => t.name === 'shopify_capture_payment');
+  assert.ok(shopifyGetOrder, 'shopify_get_order descriptor must exist');
+  assert.ok(shopifyCapture, 'shopify_capture_payment descriptor must exist');
+
+  const governedFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'api-mcp-governed-sim',
+    title: 'Governed agent capture',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order_created', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] },
+    nodes: [
+      {
+        id: 'approve_capture',
+        type: 'approval',
+        ledgerAction: 'shopify.order.capture_payment',
+        target: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+        governedTool: 'shopify_capture_payment',
+        governedSchemaHash: shopifyCapture.schemaHash,
+        governedArgs: {
+          order_id: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+          amount: { $expr: 'trigger.payload.total_price' },
+          currency: { $expr: 'trigger.payload.currency' },
+        },
+        expiresInSec: 3600,
+        summary: { $expr: "concat('Approve capture for ', trigger.payload.name)" },
+      },
+      {
+        id: 'triage_and_capture',
+        type: 'agent',
+        instructions: 'Capture approved payment.',
+        input: { orderId: { $expr: 'str(trigger.payload.id)' } },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        schemaHashes: {
+          shopify_get_order: shopifyGetOrder.schemaHash,
+          shopify_capture_payment: shopifyCapture.schemaHash,
+        },
+        allowGovernedWrites: true,
+        warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('capture:', trigger.payload.id)" },
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' } },
+          required: ['captured'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_created', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage_and_capture' },
+    ],
+  };
+
+  const inconclusiveFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'api-mcp-inconclusive-sim',
+    title: 'Inconclusive branch',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'fetch_order',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash: shopifyGetOrder.schemaHash,
+        sideEffects: 'none',
+        args: { order_id: { $expr: 'trigger.order_id' } },
+      },
+      {
+        id: 'check_vip',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.fetch_order.output.tier', value: 'vip' },
+      },
+      { id: 'vip_done', type: 'noop' },
+      { id: 'std_done', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fetch_order' },
+      { from: 'fetch_order', port: 'out', to: 'check_vip' },
+      { from: 'check_vip', port: 'true', to: 'vip_done' },
+      { from: 'check_vip', port: 'false', to: 'std_done' },
+    ],
+  };
+
+  const flowsBySlug: Record<string, { id: string; definition_json: Record<string, unknown> }> = {
+    'api-mcp-governed-sim': { id: 'flow_gov_1', definition_json: governedFlow },
+    'api-mcp-inconclusive-sim': { id: 'flow_inc_1', definition_json: inconclusiveFlow },
+  };
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM fl_flows f') && sql.includes('JOIN fl_flow_versions v')) {
+          const slug = String(params?.[0] ?? '');
+          const hit = flowsBySlug[slug];
+          return { rows: hit ? [hit] : [] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_sim_contract', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-sim-contract-001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const headers = {
+    authorization: 'Bearer editor',
+    'content-type': 'application/json',
+  };
+
+  const validTrigger = {
+    payload: {
+      id: 5678905099,
+      admin_graphql_api_id: 'gid://shopify/Order/5678905099',
+      name: '#1042',
+      total_price: '920.00',
+      currency: 'USD',
+    },
+  };
+
+  // 1. Valid governed workflow via REST API and MCP archway_flows_simulate
+  const apiGovRes = await app.request('/v1/flows/api-mcp-governed-sim/simulate', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ triggerPayload: validTrigger }),
+  });
+  assert.equal(apiGovRes.status, 200, await apiGovRes.clone().text());
+  const apiGov = (await apiGovRes.json()) as Record<string, unknown>;
+  assert.equal(apiGov.ok, true);
+  assert.equal(apiGov.executedExternalWrites, 0);
+  assert.equal(apiGov.liveProviderVerified, false);
+  assert.equal(apiGov.simulatedDecisionPathVerified, true);
+
+  const mcpGovRes = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'archway_flows_simulate',
+        arguments: { slug: 'api-mcp-governed-sim', triggerPayload: validTrigger },
+      },
+    }),
+  });
+  assert.equal(mcpGovRes.status, 200, await mcpGovRes.clone().text());
+  const mcpGov = (await mcpGovRes.json()) as { result: { isError: boolean; structuredContent: Record<string, unknown> } };
+  assert.equal(mcpGov.result.isError, false);
+  assert.equal(mcpGov.result.structuredContent.ok, true);
+  assert.equal(mcpGov.result.structuredContent.executedExternalWrites, 0);
+  assert.equal(mcpGov.result.structuredContent.liveProviderVerified, false);
+  assert.equal(mcpGov.result.structuredContent.simulatedDecisionPathVerified, true);
+
+  // 2. Unpinned inconclusive workflow via REST API and MCP archway_flows_simulate
+  const apiIncRes = await app.request('/v1/flows/api-mcp-inconclusive-sim/simulate', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ triggerPayload: { order_id: 'ord_1' } }),
+  });
+  assert.equal(apiIncRes.status, 200);
+  const apiInc = (await apiIncRes.json()) as Record<string, unknown>;
+  assert.equal(apiInc.ok, true);
+  assert.equal(apiInc.liveProviderVerified, false);
+  assert.equal(apiInc.simulatedDecisionPathVerified, false);
+
+  const mcpIncRes = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'archway_flows_simulate',
+        arguments: { slug: 'api-mcp-inconclusive-sim', triggerPayload: { order_id: 'ord_1' } },
+      },
+    }),
+  });
+  assert.equal(mcpIncRes.status, 200);
+  const mcpInc = (await mcpIncRes.json()) as { result: { isError: boolean; structuredContent: Record<string, unknown> } };
+  assert.equal(mcpInc.result.isError, false);
+  assert.equal(mcpInc.result.structuredContent.ok, true);
+  assert.equal(mcpInc.result.structuredContent.liveProviderVerified, false);
+  assert.equal(mcpInc.result.structuredContent.simulatedDecisionPathVerified, false);
+
+  // 3. Pinning upstream via MCP archway_flows_simulate resolves inconclusive -> simulatedDecisionPathVerified: true
+  const mcpPinnedRes = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'archway_flows_simulate',
+        arguments: {
+          slug: 'api-mcp-inconclusive-sim',
+          triggerPayload: { order_id: 'ord_1' },
+          pinData: { fetch_order: { tier: 'vip' } },
+        },
+      },
+    }),
+  });
+  assert.equal(mcpPinnedRes.status, 200);
+  const mcpPinned = (await mcpPinnedRes.json()) as { result: { isError: boolean; structuredContent: Record<string, unknown> } };
+  assert.equal(mcpPinned.result.isError, false);
+  assert.equal(mcpPinned.result.structuredContent.liveProviderVerified, false);
+  assert.equal(mcpPinned.result.structuredContent.simulatedDecisionPathVerified, true);
 });

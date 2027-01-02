@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { PureTsFlowValidator, importN8nWorkflow, simulateFlowDryRun } from '@archwayai/flows-config';
-import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
+import { computeSimulationVerificationSummary, exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import { buildDryRunProvenance, parseJsonPreservingUnsafeIds, runCli, type CliIo, type DryRunProvenanceSummary, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
 
 const example = fileURLToPath(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url));
@@ -1886,6 +1886,7 @@ test('scripts/check-doc-drift.mjs catches stale Klaviyo revision 2024-10-15 in p
     await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
     for (const relPath of [
       'README.md',
+      'docs/AGENT-FIRST-GUIDE.md',
       'docs/MIGRATING-FROM-N8N.md',
       'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
       'docs/ESTATE-COMPATIBILITY.md',
@@ -1948,6 +1949,7 @@ test('scripts/check-doc-drift.mjs guards Recharge V2 vs legacy X-Recharge-Hmac-S
     await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
     for (const relPath of [
       'README.md',
+      'docs/AGENT-FIRST-GUIDE.md',
       'docs/MIGRATING-FROM-N8N.md',
       'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
       'docs/ESTATE-COMPATIBILITY.md',
@@ -2797,6 +2799,7 @@ test('scripts/check-doc-drift.mjs guards docs/PRODUCTION-READINESS.md Developer 
     await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
     for (const relPath of [
       'README.md',
+      'docs/AGENT-FIRST-GUIDE.md',
       'docs/MIGRATING-FROM-N8N.md',
       'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
       'docs/ESTATE-COMPATIBILITY.md',
@@ -4106,4 +4109,86 @@ test('V28-P1-01 / V28-P1-02 / V28-P2-01: CLI test --dry-run --strict enforces st
     assert.equal(res.body.simulatedDecisionPathVerified, false, label);
     assert.equal(res.body.error, 'AGENT_MODEL_ERROR', label);
   }
+});
+
+test('V29-P2-03: CLI test --dry-run verification flags match shared computeSimulationVerificationSummary across valid, inconclusive, pin-shadowed, and failing runs', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-verify-parity-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const top25 = exportTop25ConnectTools();
+  const getOrder = top25.find(tool => tool.name === 'shopify_get_order');
+  assert.ok(getOrder);
+
+  const flowDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'cli-verify-parity',
+    title: 'CLI verification contract parity',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'fetch_order',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash: getOrder.schemaHash,
+        sideEffects: 'none',
+        args: { order_id: { $expr: 'trigger.order_id' } },
+      },
+      {
+        id: 'check_vip',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.fetch_order.output.tier', value: 'vip' },
+      },
+      { id: 'vip_done', type: 'noop' },
+      { id: 'std_done', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fetch_order' },
+      { from: 'fetch_order', port: 'out', to: 'check_vip' },
+      { from: 'check_vip', port: 'true', to: 'vip_done' },
+      { from: 'check_vip', port: 'false', to: 'std_done' },
+    ],
+  };
+
+  // 1. Unpinned inconclusive branch -> matches shared helper (false)
+  const unpinnedPath = join(workDir, 'unpinned.flow.json');
+  await writeFile(unpinnedPath, JSON.stringify(flowDef));
+  const unpinnedCap = capture();
+  assert.equal(await runCli(['test', unpinnedPath, '--input', '{"order_id":"ord_1"}', '--dry-run', '--strict'], unpinnedCap.io), 1);
+  const unpinnedBody = JSON.parse(unpinnedCap.out()) as Record<string, unknown>;
+  const expectedUnpinned = computeSimulationVerificationSummary(unpinnedBody);
+  assert.equal(unpinnedBody.liveProviderVerified, expectedUnpinned.liveProviderVerified);
+  assert.equal(unpinnedBody.simulatedDecisionPathVerified, expectedUnpinned.simulatedDecisionPathVerified);
+  assert.equal(unpinnedBody.liveProviderVerified, false);
+  assert.equal(unpinnedBody.simulatedDecisionPathVerified, false);
+
+  // 2. Pinned with matching default trigger -> matches shared helper (true)
+  const pinnedPath = join(workDir, 'pinned.flow.json');
+  await writeFile(
+    pinnedPath,
+    JSON.stringify({
+      ...flowDef,
+      pinData: {
+        start: { order_id: 'ord_1' },
+        fetch_order: { id: 'ord_1', tier: 'vip' },
+      },
+    }),
+  );
+  const pinnedCap = capture();
+  assert.equal(await runCli(['test', pinnedPath, '--dry-run', '--strict'], pinnedCap.io), 0);
+  const pinnedBody = JSON.parse(pinnedCap.out()) as Record<string, unknown>;
+  const expectedPinned = computeSimulationVerificationSummary(pinnedBody);
+  assert.equal(pinnedBody.liveProviderVerified, expectedPinned.liveProviderVerified);
+  assert.equal(pinnedBody.simulatedDecisionPathVerified, expectedPinned.simulatedDecisionPathVerified);
+  assert.equal(pinnedBody.liveProviderVerified, false);
+  assert.equal(pinnedBody.simulatedDecisionPathVerified, true);
+
+  // 3. Static pin shadowed by different custom trigger -> pinWarnings -> matches shared helper (false)
+  const shadowedCap = capture();
+  assert.equal(await runCli(['test', pinnedPath, '--input', '{"order_id":"ord_999"}', '--dry-run', '--strict'], shadowedCap.io), 1);
+  const shadowedBody = JSON.parse(shadowedCap.out()) as Record<string, unknown>;
+  const expectedShadowed = computeSimulationVerificationSummary(shadowedBody);
+  assert.equal(shadowedBody.liveProviderVerified, expectedShadowed.liveProviderVerified);
+  assert.equal(shadowedBody.simulatedDecisionPathVerified, expectedShadowed.simulatedDecisionPathVerified);
+  assert.equal(shadowedBody.liveProviderVerified, false);
+  assert.equal(shadowedBody.simulatedDecisionPathVerified, false);
 });
