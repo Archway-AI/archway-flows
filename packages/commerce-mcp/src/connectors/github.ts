@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
   boundedHttpFetch,
@@ -157,10 +158,15 @@ export function createGitHubHandlers(cfg: GitHubProviderConfig): Record<string, 
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
 
-      const nextCursor = extractNextPageCursor(response.headers.get('link'));
+      const nextCursor = assertOpaqueCursorLength(
+        'github',
+        'next_cursor',
+        extractNextPageCursor(response.headers.get('link')),
+        response.status,
+      );
       return {
         pull_requests: pullRequests,
-        ...(nextCursor ? { next_cursor: nextCursor.slice(0, 128) } : {}),
+        ...(nextCursor ? { next_cursor: nextCursor } : {}),
       };
     },
   };

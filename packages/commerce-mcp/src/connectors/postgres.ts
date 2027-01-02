@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { MAX_OPAQUE_CURSOR_LENGTH } from '../http-client.js';
 import { CommerceMcpError, type PostgresProviderConfig, type ToolCallContext } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
@@ -327,6 +328,8 @@ export async function executeReadOnlySql(
     await client.query(`SET LOCAL statement_timeout = ${stmtTimeoutMs}`);
 
     const queryPromise = client.query(validatedSql, [...params]);
+    // Avoid unhandled rejection if the signal aborts and the client is destroyed mid-query.
+    queryPromise.catch(() => {});
     const result = await new Promise<pg.QueryResult<Record<string, unknown>>>((resolve, reject) => {
       abortListener = () => {
         reject(new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted', { provider: 'postgres' }));
@@ -365,22 +368,39 @@ export async function executeReadOnlySql(
     if (abortListener) {
       ctx.signal.removeEventListener('abort', abortListener);
     }
-    await client.query('ROLLBACK').catch(() => {});
-    client.release();
+    let destroyClient: boolean = ctx.signal.aborted;
+    if (!destroyClient) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroyClient = true;
+      }
+    }
+    if (ctx.signal.aborted) {
+      destroyClient = true;
+    }
+    client.release(destroyClient);
   }
 }
 
-export function createPostgresHandlers(cfg: PostgresProviderConfig): Record<string, ToolHandler> {
-  const pool = new Pool({
-    connectionString: cfg.connectionString,
-    max: 4,
-    idleTimeoutMillis: 2_000,
-    connectionTimeoutMillis: 5_000,
-    allowExitOnIdle: true,
-  });
-  pool.on('error', () => {
-    // Prevent unhandled pool error events on transient idle disconnects
-  });
+export function createPostgresHandlers(
+  cfg: PostgresProviderConfig,
+  poolOverride?: pg.Pool,
+): Record<string, ToolHandler> {
+  const pool =
+    poolOverride ??
+    new Pool({
+      connectionString: cfg.connectionString,
+      max: 4,
+      idleTimeoutMillis: 2_000,
+      connectionTimeoutMillis: 5_000,
+      allowExitOnIdle: true,
+    });
+  if (!poolOverride) {
+    pool.on('error', () => {
+      // Prevent unhandled pool error events on transient idle disconnects
+    });
+  }
 
   const configuredMaxRows = typeof cfg.maxRows === 'number' && Number.isSafeInteger(cfg.maxRows)
     ? Math.min(Math.max(cfg.maxRows, 1), MAX_SCHEMA_ROWS)
@@ -392,7 +412,7 @@ export function createPostgresHandlers(cfg: PostgresProviderConfig): Record<stri
   return {
     async postgres_query_readonly(args, ctx) {
       const viewName = String(args.view_name).trim();
-      const cursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : null;
+      const cursor = typeof args.cursor === 'string' && args.cursor.length > 0 ? args.cursor : null;
       const requestedLimit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? args.limit
         : 50;
@@ -421,14 +441,28 @@ export function createPostgresHandlers(cfg: PostgresProviderConfig): Record<stri
       const pageRows = hasMore ? rawRows.slice(0, effectiveLimit) : rawRows;
 
       const rows = pageRows.map(row => {
-        if (row.id === undefined || row.id === null || String(row.id).trim() === '') {
+        if (row.id === undefined || row.id === null) {
           throw new CommerceMcpError(
             'UPSTREAM_ERROR',
             `postgres view "${viewName}" returned a row missing a non-empty "id" column`,
             { provider: 'postgres' },
           );
         }
-        const id = String(row.id).trim().slice(0, 128);
+        const id = String(row.id);
+        if (id.length === 0) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            `postgres view "${viewName}" returned a row missing a non-empty "id" column`,
+            { provider: 'postgres' },
+          );
+        }
+        if (id.length > MAX_OPAQUE_CURSOR_LENGTH) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            `postgres view "${viewName}" returned an id exceeding maximum length of ${MAX_OPAQUE_CURSOR_LENGTH} characters`,
+            { provider: 'postgres' },
+          );
+        }
         const updatedAt = formatUpdatedAt(row.updated_at);
         return {
           id,
@@ -436,7 +470,7 @@ export function createPostgresHandlers(cfg: PostgresProviderConfig): Record<stri
         };
       });
 
-      const nextCursor = hasMore && rows.length > 0 ? rows[rows.length - 1]!.id.slice(0, 128) : undefined;
+      const nextCursor = hasMore && rows.length > 0 ? rows[rows.length - 1]!.id : undefined;
       const output = {
         rows,
         ...(nextCursor ? { next_cursor: nextCursor } : {}),

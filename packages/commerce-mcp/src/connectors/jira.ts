@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
   boundedHttpFetch,
@@ -41,7 +42,10 @@ export function createJiraHandlers(cfg: JiraProviderConfig): Record<string, Tool
   return {
     async jira_search_issues(args, ctx) {
       const projectKey = validateProjectKey(args.project_key);
-      const nextPageToken = nonEmptyStr(args.next_page_token);
+      const nextPageToken =
+        typeof args.next_page_token === 'string' && args.next_page_token.trim().length > 0
+          ? args.next_page_token
+          : undefined;
 
       const url = new URL(`${cfg.baseUrl}/rest/api/3/search/jql`);
       url.searchParams.set('jql', `project = "${projectKey}" ORDER BY updated DESC`);
@@ -86,11 +90,16 @@ export function createJiraHandlers(cfg: JiraProviderConfig): Record<string, Tool
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
 
-      const returnedNextToken =
-        nonEmptyStr(response.json.nextPageToken) ?? nonEmptyStr(response.json.next_page_token);
+      const rawNextToken =
+        typeof response.json.nextPageToken === 'string' && response.json.nextPageToken.trim().length > 0
+          ? response.json.nextPageToken
+          : typeof response.json.next_page_token === 'string' && response.json.next_page_token.trim().length > 0
+            ? response.json.next_page_token
+            : undefined;
+      const returnedNextToken = assertOpaqueCursorLength('jira', 'next_page_token', rawNextToken, response.status);
       return {
         issues,
-        ...(returnedNextToken ? { next_page_token: returnedNextToken.slice(0, 128) } : {}),
+        ...(returnedNextToken ? { next_page_token: returnedNextToken } : {}),
       };
     },
 

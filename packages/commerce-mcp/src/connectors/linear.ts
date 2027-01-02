@@ -1,5 +1,5 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
+import { assertOpaqueCursorLength, assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
 import { CommerceMcpError, type LinearProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
@@ -99,13 +99,13 @@ export function createLinearHandlers(cfg: LinearProviderConfig): Record<string, 
 
     async linear_list_triage_issues(args, ctx) {
       const teamId = String(args.team_id).trim();
-      const after = nonEmptyStr(args.after);
+      const after = typeof args.after === 'string' && args.after.trim().length > 0 ? args.after : undefined;
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
         : 25;
 
       const data = await runGraphql(
-        `query ListTriageIssues($teamId: String!, $first: Int!, $after: String) {
+        `query ListTriageIssues($teamId: ID!, $first: Int!, $after: String) {
           issues(
             first: $first
             after: $after
@@ -140,10 +140,14 @@ export function createLinearHandlers(cfg: LinearProviderConfig): Record<string, 
         .slice(0, 100);
 
       const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
-      const nextCursor = pageInfo.hasNextPage === true ? nonEmptyStr(pageInfo.endCursor) : undefined;
+      const rawNextCursor =
+        pageInfo.hasNextPage === true && typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim().length > 0
+          ? pageInfo.endCursor
+          : undefined;
+      const nextCursor = assertOpaqueCursorLength('linear', 'next_cursor', rawNextCursor);
       return {
         issues,
-        ...(nextCursor ? { next_cursor: nextCursor.slice(0, 128) } : {}),
+        ...(nextCursor ? { next_cursor: nextCursor } : {}),
       };
     },
   };

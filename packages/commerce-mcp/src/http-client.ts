@@ -443,6 +443,25 @@ export function encodeSafePathSegment(
   return encodeURIComponent(raw);
 }
 
+export const MAX_OPAQUE_CURSOR_LENGTH = 4096;
+
+export function assertOpaqueCursorLength(
+  provider: ProviderName,
+  fieldName: string,
+  token: string | undefined,
+  status?: number,
+): string | undefined {
+  if (token === undefined) return undefined;
+  if (token.length > MAX_OPAQUE_CURSOR_LENGTH) {
+    throw new CommerceMcpError(
+      'UPSTREAM_ERROR',
+      `${provider} ${fieldName} exceeded maximum length of ${MAX_OPAQUE_CURSOR_LENGTH} characters`,
+      { provider, ...(status !== undefined ? { status } : {}) },
+    );
+  }
+  return token;
+}
+
 export function assertUrlWithinBase(provider: ProviderName, baseUrl: string, resolvedUrl: URL): void {
   const base = new URL(baseUrl);
   if (resolvedUrl.origin !== base.origin) {

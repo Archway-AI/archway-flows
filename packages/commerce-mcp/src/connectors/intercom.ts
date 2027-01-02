@@ -59,6 +59,15 @@ export function createIntercomHandlers(cfg: IntercomProviderConfig): Record<stri
     },
 
     async intercom_reply_conversation(args, ctx) {
+      const adminId = nonEmptyStr(cfg.adminId);
+      if (!adminId) {
+        throw new CommerceMcpError(
+          'PROVIDER_UNCONFIGURED',
+          'INTERCOM_ADMIN_ID is required for intercom_reply_conversation',
+          { provider: 'intercom', status: 503 },
+        );
+      }
+
       const rawId = String(args.conversation_id).trim();
       const encodedId = encodeSafePathSegment('intercom', 'conversation_id', rawId);
       const body = String(args.body);
@@ -79,7 +88,7 @@ export function createIntercomHandlers(cfg: IntercomProviderConfig): Record<stri
         message_type: messageType,
         type: 'admin',
         body,
-        ...(cfg.adminId ? { admin_id: cfg.adminId } : {}),
+        admin_id: adminId,
       };
 
       const response = await boundedHttpFetch(

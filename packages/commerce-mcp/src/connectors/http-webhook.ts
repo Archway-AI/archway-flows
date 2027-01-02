@@ -3,6 +3,7 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
   boundedHttpFetch,
@@ -10,6 +11,8 @@ import {
 } from '../http-client.js';
 import { CommerceMcpError, type HttpWebhookProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
+
+const MAX_HTTP_WEBHOOK_FEED_ITEMS = 100;
 
 const BLOCKED_EXACT_HOSTNAMES = new Set([
   '',
@@ -313,7 +316,7 @@ export function createHttpWebhookHandlers(cfg: HttpWebhookProviderConfig): Recor
   return {
     async http_webhook_fetch_feed(args, ctx) {
       const feedId = String(args.feed_id).trim();
-      const cursor = nonEmptyStr(args.cursor);
+      const cursor = typeof args.cursor === 'string' && args.cursor.trim().length > 0 ? args.cursor : undefined;
 
       const rawTarget = resolveTargetUrl('feed', feedId, cfg.feeds, cfg.feedBaseUrl);
       const targetUrl = await assertSafeOutboundWebhookUrl(rawTarget, {
@@ -343,34 +346,72 @@ export function createHttpWebhookHandlers(cfg: HttpWebhookProviderConfig): Recor
         });
       }
 
-      const rawItems = Array.isArray(response.json)
-        ? response.json
-        : Array.isArray(response.json.items)
-          ? response.json.items
-          : Array.isArray(response.json.data)
-            ? response.json.data
-            : [];
+      let rawItems: unknown[];
+      if (Array.isArray(response.json)) {
+        rawItems = response.json;
+      } else if (Array.isArray(response.json.items)) {
+        rawItems = response.json.items;
+      } else if (Array.isArray(response.json.data)) {
+        rawItems = response.json.data;
+      } else {
+        throw new CommerceMcpError(
+          'UPSTREAM_ERROR',
+          'http_webhook feed response must be a JSON array or an object containing an items or data array',
+          { provider: 'http_webhook', status: response.status },
+        );
+      }
 
-      const items = rawItems
-        .filter(isObject)
-        .map(entry => {
-          const id = nonEmptyStr(entry.id) ?? (typeof entry.id === 'number' ? String(entry.id) : undefined);
-          if (!id) return null;
-          const summary = nonEmptyStr(entry.summary) ?? nonEmptyStr(entry.title) ?? nonEmptyStr(entry.description);
-          return {
-            id: id.slice(0, 128),
-            ...(summary ? { summary: summary.slice(0, 512) } : {}),
-          };
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null)
-        .slice(0, 100);
+      if (rawItems.length > MAX_HTTP_WEBHOOK_FEED_ITEMS) {
+        throw new CommerceMcpError(
+          'RESPONSE_TOO_LARGE',
+          `http_webhook feed returned ${rawItems.length} items, exceeding maximum page size of ${MAX_HTTP_WEBHOOK_FEED_ITEMS}`,
+          { provider: 'http_webhook', status: response.status },
+        );
+      }
 
-      const nextCursor = isObject(response.json)
-        ? (nonEmptyStr(response.json.next_cursor) ?? nonEmptyStr(response.json.nextCursor))
+      const items = rawItems.map((entry, idx) => {
+        if (!isObject(entry)) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            `http_webhook feed item at index ${idx} must be a JSON object`,
+            { provider: 'http_webhook', status: response.status },
+          );
+        }
+        const id =
+          nonEmptyStr(entry.id) ??
+          (typeof entry.id === 'number' && Number.isFinite(entry.id) ? String(entry.id) : undefined);
+        if (!id) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            `http_webhook feed item at index ${idx} is missing a non-empty id`,
+            { provider: 'http_webhook', status: response.status },
+          );
+        }
+        if (id.length > 128) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            `http_webhook feed item at index ${idx} has an id exceeding 128 characters`,
+            { provider: 'http_webhook', status: response.status },
+          );
+        }
+        const summary = nonEmptyStr(entry.summary) ?? nonEmptyStr(entry.title) ?? nonEmptyStr(entry.description);
+        return {
+          id,
+          ...(summary ? { summary: summary.slice(0, 512) } : {}),
+        };
+      });
+
+      const rawNextCursor = isObject(response.json)
+        ? (typeof response.json.next_cursor === 'string' && response.json.next_cursor.trim().length > 0
+            ? response.json.next_cursor
+            : typeof response.json.nextCursor === 'string' && response.json.nextCursor.trim().length > 0
+              ? response.json.nextCursor
+              : undefined)
         : undefined;
+      const nextCursor = assertOpaqueCursorLength('http_webhook', 'next_cursor', rawNextCursor, response.status);
       return {
         items,
-        ...(nextCursor ? { next_cursor: nextCursor.slice(0, 128) } : {}),
+        ...(nextCursor ? { next_cursor: nextCursor } : {}),
       };
     },
 

@@ -625,21 +625,23 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
   const httpWebhookAllowedHosts = parseCommaList(resolvedEnv.HTTP_WEBHOOK_ALLOWED_HOSTS)?.map(h =>
     h.toLowerCase().replace(/\.$/, ''),
   );
-  const http_webhook =
-    httpWebhookSigningSecret ||
-    httpWebhookFeeds ||
-    httpWebhookDestinations ||
-    httpWebhookFeedBaseUrl ||
-    httpWebhookDestBaseUrl
-      ? {
-          ...(httpWebhookSigningSecret ? { signingSecret: httpWebhookSigningSecret } : {}),
-          ...(httpWebhookFeeds ? { feeds: httpWebhookFeeds } : {}),
-          ...(httpWebhookDestinations ? { destinations: httpWebhookDestinations } : {}),
-          ...(httpWebhookFeedBaseUrl ? { feedBaseUrl: httpWebhookFeedBaseUrl.replace(/\/+$/, '') } : {}),
-          ...(httpWebhookDestBaseUrl ? { destinationBaseUrl: httpWebhookDestBaseUrl.replace(/\/+$/, '') } : {}),
-          ...(httpWebhookAllowedHosts ? { allowedHosts: httpWebhookAllowedHosts } : {}),
-        }
-      : undefined;
+  const hasHttpWebhookFeeds = Boolean(
+    (httpWebhookFeeds && Object.keys(httpWebhookFeeds).length > 0) || httpWebhookFeedBaseUrl,
+  );
+  const hasHttpWebhookPostSigned = Boolean(
+    httpWebhookSigningSecret &&
+    ((httpWebhookDestinations && Object.keys(httpWebhookDestinations).length > 0) || httpWebhookDestBaseUrl),
+  );
+  const http_webhook = hasHttpWebhookFeeds || hasHttpWebhookPostSigned
+    ? {
+        ...(httpWebhookSigningSecret ? { signingSecret: httpWebhookSigningSecret } : {}),
+        ...(httpWebhookFeeds ? { feeds: httpWebhookFeeds } : {}),
+        ...(httpWebhookDestinations ? { destinations: httpWebhookDestinations } : {}),
+        ...(httpWebhookFeedBaseUrl ? { feedBaseUrl: httpWebhookFeedBaseUrl.replace(/\/+$/, '') } : {}),
+        ...(httpWebhookDestBaseUrl ? { destinationBaseUrl: httpWebhookDestBaseUrl.replace(/\/+$/, '') } : {}),
+        ...(httpWebhookAllowedHosts ? { allowedHosts: httpWebhookAllowedHosts } : {}),
+      }
+    : undefined;
 
   const providers: ProviderConfigs = {
     ...(shopify ? { shopify } : {}),
