@@ -4684,11 +4684,13 @@ test('diffFlowDefinitions flags skipped-to-live external write activation and ma
   );
 });
 
-test('diffFlowDefinitions propagates skipped runMode through edge-defined for_each loops across top-level, nested, subflow, and inline loop scopes without crossing after_loop', () => {
+test('diffFlowDefinitions tracks executable reachability through edge-defined for_each loops and continuation ports across top-level, nested, subflow, and inline loop scopes', () => {
   const makeEdgeLoopFlow = ({
     eachExtra = {},
     sendExtra = {},
     afterExtra = {},
+    doneExtra = {},
+    outExtra = {},
     nodesOrder = 'loop-first',
     multiHop = false,
     backEdge = false,
@@ -4722,10 +4724,32 @@ test('diffFlowDefinitions propagates skipped runMode through edge-defined for_ea
       idempotencyKey: { $expr: 'trigger.id' },
       ...afterExtra,
     };
+    const doneNode = {
+      id: 'done_write',
+      type: 'http_request',
+      method: 'POST',
+      url: 'https://payments.example/v1/done',
+      body: { finished: true },
+      idempotencyKey: { $expr: 'trigger.id' },
+      ...doneExtra,
+    };
+    const outNode = {
+      id: 'out_write',
+      type: 'http_request',
+      method: 'POST',
+      url: 'https://payments.example/v1/always',
+      body: { always: true },
+      idempotencyKey: { $expr: 'trigger.id' },
+      ...outExtra,
+    };
 
     const nodes = multiHop
-      ? (nodesOrder === 'send-first' ? [sendNode, transformNode, afterNode, eachNode] : [eachNode, transformNode, sendNode, afterNode])
-      : (nodesOrder === 'send-first' ? [sendNode, afterNode, eachNode] : [eachNode, sendNode, afterNode]);
+      ? (nodesOrder === 'send-first'
+        ? [sendNode, transformNode, afterNode, doneNode, outNode, eachNode]
+        : [eachNode, transformNode, sendNode, afterNode, doneNode, outNode])
+      : (nodesOrder === 'send-first'
+        ? [sendNode, afterNode, doneNode, outNode, eachNode]
+        : [eachNode, sendNode, afterNode, doneNode, outNode]);
 
     const edges = [
       { from: 'start', port: 'out', to: 'each' },
@@ -4737,6 +4761,8 @@ test('diffFlowDefinitions propagates skipped runMode through edge-defined for_ea
         : [{ from: 'each', port: 'item', to: 'send' }]),
       ...(backEdge ? [{ from: 'send', port: 'out', to: 'each' }] : []),
       { from: 'each', port: 'after_loop', to: 'after_write' },
+      { from: 'each', port: 'done', to: 'done_write' },
+      { from: 'each', port: 'out', to: 'out_write' },
     ];
 
     return {
@@ -4750,23 +4776,26 @@ test('diffFlowDefinitions propagates skipped runMode through edge-defined for_ea
     };
   };
 
-  // 1. Astra v21 counterexample (V21-P1-02): edge-defined for_each draft -> live activates item HTTP POST, not after_loop
+  // 1. Draft/skipped for_each emits "out" ONLY at runtime, never "item", "after_loop", or "done".
+  // Flipping draft/dry_run/shadow -> live activates item, after_loop, and done writes, while out stays active in both.
   for (const skippedMode of ['draft', 'dry_run', 'shadow']) {
     const activated = diffFlowDefinitions(
       makeEdgeLoopFlow({ eachExtra: { runMode: skippedMode } }),
       makeEdgeLoopFlow({ eachExtra: {} }),
     );
     assert.equal(activated.summary.hasRiskFlags, true, `expected risk flag for ${skippedMode}`);
-    assert.ok(
-      activated.riskFlags.some(
-        f => f.kind === 'external_write_activated' && f.target === 'send' && f.message.includes(`from ${skippedMode} to live`),
-      ),
-      `expected external_write_activated on send for ${skippedMode}: ${JSON.stringify(activated.riskFlags)}`,
-    );
+    for (const target of ['send', 'after_write', 'done_write']) {
+      assert.ok(
+        activated.riskFlags.some(
+          f => f.kind === 'external_write_activated' && f.target === target,
+        ),
+        `expected external_write_activated on ${target} for ${skippedMode}: ${JSON.stringify(activated.riskFlags)}`,
+      );
+    }
     assert.equal(
-      activated.riskFlags.some(f => f.target === 'after_write'),
+      activated.riskFlags.some(f => f.target === 'out_write'),
       false,
-      `after_loop node must not be treated as loop body for ${skippedMode}`,
+      `out port node executes in both ${skippedMode} and live and must not be flagged`,
     );
   }
 
@@ -4779,12 +4808,18 @@ test('diffFlowDefinitions propagates skipped runMode through edge-defined for_ea
   assert.ok(
     multiHopActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'send'),
   );
+  assert.ok(
+    multiHopActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_write'),
+  );
+  assert.ok(
+    multiHopActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'done_write'),
+  );
   assert.equal(
-    multiHopActivated.riskFlags.some(f => f.target === 'after_write'),
+    multiHopActivated.riskFlags.some(f => f.target === 'out_write'),
     false,
   );
 
-  // 3. Nested edge-defined loops (outer --item--> inner --item--> send, inner --after_loop--> after_inner, outer --after_loop--> after_outer)
+  // 3. Nested edge-defined loops with after_loop and out continuation ports
   const makeNestedEdgeLoops = ({ outerMode, innerMode } = {}) => ({
     schema: 'archway.flows.definition.v1',
     slug: 'nested-edge-loops',
@@ -4794,7 +4829,9 @@ test('diffFlowDefinitions propagates skipped runMode through edge-defined for_ea
     nodes: [
       { id: 'send', type: 'http_request', method: 'POST', url: 'https://erp.example/item', idempotencyKey: { $expr: 'loop.item.id' } },
       { id: 'after_inner', type: 'http_request', method: 'POST', url: 'https://erp.example/group', idempotencyKey: { $expr: 'trigger.id' } },
+      { id: 'after_inner_out', type: 'http_request', method: 'POST', url: 'https://erp.example/group-out', idempotencyKey: { $expr: 'trigger.id' } },
       { id: 'after_outer', type: 'http_request', method: 'POST', url: 'https://erp.example/all', idempotencyKey: { $expr: 'trigger.id' } },
+      { id: 'after_outer_out', type: 'http_request', method: 'POST', url: 'https://erp.example/all-out', idempotencyKey: { $expr: 'trigger.id' } },
       { id: 'inner', type: 'for_each', items: { $expr: 'loop.item.lines' }, ...(innerMode ? { runMode: innerMode } : {}) },
       { id: 'outer', type: 'for_each', items: { $expr: 'trigger.orders' }, ...(outerMode ? { runMode: outerMode } : {}) },
     ],
@@ -4803,35 +4840,45 @@ test('diffFlowDefinitions propagates skipped runMode through edge-defined for_ea
       { from: 'outer', port: 'item', to: 'inner' },
       { from: 'inner', port: 'item', to: 'send' },
       { from: 'inner', port: 'after_loop', to: 'after_inner' },
+      { from: 'inner', port: 'out', to: 'after_inner_out' },
       { from: 'outer', port: 'after_loop', to: 'after_outer' },
+      { from: 'outer', port: 'out', to: 'after_outer_out' },
     ],
   });
 
-  // Activating outer activates both send and after_inner (both inside outer's body), but NOT after_outer
+  // Activating outer activates send, after_inner, after_inner_out, and after_outer, but NOT after_outer_out (always active via out)
   const outerActivated = diffFlowDefinitions(
     makeNestedEdgeLoops({ outerMode: 'draft' }),
     makeNestedEdgeLoops({}),
   );
   assert.ok(outerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'send'));
   assert.ok(outerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_inner'));
-  assert.equal(outerActivated.riskFlags.some(f => f.target === 'after_outer'), false);
+  assert.ok(outerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_inner_out'));
+  assert.ok(outerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_outer'));
+  assert.equal(outerActivated.riskFlags.some(f => f.target === 'after_outer_out'), false);
 
-  // Activating inner (while outer is live) activates ONLY send, NOT after_inner or after_outer
+  // Activating inner (while outer is live) activates send and after_inner, NOT after_inner_out, after_outer, or after_outer_out
   const innerActivated = diffFlowDefinitions(
     makeNestedEdgeLoops({ innerMode: 'draft' }),
     makeNestedEdgeLoops({}),
   );
   assert.ok(innerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'send'));
-  assert.equal(innerActivated.riskFlags.some(f => f.target === 'after_inner'), false);
+  assert.ok(innerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_inner'));
+  assert.equal(innerActivated.riskFlags.some(f => f.target === 'after_inner_out'), false);
   assert.equal(innerActivated.riskFlags.some(f => f.target === 'after_outer'), false);
+  assert.equal(innerActivated.riskFlags.some(f => f.target === 'after_outer_out'), false);
 
-  // Activating outer while inner remains dry_run does NOT activate send (still skipped by inner), but DOES activate after_inner
+  // Activating outer while inner remains dry_run does NOT activate send or after_inner (both gated by inner),
+  // DOES activate after_inner_out (reachable via inner.out once outer enters inner) and after_outer (outer.after_loop)
   const outerUnpausedInnerStillSkipped = diffFlowDefinitions(
     makeNestedEdgeLoops({ outerMode: 'draft', innerMode: 'dry_run' }),
     makeNestedEdgeLoops({ innerMode: 'dry_run' }),
   );
   assert.equal(outerUnpausedInnerStillSkipped.riskFlags.some(f => f.target === 'send'), false);
-  assert.ok(outerUnpausedInnerStillSkipped.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_inner'));
+  assert.equal(outerUnpausedInnerStillSkipped.riskFlags.some(f => f.target === 'after_inner'), false);
+  assert.ok(outerUnpausedInnerStillSkipped.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_inner_out'));
+  assert.ok(outerUnpausedInnerStillSkipped.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_outer'));
+  assert.equal(outerUnpausedInnerStillSkipped.riskFlags.some(f => f.target === 'after_outer_out'), false);
 
   // 4. Edge-defined for_each inside an embedded subflow and inside an inline for_each graph body, plus edge-defined for_each targeting an embedded subflow
   const makeScopedEdgeLoops = ({ subLoopDraft = false, inlineLoopDraft = false, topLoopDraft = false } = {}) => ({
@@ -4909,6 +4956,210 @@ test('diffFlowDefinitions propagates skipped runMode through edge-defined for_ea
   assert.ok(scopedActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'run_child > subflow > sub_send'));
   assert.ok(scopedActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'inline_outer > for_each > inline_send'));
   assert.ok(scopedActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'loop_subflow > subflow > job_send'));
+});
+
+test('diffFlowDefinitions matches strict runtime reachability for for_each after_loop/done/out continuation ports and multi-port draft gates (V22-P1-04)', async () => {
+  const triggerPayload = { id: 'evt_v22_1', items: [{ id: 'item_1' }] };
+
+  const makeContinuationFlow = (port, draft, useInlineBody = false) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: `v22-foreach-${port.replace(/_/g, '-')}`,
+    title: `V22 ForEach ${port}`,
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'each',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        ...(draft ? { runMode: 'draft' } : {}),
+        ...(useInlineBody ? { body: [{ id: 'item_noop', type: 'noop' }] } : {}),
+      },
+      ...(useInlineBody ? [] : [{ id: 'item_noop', type: 'noop' }]),
+      {
+        id: 'post_continuation',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/finalize',
+        body: { eventId: { $expr: 'trigger.id' } },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'each' },
+      ...(useInlineBody ? [] : [{ from: 'each', port: 'item', to: 'item_noop' }]),
+      { from: 'each', port, to: 'post_continuation' },
+    ],
+  });
+
+  // Verify all 3 Astra v22 rows against strict simulator execution for both edge-defined and inline-body for_each
+  for (const useInlineBody of [false, true]) {
+    for (const [port, shouldActivate] of [['after_loop', true], ['done', true], ['out', false]]) {
+      const before = makeContinuationFlow(port, true, useInlineBody);
+      const after = makeContinuationFlow(port, false, useInlineBody);
+
+      const simBefore = await simulateFlowDryRun(before, { strictKernelExpr: true, triggerPayload });
+      const simAfter = await simulateFlowDryRun(after, { strictKernelExpr: true, triggerPayload });
+      assert.equal(simBefore.ok, true, `before strict sim failed for ${port} (inline=${useInlineBody}): ${simBefore.error}`);
+      assert.equal(simAfter.ok, true, `after strict sim failed for ${port} (inline=${useInlineBody}): ${simAfter.error}`);
+
+      const ranBefore = simBefore.steps.some(s => s.nodeId === 'post_continuation');
+      const ranAfter = simAfter.steps.some(s => s.nodeId === 'post_continuation');
+      assert.equal(ranBefore, !shouldActivate, `before runtime mismatch on port=${port} (inline=${useInlineBody})`);
+      assert.equal(ranAfter, true, `after runtime mismatch on port=${port} (inline=${useInlineBody})`);
+
+      const diff = diffFlowDefinitions(before, after);
+      assert.equal(diff.summary.hasRiskFlags, shouldActivate, `diff hasRiskFlags mismatch on port=${port} (inline=${useInlineBody})`);
+      assert.equal(
+        diff.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'post_continuation'),
+        shouldActivate,
+        `expected external_write_activated=${shouldActivate} on port=${port} (inline=${useInlineBody}): ${JSON.stringify(diff.riskFlags)}`,
+      );
+      if (!shouldActivate) {
+        assert.equal(diff.riskFlags.length, 0);
+      }
+    }
+  }
+
+  // Multi-hop continuation chain + continuation into an embedded subflow
+  const makeMultiHopAfterLoop = (draft) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'v22-multihop-after-loop',
+    title: 'V22 Multi-Hop After Loop',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'each', type: 'for_each', items: { $expr: 'trigger.items' }, body: [{ id: 'noop_item', type: 'noop' }], ...(draft ? { runMode: 'draft' } : {}) },
+      { id: 'prepare', type: 'transform', output: { ok: true } },
+      {
+        id: 'post_after',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/after',
+        body: { ok: true },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+      {
+        id: 'run_child',
+        type: 'subflow',
+        flowSlug: 'after-loop-child',
+        flowVersionId: 'ver_1',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'after-loop-child',
+          title: 'After Loop Child',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'child_start', type: 'subflow' },
+          nodes: [
+            {
+              id: 'child_post',
+              type: 'http_request',
+              method: 'POST',
+              url: 'https://erp.example/after-child',
+              body: { ok: true },
+              idempotencyKey: { $expr: 'trigger.id' },
+            },
+          ],
+          edges: [{ from: 'child_start', port: 'out', to: 'child_post' }],
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'each' },
+      { from: 'each', port: 'after_loop', to: 'prepare' },
+      { from: 'prepare', port: 'out', to: 'post_after' },
+      { from: 'post_after', port: 'out', to: 'run_child' },
+    ],
+  });
+  const multiHopAfterDiff = diffFlowDefinitions(makeMultiHopAfterLoop(true), makeMultiHopAfterLoop(false));
+  assert.ok(multiHopAfterDiff.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'post_after'));
+  assert.ok(multiHopAfterDiff.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'run_child > subflow > child_post'));
+
+  // Other multi-port draft gates (approval, hold_until) emit "out" only when draft, while branch is never skipped by draft
+  const makeGateFlow = (gateNode, port, draft) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: `v22-gate-${gateNode.type.replace(/_/g, '-')}`,
+    title: `V22 Gate ${gateNode.type}`,
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { ...gateNode, ...(draft ? { runMode: 'draft' } : {}) },
+      {
+        id: 'downstream_write',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/gated',
+        body: { ok: true },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: gateNode.id },
+      { from: gateNode.id, port, to: 'downstream_write' },
+    ],
+  });
+
+  // approval (draft -> live) activates downstream write on approved port
+  const approvalBefore = makeGateFlow({ id: 'gate', type: 'approval', action: 'payments.charge' }, 'approved', true);
+  const approvalAfter = makeGateFlow({ id: 'gate', type: 'approval', action: 'payments.charge' }, 'approved', false);
+  const simApprovalBefore = await simulateFlowDryRun(approvalBefore, { strictKernelExpr: true, triggerPayload });
+  const simApprovalAfter = await simulateFlowDryRun(approvalAfter, { strictKernelExpr: true, triggerPayload });
+  assert.equal(simApprovalBefore.ok, true);
+  assert.equal(simApprovalAfter.ok, true);
+  assert.equal(simApprovalBefore.steps.some(s => s.nodeId === 'downstream_write'), false);
+  assert.equal(simApprovalAfter.steps.some(s => s.nodeId === 'downstream_write'), true);
+  const approvalDiff = diffFlowDefinitions(approvalBefore, approvalAfter);
+  assert.ok(approvalDiff.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'downstream_write'));
+
+  // hold_until (draft -> live) activates downstream write on matched port
+  const holdBefore = makeGateFlow({ id: 'wait_ev', type: 'hold_until', eventName: 'order.settled', timeoutSec: 60 }, 'matched', true);
+  const holdAfter = makeGateFlow({ id: 'wait_ev', type: 'hold_until', eventName: 'order.settled', timeoutSec: 60 }, 'matched', false);
+  const simHoldBefore = await simulateFlowDryRun(holdBefore, { strictKernelExpr: true, triggerPayload });
+  const simHoldAfter = await simulateFlowDryRun(holdAfter, { strictKernelExpr: true, triggerPayload });
+  assert.equal(simHoldBefore.ok, true);
+  assert.equal(simHoldAfter.ok, true);
+  assert.equal(simHoldBefore.steps.some(s => s.nodeId === 'downstream_write'), false);
+  assert.equal(simHoldAfter.steps.some(s => s.nodeId === 'downstream_write'), true);
+  const holdDiff = diffFlowDefinitions(holdBefore, holdAfter);
+  assert.ok(holdDiff.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'downstream_write'));
+
+  // branch is unskippable control-flow (draft still evaluates condition & routes true/false) -> 0 false risk flags
+  const branchBefore = makeGateFlow({ id: 'cond', type: 'branch', condition: { $expr: 'true' } }, 'true', true);
+  const branchAfter = makeGateFlow({ id: 'cond', type: 'branch', condition: { $expr: 'true' } }, 'true', false);
+  const simBranchBefore = await simulateFlowDryRun(branchBefore, { strictKernelExpr: true, triggerPayload });
+  const simBranchAfter = await simulateFlowDryRun(branchAfter, { strictKernelExpr: true, triggerPayload });
+  assert.equal(simBranchBefore.ok, true);
+  assert.equal(simBranchAfter.ok, true);
+  assert.equal(simBranchBefore.steps.some(s => s.nodeId === 'downstream_write'), true);
+  assert.equal(simBranchAfter.steps.some(s => s.nodeId === 'downstream_write'), true);
+  const branchDiff = diffFlowDefinitions(branchBefore, branchAfter);
+  assert.equal(branchDiff.summary.hasRiskFlags, false);
+  assert.equal(branchDiff.riskFlags.length, 0);
+
+  // Rewiring an unreachable live write into the executable graph activates it
+  const unwiredBefore = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v22-rewire-activation',
+    title: 'V22 Rewire Activation',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'noop_step', type: 'noop' },
+      {
+        id: 'orphan_write',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/orphan',
+        body: { ok: true },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'noop_step' }],
+  };
+  const wiredAfter = structuredClone(unwiredBefore);
+  wiredAfter.edges.push({ from: 'noop_step', port: 'out', to: 'orphan_write' });
+  const rewireDiff = diffFlowDefinitions(unwiredBefore, wiredAfter);
+  assert.ok(rewireDiff.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'orphan_write'));
 });
 
 test('diffFlowDefinitions compares manual confirmation, requireApproval, approval, warrantRef, and warrants independently', () => {

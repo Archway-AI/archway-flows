@@ -141,10 +141,20 @@ const ON_ERROR_STRICTNESS: Readonly<Record<EffectiveOnErrorStrategy, number>> = 
 interface CollectedFlowGraph {
   readonly nodes: Map<string, Record<string, unknown>>;
   readonly effectiveRunModes: Map<string, FlowEffectiveRunMode>;
+  readonly reachableNodeIds: ReadonlySet<string>;
   readonly triggers: Map<string, Record<string, unknown>>;
   readonly tenants: Map<string, Record<string, unknown>>;
   readonly errorRouteTargets: Map<string, Set<string>>;
 }
+
+interface MutableCollectedFlowGraph extends CollectedFlowGraph {
+  readonly reachableNodeIds: Set<string>;
+}
+
+type ScopeEntry =
+  | { readonly kind: 'definition'; readonly triggerId: string | null }
+  | { readonly kind: 'inline_sequence' }
+  | { readonly kind: 'inline_graph'; readonly loopNodeId: string; readonly explicitEntry: string | null };
 
 interface ExtractedSchemaPin {
   readonly scope: string;
@@ -360,127 +370,194 @@ function hasInlineForEachBody(node: Record<string, unknown>): boolean {
   return Array.isArray(node.body) || (isPlainRecord(node.body) && Array.isArray(node.body.nodes));
 }
 
-function collectEdgeDefinedLoopMembers(
-  scopeNodes: ReadonlyMap<string, Record<string, unknown>>,
-  rawEdges: unknown,
-): Map<string, Set<string>> {
-  const membersByLoop = new Map<string, Set<string>>();
-  if (!Array.isArray(rawEdges) || scopeNodes.size === 0) return membersByLoop;
-
-  const outgoing = new Map<string, string[]>();
-  const itemTargets = new Map<string, string[]>();
-  for (const entry of rawEdges) {
-    if (
-      !isPlainRecord(entry) ||
-      typeof entry.from !== 'string' ||
-      typeof entry.to !== 'string' ||
-      typeof entry.port !== 'string'
-    ) {
-      continue;
-    }
-    if (!scopeNodes.has(entry.from) || !scopeNodes.has(entry.to)) continue;
-    let next = outgoing.get(entry.from);
-    if (!next) {
-      next = [];
-      outgoing.set(entry.from, next);
-    }
-    next.push(entry.to);
-    if (entry.port === 'item') {
-      let targets = itemTargets.get(entry.from);
-      if (!targets) {
-        targets = [];
-        itemTargets.set(entry.from, targets);
-      }
-      targets.push(entry.to);
-    }
-  }
-
-  for (const [loopId, loopNode] of scopeNodes) {
-    if (loopNode.type !== 'for_each' || hasInlineForEachBody(loopNode)) continue;
-    const starts = itemTargets.get(loopId);
-    if (!starts || starts.length === 0) continue;
-
-    const members = new Set<string>();
-    const visited = new Set<string>([loopId]);
-    const stack = [...starts];
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      if (visited.has(current)) continue;
-      visited.add(current);
-      members.add(current);
-      const next = outgoing.get(current);
-      if (next) {
-        for (const target of next) {
-          if (!visited.has(target)) {
-            stack.push(target);
-          }
-        }
-      }
-    }
-    if (members.size > 0) {
-      membersByLoop.set(loopId, members);
-    }
-  }
-
-  return membersByLoop;
+function isUnskippableControlFlowNode(node: Record<string, unknown>): boolean {
+  return node.type === 'branch' || node.type === 'switch' || node.type === 'parallel';
 }
 
-function computeEdgeDefinedLoopSkippedModes(
-  scopeNodes: ReadonlyMap<string, Record<string, unknown>>,
-  rawEdges: unknown,
-): Map<string, SkippedRunMode> {
-  const membersByLoop = collectEdgeDefinedLoopMembers(scopeNodes, rawEdges);
-  const skippedLoops: Array<{
-    readonly loopId: string;
-    readonly mode: SkippedRunMode;
-    readonly members: ReadonlySet<string>;
-  }> = [];
+function isEffectivelySkippedNode(
+  node: Record<string, unknown>,
+  ownMode: FlowEffectiveRunMode,
+): boolean {
+  return isSkippedRunMode(ownMode) && !isUnskippableControlFlowNode(node);
+}
 
-  for (const [loopId, members] of membersByLoop) {
-    const loopNode = scopeNodes.get(loopId);
-    if (!loopNode) continue;
-    const ownMode = normalizeRunMode(loopNode);
-    if (isSkippedRunMode(ownMode)) {
-      skippedLoops.push({ loopId, mode: ownMode, members });
-    }
+function isDeclaredSwitchCasePort(node: Record<string, unknown>, port: string): boolean {
+  if (!Array.isArray(node.cases)) return true;
+  for (const entry of node.cases) {
+    if (typeof entry === 'string' && entry === port) return true;
+    if (isPlainRecord(entry) && (entry.port === port || entry.name === port)) return true;
+  }
+  return false;
+}
+
+function canTraverseOutgoingPort(
+  node: Record<string, unknown>,
+  ownMode: FlowEffectiveRunMode,
+  port: string,
+): boolean {
+  // Skipped non-control-flow nodes short-circuit and emit Output::out ("out") only
+  // (crates/flows-worker/src/workflow/run_mode.rs, packages/config/src/simulator.ts).
+  if (isEffectivelySkippedNode(node, ownMode)) {
+    return port === 'out';
   }
 
-  skippedLoops.sort((a, b) => (b.members.size - a.members.size) || compareLex(a.loopId, b.loopId));
+  const onError = extractEffectiveOnErrorStrategy(node).effective;
+  if (port === 'error') {
+    return onError === 'route';
+  }
 
-  const inheritedByNode = new Map<string, SkippedRunMode>();
-  for (const { mode, members } of skippedLoops) {
-    for (const memberId of members) {
-      if (!inheritedByNode.has(memberId)) {
-        inheritedByNode.set(memberId, mode);
+  const type = typeof node.type === 'string' ? node.type : '';
+  switch (type) {
+    case 'for_each':
+      // Live for_each finishes on after_loop, which activates after_loop, done, and out.
+      // Edge-defined loops (without an inline body) also execute their loop body via item/body.
+      return (
+        port === 'after_loop' ||
+        port === 'done' ||
+        port === 'out' ||
+        (!hasInlineForEachBody(node) && (port === 'item' || port === 'body'))
+      );
+    case 'branch':
+      return port === 'true' || port === 'false' || (onError === 'continue' && port === 'out');
+    case 'switch':
+      return port === 'default' || (onError === 'continue' && port === 'out') || isDeclaredSwitchCasePort(node, port);
+    case 'approval':
+      return (
+        port === 'approved' ||
+        port === 'rejected' ||
+        port === 'expired' ||
+        (onError === 'continue' && port === 'out')
+      );
+    case 'hold_until':
+      return port === 'matched' || port === 'timeout' || (onError === 'continue' && port === 'out');
+    case 'stop_and_error':
+      return onError === 'continue' && port === 'out';
+    case 'parallel':
+      return true;
+    default:
+      return port === 'out';
+  }
+}
+
+function computeScopeReachableNodeIds(
+  scopeNodes: ReadonlyMap<string, Record<string, unknown>>,
+  orderedNodeIds: readonly string[],
+  rawEdges: unknown,
+  entry: ScopeEntry,
+): Set<string> {
+  const reachable = new Set<string>();
+  if (scopeNodes.size === 0) return reachable;
+
+  const outgoing = new Map<string, Array<{ readonly port: string; readonly to: string }>>();
+  const addEdge = (from: string, port: string, to: string): void => {
+    let list = outgoing.get(from);
+    if (!list) {
+      list = [];
+      outgoing.set(from, list);
+    }
+    list.push({ port, to });
+  };
+
+  const roots: string[] = [];
+  const addRoot = (id: string): void => {
+    if (scopeNodes.has(id) && !reachable.has(id)) {
+      reachable.add(id);
+      roots.push(id);
+    }
+  };
+
+  if (entry.kind === 'inline_sequence' || (entry.kind === 'inline_graph' && !Array.isArray(rawEdges))) {
+    for (let i = 1; i < orderedNodeIds.length; i++) {
+      addEdge(orderedNodeIds[i - 1]!, 'out', orderedNodeIds[i]!);
+    }
+    if (entry.kind === 'inline_graph' && entry.explicitEntry !== null) {
+      addRoot(entry.explicitEntry);
+    } else if (orderedNodeIds.length > 0) {
+      addRoot(orderedNodeIds[0]!);
+    }
+  } else if (entry.kind === 'definition' && (!Array.isArray(rawEdges) || entry.triggerId === null)) {
+    for (const id of scopeNodes.keys()) {
+      reachable.add(id);
+    }
+    return reachable;
+  } else if (Array.isArray(rawEdges)) {
+    const explicitInlineEntryTargets: string[] = [];
+    for (const raw of rawEdges) {
+      if (!isPlainRecord(raw) || typeof raw.from !== 'string' || typeof raw.to !== 'string') continue;
+      if (raw.port !== undefined && typeof raw.port !== 'string') continue;
+      const port = raw.port ?? 'out';
+      if (!scopeNodes.has(raw.to)) continue;
+      if (entry.kind === 'definition' && raw.from === entry.triggerId) {
+        if (port === 'out') addRoot(raw.to);
+        continue;
+      }
+      if (entry.kind === 'inline_graph' && raw.from === entry.loopNodeId) {
+        if (port === 'item' || port === 'out' || port === 'body') {
+          explicitInlineEntryTargets.push(raw.to);
+        }
+        continue;
+      }
+      if (scopeNodes.has(raw.from)) {
+        addEdge(raw.from, port, raw.to);
+      }
+    }
+
+    if (entry.kind === 'inline_graph') {
+      if (explicitInlineEntryTargets.length > 0) {
+        for (const target of explicitInlineEntryTargets) addRoot(target);
+      } else if (entry.explicitEntry !== null) {
+        addRoot(entry.explicitEntry);
+      } else if (orderedNodeIds.length > 0) {
+        addRoot(orderedNodeIds[0]!);
       }
     }
   }
-  return inheritedByNode;
+
+  let head = 0;
+  while (head < roots.length) {
+    const currentId = roots[head++]!;
+    const currentNode = scopeNodes.get(currentId);
+    if (!currentNode) continue;
+    const edges = outgoing.get(currentId);
+    if (!edges) continue;
+    const ownMode = normalizeRunMode(currentNode);
+    for (const edge of edges) {
+      if (reachable.has(edge.to)) continue;
+      if (!canTraverseOutgoingPort(currentNode, ownMode, edge.port)) continue;
+      reachable.add(edge.to);
+      roots.push(edge.to);
+    }
+  }
+
+  return reachable;
 }
 
 function collectNodeList(
   rawNodes: unknown,
   rawEdges: unknown,
   scopePrefix: string,
+  entrySpec: ScopeEntry,
   inheritedSkippedMode: SkippedRunMode | null,
-  out: CollectedFlowGraph,
+  scopeReachable: boolean,
+  out: MutableCollectedFlowGraph,
   active: Set<object>,
   depth: number,
 ): void {
   if (depth > MAX_TRAVERSAL_DEPTH || !Array.isArray(rawNodes)) return;
 
   const scopeNodes = new Map<string, Record<string, unknown>>();
+  const orderedNodeIds: string[] = [];
   for (const entry of rawNodes) {
     if (!isPlainRecord(entry) || typeof entry.id !== 'string' || entry.id.length === 0) continue;
     if (!scopeNodes.has(entry.id)) {
       scopeNodes.set(entry.id, entry);
+      orderedNodeIds.push(entry.id);
     }
   }
 
-  const edgeLoopSkippedModes =
-    inheritedSkippedMode === null
-      ? computeEdgeDefinedLoopSkippedModes(scopeNodes, rawEdges)
-      : new Map<string, SkippedRunMode>();
+  const scopeReachableIds = scopeReachable
+    ? computeScopeReachableNodeIds(scopeNodes, orderedNodeIds, rawEdges, entrySpec)
+    : new Set<string>();
 
   for (const entry of rawNodes) {
     if (!isPlainRecord(entry) || typeof entry.id !== 'string' || entry.id.length === 0) continue;
@@ -489,27 +566,62 @@ function collectNodeList(
     try {
       const scopedId = qualifyScope(scopePrefix, entry.id);
       const ownMode = normalizeRunMode(entry);
-      const nodeInheritedSkippedMode = inheritedSkippedMode ?? edgeLoopSkippedModes.get(entry.id) ?? null;
-      const effectiveMode: FlowEffectiveRunMode = nodeInheritedSkippedMode ?? ownMode;
+      const effectiveMode: FlowEffectiveRunMode = inheritedSkippedMode ?? ownMode;
+      const nodeReachable = scopeReachableIds.has(entry.id);
       const childSkippedMode: SkippedRunMode | null =
-        nodeInheritedSkippedMode ?? (isSkippedRunMode(ownMode) ? ownMode : null);
+        inheritedSkippedMode ?? (!isUnskippableControlFlowNode(entry) && isSkippedRunMode(ownMode) ? ownMode : null);
+      const childScopeReachable = nodeReachable && childSkippedMode === null;
       if (!out.nodes.has(scopedId)) {
         out.nodes.set(scopedId, entry);
         out.effectiveRunModes.set(scopedId, effectiveMode);
+        if (nodeReachable) {
+          out.reachableNodeIds.add(scopedId);
+        }
       }
       if (entry.type === 'for_each') {
         const loopPrefix = `${scopedId} > for_each`;
         if (Array.isArray(entry.body)) {
-          collectNodeList(entry.body, undefined, loopPrefix, childSkippedMode, out, active, depth + 1);
+          collectNodeList(
+            entry.body,
+            undefined,
+            loopPrefix,
+            { kind: 'inline_sequence' },
+            childSkippedMode,
+            childScopeReachable,
+            out,
+            active,
+            depth + 1,
+          );
         } else if (isPlainRecord(entry.body)) {
           collectErrorRouteEdges(entry.body.edges, loopPrefix, out.errorRouteTargets);
           if (Array.isArray(entry.body.nodes)) {
-            collectNodeList(entry.body.nodes, entry.body.edges, loopPrefix, childSkippedMode, out, active, depth + 1);
+            const explicitEntry = typeof entry.body.entry === 'string' && entry.body.entry.length > 0
+              ? entry.body.entry
+              : null;
+            collectNodeList(
+              entry.body.nodes,
+              entry.body.edges,
+              loopPrefix,
+              { kind: 'inline_graph', loopNodeId: entry.id, explicitEntry },
+              childSkippedMode,
+              childScopeReachable,
+              out,
+              active,
+              depth + 1,
+            );
           }
         }
       } else if (entry.type === 'subflow' && isPlainRecord(entry.definition)) {
         const subflowPrefix = `${scopedId} > subflow`;
-        collectDefinitionGraph(entry.definition, subflowPrefix, childSkippedMode, out, active, depth + 1);
+        collectDefinitionGraph(
+          entry.definition,
+          subflowPrefix,
+          childSkippedMode,
+          childScopeReachable,
+          out,
+          active,
+          depth + 1,
+        );
       }
     } finally {
       active.delete(entry);
@@ -521,35 +633,51 @@ function collectDefinitionGraph(
   definition: Record<string, unknown>,
   scopePrefix: string,
   inheritedSkippedMode: SkippedRunMode | null,
-  out: CollectedFlowGraph,
+  scopeReachable: boolean,
+  out: MutableCollectedFlowGraph,
   active: Set<object>,
   depth: number,
 ): void {
   if (depth > MAX_TRAVERSAL_DEPTH || active.has(definition)) return;
   active.add(definition);
   try {
+    let triggerId: string | null = null;
     if (isPlainRecord(definition.trigger)) {
       out.triggers.set(qualifyScope(scopePrefix, 'trigger'), definition.trigger);
+      if (typeof definition.trigger.id === 'string' && definition.trigger.id.length > 0) {
+        triggerId = definition.trigger.id;
+      }
     }
     if (isPlainRecord(definition.tenant)) {
       out.tenants.set(qualifyScope(scopePrefix, 'tenant'), definition.tenant);
     }
     collectErrorRouteEdges(definition.edges, scopePrefix, out.errorRouteTargets);
-    collectNodeList(definition.nodes, definition.edges, scopePrefix, inheritedSkippedMode, out, active, depth);
+    collectNodeList(
+      definition.nodes,
+      definition.edges,
+      scopePrefix,
+      { kind: 'definition', triggerId },
+      inheritedSkippedMode,
+      scopeReachable,
+      out,
+      active,
+      depth,
+    );
   } finally {
     active.delete(definition);
   }
 }
 
 function collectFlowGraph(flow: Record<string, unknown>): CollectedFlowGraph {
-  const out: CollectedFlowGraph = {
+  const out: MutableCollectedFlowGraph = {
     nodes: new Map<string, Record<string, unknown>>(),
     effectiveRunModes: new Map<string, FlowEffectiveRunMode>(),
+    reachableNodeIds: new Set<string>(),
     triggers: new Map<string, Record<string, unknown>>(),
     tenants: new Map<string, Record<string, unknown>>(),
     errorRouteTargets: new Map<string, Set<string>>(),
   };
-  collectDefinitionGraph(flow, '', null, out, new Set<object>(), 0);
+  collectDefinitionGraph(flow, '', null, true, out, new Set<object>(), 0);
   return out;
 }
 
@@ -1350,6 +1478,10 @@ export function diffFlowDefinitions(
     const afterMode = afterGraph.effectiveRunModes.get(id) ?? normalizeRunMode(afterNode);
     const beforeSkipped = isSkippedRunMode(beforeMode);
     const afterSkipped = isSkippedRunMode(afterMode);
+    const beforeReachable = beforeGraph.reachableNodeIds.has(id);
+    const afterReachable = afterGraph.reachableNodeIds.has(id);
+    const beforeActive = !beforeSkipped && beforeReachable;
+    const afterActive = !afterSkipped && afterReachable;
 
     if (!beforeWrite && afterWrite) {
       riskFlags.push({
@@ -1361,16 +1493,23 @@ export function diffFlowDefinitions(
         after: summarizeNode(afterNode),
       });
     } else if (beforeWrite && afterWrite) {
-      if (beforeSkipped && !afterSkipped) {
+      if (!beforeActive && afterActive) {
+        const activatedByRunMode = beforeSkipped && !afterSkipped;
         riskFlags.push({
           kind: 'external_write_activated',
           severity: 'high',
           target: id,
-          message: `Activated previously ${beforeMode} external write (${describeExternalWriteNode(afterNode)}) from ${beforeMode} to ${afterMode}`,
-          before: { ...summarizeNode(beforeNode), runMode: beforeMode },
-          after: { ...summarizeNode(afterNode), runMode: afterMode },
+          message: activatedByRunMode
+            ? `Activated previously ${beforeMode} external write (${describeExternalWriteNode(afterNode)}) from ${beforeMode} to ${afterMode}`
+            : `Activated previously unreachable external write (${describeExternalWriteNode(afterNode)}) via newly reachable execution path`,
+          before: activatedByRunMode
+            ? { ...summarizeNode(beforeNode), runMode: beforeMode }
+            : { ...summarizeNode(beforeNode), runMode: beforeMode, reachable: false },
+          after: activatedByRunMode
+            ? { ...summarizeNode(afterNode), runMode: afterMode }
+            : { ...summarizeNode(afterNode), runMode: afterMode, reachable: true },
         });
-      } else if (!beforeSkipped && !afterSkipped) {
+      } else if (!beforeSkipped && !afterSkipped && (beforeReachable || afterReachable)) {
         const writeModMsg = describeWriteModification(beforeNode, afterNode);
         if (writeModMsg !== null) {
           riskFlags.push({
