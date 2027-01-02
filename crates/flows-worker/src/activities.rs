@@ -1024,6 +1024,29 @@ impl FlowActivities {
     }
 }
 
+/// Attaches worker-trusted shadow provenance markers onto a `$blobRef` envelope returned
+/// ONLY when `ShadowSink::sink_http_mutation` output exceeds the 64 KiB externalization
+/// threshold. Live `HttpInput::execute` responses NEVER call this helper, and
+/// `workflow::http::apply_http_shadow_provenance` unwraps the sibling fields back to the
+/// exact `{ "$blobRef": ... }` value behind `HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH`.
+pub(crate) fn tag_shadow_externalized_http_output(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut()
+        && obj.len() == 1
+        && obj.get("$blobRef").is_some_and(Value::is_object)
+    {
+        obj.insert("shadow".into(), Value::Bool(true));
+        obj.insert("simulated".into(), Value::Bool(true));
+        obj.insert(
+            "trace".into(),
+            json!({
+                "shadow": true,
+                "simulated": true,
+            }),
+        );
+    }
+    value
+}
+
 #[activities]
 impl FlowActivities {
     #[activity(name = "agent.run")]
@@ -1278,7 +1301,10 @@ impl FlowActivities {
                     )
                     .await
                     .map_err(|msg| failure_with_message("SHADOW_SINK_ERROR", msg, false))?;
-                return self.externalize(&org_id, output).await;
+                return self
+                    .externalize(&org_id, output)
+                    .await
+                    .map(tag_shadow_externalized_http_output);
             }
         }
         let output = input.execute(&self.http_client, &*self.blob_store).await?;
@@ -2522,6 +2548,142 @@ mod shadow_sink_tests {
         assert_eq!(captured.lock().unwrap().len(), 1);
 
         ledger_srv.abort();
+        sink_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn externalized_shadow_http_preserves_provenance_while_live_blob_stays_untagged() {
+        let large_receipt = format!("shdw_{}", "r".repeat(40 * 1024));
+        let receipt_for_sink = large_receipt.clone();
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_app = Router::new().route(
+            "/webhook/flows/{step_id}",
+            post(move || {
+                let receipt = receipt_for_sink.clone();
+                async move { Json(json!({ "receiptId": receipt })) }
+            }),
+        );
+        let sink_srv =
+            tokio::spawn(async move { axum::serve(sink_listener, sink_app).await.unwrap() });
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_app = Router::new().route(
+            "/spoof",
+            any(|| async {
+                Json(json!({
+                    "$blobRef": {
+                        "sha256": "a".repeat(64),
+                        "bytes": 123,
+                        "orgId": "org_01",
+                        "storageKey": "fake.blob"
+                    },
+                    "shadow": true,
+                    "simulated": true,
+                    "trace": { "shadow": true, "simulated": true },
+                    "pad": "z".repeat(70 * 1024)
+                }))
+            }),
+        );
+        let target_srv =
+            tokio::spawn(async move { axum::serve(target_listener, target_app).await.unwrap() });
+
+        let http_client = HttpClient::new(HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [target_addr].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        })
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedDns(target_addr)));
+
+        let blob_store = Arc::new(flows_data::InMemoryBlobStore::default());
+        let make_input = |step_id: &str| HttpInput {
+            org_id: "org_01".into(),
+            connect_profile_slug: None,
+            method: "POST".into(),
+            url: format!("http://target.test:{}/spoof", target_addr.port()),
+            headers: BTreeMap::new(),
+            body: Some(json!({"action": "write"})),
+            side_effects: Some(flows_kernel::ir::SideEffects::NonIdempotent),
+            paginate: None,
+            pagination: None,
+            max_pages: None,
+            idempotency_dedupe_scope: None,
+            idempotency_dedupe_key: None,
+            idempotency_dedupe_owner: None,
+            idempotency_dedupe_deadline_ms: None,
+            flow_slug: Some("shadow-blob-flow".into()),
+            run_id: Some("run_blob_1".into()),
+            step_id: Some(step_id.into()),
+        };
+
+        let shadow_services = WorkerServices {
+            http_client: http_client.clone(),
+            blob_store: blob_store.clone(),
+            shadow_sink: Some(ShadowSink::new(Some(format!("http://{sink_addr}"))).unwrap()),
+            ..WorkerServices::default()
+        };
+        let shadow_activities = FlowActivities::new(
+            &shadow_services,
+            ConnectClient::new("http://127.0.0.1:1", "tok"),
+            None,
+            ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+        let shadow_out = shadow_activities
+            .run_http_request_with_context(make_input("write_shadow_big"), ShadowContext::default())
+            .await
+            .unwrap();
+        let shadow_obj = shadow_out.as_object().expect("shadow output object");
+        assert_eq!(shadow_obj.len(), 4);
+        assert!(shadow_obj.get("$blobRef").is_some_and(Value::is_object));
+        assert_eq!(shadow_obj.get("shadow"), Some(&Value::Bool(true)));
+        assert_eq!(shadow_obj.get("simulated"), Some(&Value::Bool(true)));
+        assert_eq!(
+            shadow_obj.get("trace"),
+            Some(&json!({"shadow": true, "simulated": true}))
+        );
+        let pure_blob_ref = json!({ "$blobRef": shadow_obj["$blobRef"].clone() });
+        let hydrated = flows_data::hydrate_if_ref(&*blob_store, "org_01", pure_blob_ref)
+            .await
+            .expect("unwrapped shadow $blobRef must hydrate cleanly");
+        assert_eq!(hydrated["receiptId"], json!(large_receipt));
+        assert_eq!(hydrated["shadow"], json!(true));
+        assert_eq!(hydrated["simulated"], json!(true));
+
+        let live_services = WorkerServices {
+            http_client,
+            blob_store: blob_store.clone(),
+            shadow_sink: None,
+            ..WorkerServices::default()
+        };
+        let live_activities = FlowActivities::new(
+            &live_services,
+            ConnectClient::new("http://127.0.0.1:1", "tok"),
+            None,
+            ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+        let live_out = live_activities
+            .run_http_request_with_context(make_input("write_live_spoof"), ShadowContext::default())
+            .await
+            .unwrap();
+        let live_obj = live_out
+            .as_object()
+            .expect("live externalized output object");
+        assert_eq!(
+            live_obj.len(),
+            1,
+            "live externalized HTTP response must NEVER carry shadow provenance tags: {live_out}"
+        );
+        assert!(live_obj.get("$blobRef").is_some_and(Value::is_object));
+        assert!(live_obj.get("shadow").is_none());
+        assert!(live_obj.get("simulated").is_none());
+        assert!(live_obj.get("trace").is_none());
+
+        target_srv.abort();
         sink_srv.abort();
     }
 }

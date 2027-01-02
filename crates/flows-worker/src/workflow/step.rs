@@ -15,6 +15,7 @@ use flows_kernel::{
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use temporalio_common::{
     ActivityCloseTimeouts, RetryPolicy, error::IncomingError,
@@ -37,7 +38,36 @@ pub(super) const GOVERNED_TERMINAL_V1_PATCH: &str = "flows-governed-terminal-fai
 pub(super) const ERROR_DETAIL_V1_PATCH: &str = "flows-error-detail-v1";
 pub(super) const CONNECT_SIMULATED_META_V1_PATCH: &str = "flows-connect-simulated-meta-v1";
 pub(crate) const STEP_LIVE_ATTESTED_V1_PATCH: &str = "step_live_attested_v1";
+static DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED: AtomicBool = AtomicBool::new(false);
 pub(super) const MAX_STEP_BATCH_BYTES: usize = 192 * 1024;
+
+impl super::FlowRun {
+    /// Explicit opt-in drain mode strictly for a dedicated Temporal Build ID / task queue
+    /// draining open workflows recorded by unreleased commit `0b082ad0` (where
+    /// `live_attested: true` was emitted without a `step_live_attested_v1` patch marker).
+    /// Keep `false` (default) on normal workers so `v0.1.0`..`d47b33c0` histories replay
+    /// without nondeterminism and new runs record `step_live_attested_v1`.
+    pub fn set_drain_unpatched_0b082ad0_live_attested(enabled: bool) {
+        DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED.store(enabled, Ordering::Release);
+    }
+
+    pub fn drain_unpatched_0b082ad0_live_attested() -> bool {
+        DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED.load(Ordering::Acquire)
+    }
+}
+
+fn should_emit_live_attested(ctx: &WorkflowContext<impl State>) -> bool {
+    if super::FlowRun::drain_unpatched_0b082ad0_live_attested() {
+        // Deprecating the patch allows markerless `0b082ad0` histories to replay with
+        // `live_attested: true` without emitting a conflicting marker, while still matching
+        // patched `v0.2.0+` histories and tagging any accidental new run with a deprecated
+        // marker so default workers can replay it cleanly.
+        let _ = ctx.deprecate_patch(STEP_LIVE_ATTESTED_V1_PATCH);
+        true
+    } else {
+        ctx.patched(STEP_LIVE_ATTESTED_V1_PATCH)
+    }
+}
 pub(super) const PARTIAL_FAILURE: &str = "GOVERNED_MUTATION_PARTIAL_FAILURE";
 pub(super) const GOVERNED_TERMINAL: [&str; 7] = [
     "WARRANT_BINDING_MISMATCH",
@@ -412,7 +442,7 @@ impl<'a> Step<'a> {
             output,
             error,
             || ctx.patched(ERROR_DETAIL_V1_PATCH),
-            || ctx.patched(STEP_LIVE_ATTESTED_V1_PATCH),
+            || should_emit_live_attested(ctx),
         )?;
         let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
         let run_terminal = matches!(run_status, "succeeded" | "failed" | "cancelled");
@@ -488,7 +518,7 @@ impl<'a> Step<'a> {
             output,
             error,
             || ctx.patched(ERROR_DETAIL_V1_PATCH),
-            || ctx.patched(STEP_LIVE_ATTESTED_V1_PATCH),
+            || should_emit_live_attested(ctx),
         )?;
         let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
         fields.insert("attempt".into(), json!(attempt));

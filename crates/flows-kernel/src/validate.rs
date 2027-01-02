@@ -1477,6 +1477,11 @@ fn value_satisfies_leaf_constraints(value: &Value, map: &serde_json::Map<String,
             {
                 return false;
             }
+            if let Some(max_bytes) = map.get("x-maxUtf8Bytes").and_then(safe_integer_value)
+                && (max_bytes < 0 || (s.len() as i64) > max_bytes)
+            {
+                return false;
+            }
         }
         Value::Array(arr) => {
             let len = arr.len() as i64;
@@ -1524,6 +1529,7 @@ fn valid_json_schema_subset(
         "const",
         "minLength",
         "maxLength",
+        "x-maxUtf8Bytes",
         "minimum",
         "maximum",
         "minItems",
@@ -1603,7 +1609,13 @@ fn valid_json_schema_subset(
     {
         return false;
     }
-    for k in ["minLength", "maxLength", "minItems", "maxItems"] {
+    for k in [
+        "minLength",
+        "maxLength",
+        "x-maxUtf8Bytes",
+        "minItems",
+        "maxItems",
+    ] {
         if let Some(v) = map.get(k)
             && safe_integer_value(v).is_none_or(|n| n < 0)
         {
@@ -1620,6 +1632,7 @@ fn valid_json_schema_subset(
     for (lo_k, hi_k) in [
         ("minimum", "maximum"),
         ("minLength", "maxLength"),
+        ("minLength", "x-maxUtf8Bytes"),
         ("minItems", "maxItems"),
     ] {
         if let (Some(lo), Some(hi)) = (
@@ -1816,12 +1829,23 @@ fn schema_allows_type_opts(schema: &Value, target: &str, non_empty_string: bool)
         "string" => {
             let min_len = map.get("minLength").and_then(safe_integer_value);
             let max_len = map.get("maxLength").and_then(safe_integer_value);
+            let max_utf8_bytes = map.get("x-maxUtf8Bytes").and_then(safe_integer_value);
+            if max_utf8_bytes.is_some_and(|hi| hi < 0) {
+                return false;
+            }
             if let (Some(lo), Some(hi)) = (min_len, max_len)
                 && lo > hi
             {
                 return false;
             }
-            if non_empty_string && max_len.is_some_and(|hi| hi < 1) {
+            if let (Some(lo), Some(hi)) = (min_len, max_utf8_bytes)
+                && lo > hi
+            {
+                return false;
+            }
+            if non_empty_string
+                && (max_len.is_some_and(|hi| hi < 1) || max_utf8_bytes.is_some_and(|hi| hi < 1))
+            {
                 return false;
             }
         }
@@ -1862,6 +1886,11 @@ fn schema_allows_type_opts(schema: &Value, target: &str, non_empty_string: bool)
                 }
                 if let Some(hi) = map.get("maxLength").and_then(safe_integer_value)
                     && len > hi
+                {
+                    return false;
+                }
+                if let Some(max_bytes) = map.get("x-maxUtf8Bytes").and_then(safe_integer_value)
+                    && (max_bytes < 0 || (s.len() as i64) > max_bytes)
                 {
                     return false;
                 }
@@ -2995,6 +3024,11 @@ fn matches_schema_opts(
             }
             if let Some(max_len) = fields.get("maxLength").and_then(safe_integer_value)
                 && len > max_len
+            {
+                return false;
+            }
+            if let Some(max_bytes) = fields.get("x-maxUtf8Bytes").and_then(safe_integer_value)
+                && (max_bytes < 0 || (s.len() as i64) > max_bytes)
             {
                 return false;
             }
@@ -4936,5 +4970,145 @@ mod tests {
                 "expected INVALID_WEBHOOK_TRIGGER at trigger.provider for {bogus}: {report:?}"
             );
         }
+    }
+
+    #[test]
+    fn schema_enforces_x_max_utf8_bytes_at_exact_boundaries_and_accepts_canonical_page_pattern() {
+        let cursor_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "cursor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "x-maxUtf8Bytes": 4096
+                },
+                "page": {
+                    "type": "string",
+                    "pattern": "^(?:[1-9][0-9]{0,5}|1000000)$"
+                }
+            }
+        });
+
+        // Schema subset validation accepts valid x-maxUtf8Bytes and canonical page pattern in strict & legacy modes.
+        assert!(valid_json_schema_subset(&cursor_schema, 0, true, false));
+        assert!(valid_json_schema_subset(&cursor_schema, 0, true, true));
+        assert!(check_schema_pattern("^(?:[1-9][0-9]{0,5}|1000000)$", false).is_ok());
+        assert!(check_schema_pattern("^(?:[1-9][0-9]{0,5}|1000000)$", true).is_ok());
+
+        // Invalid x-maxUtf8Bytes bounds must be rejected by schema subset validation.
+        assert!(!valid_json_schema_subset(
+            &json!({"type": "string", "x-maxUtf8Bytes": -1}),
+            0,
+            false,
+            false
+        ));
+        assert!(!valid_json_schema_subset(
+            &json!({"type": "string", "x-maxUtf8Bytes": 1.5}),
+            0,
+            false,
+            false
+        ));
+        assert!(!valid_json_schema_subset(
+            &json!({"type": "string", "minLength": 10, "x-maxUtf8Bytes": 9}),
+            0,
+            false,
+            false
+        ));
+        assert!(!valid_json_schema_subset(
+            &json!({"type": "string", "x-maxUtf8Bytes": 4, "const": "🚀🚀"}),
+            0,
+            false,
+            false
+        ));
+
+        let string_schema = json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096
+        });
+
+        // Exact ASCII boundaries: 4095 and 4096 bytes pass; 4097 bytes fail.
+        let ascii_4095 = "a".repeat(4095);
+        let ascii_4096 = "a".repeat(4096);
+        let ascii_4097 = "a".repeat(4097);
+        assert_eq!(ascii_4095.len(), 4095);
+        assert_eq!(ascii_4096.len(), 4096);
+        assert_eq!(ascii_4097.len(), 4097);
+        assert!(matches_schema(&json!(ascii_4095), &string_schema, 0));
+        assert!(matches_schema(&json!(ascii_4096), &string_schema, 0));
+        assert!(!matches_schema(&json!(ascii_4097), &string_schema, 0));
+
+        // 2-byte UTF-8 (é): 2048 chars (4096 bytes) pass; 2049 chars (4098 bytes, < maxLength 4096) fail.
+        let accented_4096 = "é".repeat(2048);
+        let accented_4098 = "é".repeat(2049);
+        assert_eq!(accented_4096.len(), 4096);
+        assert_eq!(accented_4098.len(), 4098);
+        assert!(matches_schema(&json!(accented_4096), &string_schema, 0));
+        assert!(!matches_schema(&json!(accented_4098), &string_schema, 0));
+
+        // 4-byte UTF-8 emoji (🚀): 1024 chars (4096 bytes) pass; 1025 chars (4100 bytes, < maxLength 4096) fail;
+        // also test exact 4095 (1023*🚀 + "aaa") and 4097 (1024*🚀 + "a") UTF-8 byte boundaries.
+        let emoji_4095 = format!("{}aaa", "🚀".repeat(1023));
+        let emoji_4096 = "🚀".repeat(1024);
+        let emoji_4097 = format!("{}a", "🚀".repeat(1024));
+        let emoji_4100 = "🚀".repeat(1025);
+        assert_eq!(emoji_4095.len(), 4095);
+        assert_eq!(emoji_4096.len(), 4096);
+        assert_eq!(emoji_4097.len(), 4097);
+        assert_eq!(emoji_4100.len(), 4100);
+        assert!(matches_schema(&json!(emoji_4095), &string_schema, 0));
+        assert!(matches_schema(&json!(emoji_4096), &string_schema, 0));
+        assert!(!matches_schema(&json!(emoji_4097), &string_schema, 0));
+        assert!(!matches_schema(&json!(emoji_4100), &string_schema, 0));
+
+        // End-to-end flow validation with connect_tool inputSchema carrying x-maxUtf8Bytes: 4096.
+        let tool_descriptor = json!({
+            "name": "shopify.list_orders",
+            "annotations": {"readOnlyHint": true},
+            "inputSchema": cursor_schema
+        });
+        let schema_hash = canonical::tool_digest(&tool_descriptor).expect("tool digest");
+        let mut schemas = BTreeMap::new();
+        schemas.insert("shopify.list_orders".to_owned(), tool_descriptor);
+        let make_flow = |cursor: &str| {
+            json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "cursor-utf8-bytes-check",
+                "title": "Cursor UTF-8 bytes check",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {"id": "start", "type": "manual"},
+                "nodes": [
+                    {
+                        "id": "list_orders",
+                        "type": "connect_tool",
+                        "tool": "shopify.list_orders",
+                        "schemaHash": schema_hash,
+                        "sideEffects": "none",
+                        "args": {"cursor": cursor}
+                    }
+                ],
+                "edges": [{"from": "start", "port": "out", "to": "list_orders"}]
+            })
+        };
+        let ok_report = validate_flow_with_schemas(&make_flow(&emoji_4096), &schemas);
+        assert!(
+            ok_report.valid,
+            "4096-byte emoji cursor must pass validate_flow_with_schemas: {ok_report:?}"
+        );
+        let over_report = validate_flow_with_schemas(&make_flow(&emoji_4100), &schemas);
+        assert!(
+            !over_report.valid,
+            "4100-byte emoji cursor (1025 chars) must fail validate_flow_with_schemas: {over_report:?}"
+        );
+        assert!(
+            over_report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_ARGUMENTS"),
+            "expected INVALID_ARGUMENTS for oversized UTF-8 cursor: {over_report:?}"
+        );
     }
 }

@@ -35,7 +35,28 @@ const NEW_PATCH_IDS: &[&str] = &[
     "for_each_child_provenance_v1",
     "step_live_attested_v1",
     "flows-http-shadow-simulated-v1",
+    "flows-http-shadow-blob-provenance-v1",
 ];
+
+static DRAIN_MODE_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+struct Drain0b082ad0Guard<'a> {
+    _lock: tokio::sync::RwLockWriteGuard<'a, ()>,
+}
+
+impl<'a> Drain0b082ad0Guard<'a> {
+    async fn enable() -> Self {
+        let lock = DRAIN_MODE_LOCK.write().await;
+        FlowRun::set_drain_unpatched_0b082ad0_live_attested(true);
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for Drain0b082ad0Guard<'_> {
+    fn drop(&mut self) {
+        FlowRun::set_drain_unpatched_0b082ad0_live_attested(false);
+    }
+}
 
 fn build_replayer() -> WorkflowReplayer {
     WorkflowReplayer::new(
@@ -112,6 +133,7 @@ fn assert_lacks_new_patches(events: &[HistoryEvent], label: &str) {
 }
 
 async fn replay_fixture(bytes: &[u8], label: &str) -> Vec<HistoryEvent> {
+    let _default_mode = DRAIN_MODE_LOCK.read().await;
     let history = WorkflowHistory::from_json(bytes)
         .unwrap_or_else(|err| panic!("failed to decode {label} history JSON: {err}"));
     let replayer = build_replayer();
@@ -256,6 +278,29 @@ async fn rewrite_split_out_template_history(
     timing_before_batch: bool,
     extra_patch_id: Option<&str>,
 ) -> Vec<HistoryEvent> {
+    rewrite_split_out_template_history_with_local_activities(
+        definition,
+        trigger_event,
+        expected_result,
+        &[local_activity_type],
+        timing_before_batch,
+        extra_patch_id,
+    )
+    .await
+}
+
+async fn rewrite_split_out_template_history_with_local_activities(
+    definition: Value,
+    trigger_event: Value,
+    expected_result: Value,
+    local_activity_types_list: &[&str],
+    timing_before_batch: bool,
+    extra_patch_id: Option<&str>,
+) -> Vec<HistoryEvent> {
+    assert!(
+        !local_activity_types_list.is_empty(),
+        "expected at least one local activity"
+    );
     let base = WorkflowHistory::from_json(SPLIT_OUT_AGGREGATE_HISTORY)
         .expect("decode split_out_aggregate_v2 template");
     let mut events = base.into_events().await.expect("decode template events");
@@ -275,17 +320,32 @@ async fn rewrite_split_out_template_history(
     input["trigger_event"] = trigger_event;
     *input_payload = serde_json::to_vec(&input).expect("encode FlowRunInput");
 
-    // Update the single core_local_activity marker activity_type if needed.
-    for event in &mut events {
-        if let Some(Attributes::MarkerRecordedEventAttributes(marker)) = &mut event.attributes
-            && marker.marker_name == "core_local_activity"
+    // Expand the template core_local_activity marker to match the exact batch sequence (e.g. [3] vs [2, 1]).
+    let la_pos = events
+        .iter()
+        .position(|event| {
+            matches!(
+                &event.attributes,
+                Some(Attributes::MarkerRecordedEventAttributes(marker))
+                    if marker.marker_name == "core_local_activity"
+            )
+        })
+        .expect("expected template core_local_activity event");
+    let template_la = events.remove(la_pos);
+    for (idx, activity_type) in local_activity_types_list.iter().enumerate() {
+        let mut cloned = template_la.clone();
+        if let Some(Attributes::MarkerRecordedEventAttributes(marker)) = &mut cloned.attributes
             && let Some(payloads) = marker.details.get_mut("data")
             && let Some(first) = payloads.payloads.first_mut()
         {
             let mut data: Value = serde_json::from_slice(&first.data).expect("decode la data");
-            data["activity_type"] = json!(local_activity_type);
+            let seq = (idx + 1) as u64;
+            data["seq"] = json!(seq);
+            data["activity_id"] = json!(seq.to_string());
+            data["activity_type"] = json!(activity_type);
             first.data = serde_json::to_vec(&data).expect("encode la data");
         }
+        events.insert(la_pos + idx, cloned);
     }
 
     // Rewrite WorkflowExecutionCompleted result payload.
@@ -346,9 +406,9 @@ async fn rewrite_split_out_template_history(
         let cloned_upsert = events[timing_pos + 1].clone();
         events.insert(timing_pos, cloned_upsert);
         events.insert(timing_pos, cloned_patch);
-        for (idx, event) in events.iter_mut().enumerate() {
-            event.event_id = (idx + 1) as i64;
-        }
+    }
+    for (idx, event) in events.iter_mut().enumerate() {
+        event.event_id = (idx + 1) as i64;
     }
 
     events
@@ -389,61 +449,188 @@ async fn replays_pre_patch_three_step_batch_boundary_without_live_attested_nonde
     let trigger_event = json!({ "pad": pad });
     let expected_result = json!({ "status": "succeeded", "output": { "pad": pad } });
 
-    let pre_patch_events = rewrite_split_out_template_history(
+    // 1. Pre-0b082ad0 (v0.1.0..d47b33c0) markerless 1-batch `[3]` history.
+    let pre_0b082ad0_events = rewrite_split_out_template_history_with_local_activities(
         definition.clone(),
         trigger_event.clone(),
         expected_result.clone(),
-        "control_plane.record_steps_batch",
+        &["control_plane.record_steps_batch"],
         false,
         None,
     )
     .await;
-    assert_lacks_new_patches(&pre_patch_events, "v22_three_step_batch_boundary");
+    assert_lacks_new_patches(&pre_0b082ad0_events, "v23_pre_0b082ad0_1batch");
 
-    // Pre-patch 1-batch history replays cleanly with ZERO nondeterminism!
-    build_replayer()
-        .replay_workflow(
-            History {
-                events: pre_patch_events,
-            }
-            .into(),
-        )
-        .await
-        .expect("pre-patch 3-step 192 KiB boundary history must replay cleanly");
-
-    // Negative control: injecting `step_live_attested_v1` into the SAME 1-batch history makes
-    // FlowRun emit `"live_attested":true` (+63 B across 3 records), crossing 196,608 B and
-    // triggering a second local activity -> MUST fail with Nondeterminism!
-    let patched_conflict_events = rewrite_split_out_template_history(
-        definition,
-        trigger_event,
-        expected_result,
-        "control_plane.record_steps_batch",
+    // 2. Patched v0.2.0 (`step_live_attested_v1`) 2-batch `[2, 1]` history.
+    let patched_v020_events = rewrite_split_out_template_history_with_local_activities(
+        definition.clone(),
+        trigger_event.clone(),
+        expected_result.clone(),
+        &[
+            "control_plane.record_steps_batch",
+            "control_plane.record_step",
+        ],
         false,
         Some("step_live_attested_v1"),
     )
     .await;
-    let conflict = build_replayer()
-        .replay_workflow(
-            History {
-                events: patched_conflict_events,
-            }
-            .into(),
-        )
-        .await;
     assert!(
-        matches!(
-            conflict,
-            Err(WorkflowReplayError::Replay(
-                WorkflowReplayFailure::Nondeterminism { .. }
-            ))
-        ),
-        "expected Nondeterminism when step_live_attested_v1 pushes 3 records past 192 KiB, got {conflict:?}"
+        recorded_patch_ids(&patched_v020_events)
+            .iter()
+            .any(|p| p == "step_live_attested_v1"),
+        "expected patched v0.2.0 history to carry step_live_attested_v1 marker"
     );
+
+    // 3. Unreleased 0b082ad0 markerless 2-batch `[2, 1]` history.
+    let unreleased_0b082ad0_events = rewrite_split_out_template_history_with_local_activities(
+        definition.clone(),
+        trigger_event.clone(),
+        expected_result.clone(),
+        &[
+            "control_plane.record_steps_batch",
+            "control_plane.record_step",
+        ],
+        false,
+        None,
+    )
+    .await;
+    assert_lacks_new_patches(
+        &unreleased_0b082ad0_events,
+        "v23_unreleased_0b082ad0_2batch",
+    );
+
+    // 4. Negative control: patched `step_live_attested_v1` + 1-batch `[3]` history.
+    let patched_conflict_events = rewrite_split_out_template_history_with_local_activities(
+        definition,
+        trigger_event,
+        expected_result,
+        &["control_plane.record_steps_batch"],
+        false,
+        Some("step_live_attested_v1"),
+    )
+    .await;
+
+    // --- Default HEAD worker (drain mode OFF) ---
+    {
+        let _default_mode = DRAIN_MODE_LOCK.read().await;
+        assert!(!FlowRun::drain_unpatched_0b082ad0_live_attested());
+
+        // (a) Pre-0b082ad0 markerless `[3]` -> replays cleanly!
+        build_replayer()
+            .replay_workflow(
+                History {
+                    events: pre_0b082ad0_events.clone(),
+                }
+                .into(),
+            )
+            .await
+            .expect(
+                "pre-0b082ad0 markerless 1-batch [3] history must replay cleanly on default worker",
+            );
+
+        // (b) Patched v0.2.0 (`step_live_attested_v1`) `[2, 1]` -> replays cleanly!
+        build_replayer()
+            .replay_workflow(
+                History {
+                    events: patched_v020_events.clone(),
+                }
+                .into(),
+            )
+            .await
+            .expect("patched v0.2.0 2-batch [2, 1] history must replay cleanly on default worker");
+
+        // (c) Unreleased 0b082ad0 markerless `[2, 1]` -> fails fast with Nondeterminism on default worker!
+        let default_0b082ad0 = build_replayer()
+            .replay_workflow(
+                History {
+                    events: unreleased_0b082ad0_events.clone(),
+                }
+                .into(),
+            )
+            .await;
+        assert!(
+            matches!(
+                default_0b082ad0,
+                Err(WorkflowReplayError::Replay(
+                    WorkflowReplayFailure::Nondeterminism { .. }
+                ))
+            ),
+            "expected Nondeterminism on default worker for unreleased markerless 0b082ad0 [2, 1] history, got {default_0b082ad0:?}"
+        );
+
+        // (d) Negative control: `step_live_attested_v1` with 1-batch `[3]` -> fails fast with Nondeterminism!
+        let conflict = build_replayer()
+            .replay_workflow(
+                History {
+                    events: patched_conflict_events,
+                }
+                .into(),
+            )
+            .await;
+        assert!(
+            matches!(
+                conflict,
+                Err(WorkflowReplayError::Replay(
+                    WorkflowReplayFailure::Nondeterminism { .. }
+                ))
+            ),
+            "expected Nondeterminism when step_live_attested_v1 pushes 3 records past 192 KiB, got {conflict:?}"
+        );
+    }
+
+    // --- Dedicated 0b082ad0 drain worker (ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED=1) ---
+    {
+        let _drain = Drain0b082ad0Guard::enable().await;
+        assert!(FlowRun::drain_unpatched_0b082ad0_live_attested());
+
+        // (a) Unreleased 0b082ad0 markerless `[2, 1]` -> replays cleanly bit-for-bit on drain worker!
+        build_replayer()
+            .replay_workflow(
+                History {
+                    events: unreleased_0b082ad0_events,
+                }
+                .into(),
+            )
+            .await
+            .expect("unreleased 0b082ad0 markerless 2-batch [2, 1] history must replay cleanly on drain worker");
+
+        // (b) Patched v0.2.0 (`step_live_attested_v1`) `[2, 1]` -> also replays cleanly via deprecate_patch!
+        build_replayer()
+            .replay_workflow(
+                History {
+                    events: patched_v020_events,
+                }
+                .into(),
+            )
+            .await
+            .expect(
+                "patched v0.2.0 2-batch [2, 1] history must also replay cleanly on drain worker",
+            );
+
+        // (c) Pre-0b082ad0 markerless `[3]` -> fails fast with Nondeterminism on drain worker (confirms drain mode is isolated)!
+        let drain_pre = build_replayer()
+            .replay_workflow(
+                History {
+                    events: pre_0b082ad0_events,
+                }
+                .into(),
+            )
+            .await;
+        assert!(
+            matches!(
+                drain_pre,
+                Err(WorkflowReplayError::Replay(
+                    WorkflowReplayFailure::Nondeterminism { .. }
+                ))
+            ),
+            "expected Nondeterminism on drain worker for pre-0b082ad0 [3] history, got {drain_pre:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn replays_pre_patch_empty_external_for_each_loop_without_nondeterminism() {
+    let _default_mode = DRAIN_MODE_LOCK.read().await;
     let definition = json!({
         "schema": "archway.flows.definition.v1",
         "slug": "replay-v22-empty-for-each",
