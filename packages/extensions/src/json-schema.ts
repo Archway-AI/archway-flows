@@ -1,4 +1,4 @@
-import { canonicalizeJson, checkSchemaPattern, scanRawSecrets } from '@archwayai/flows-config';
+import { canonicalizeJson, checkSchemaPattern, compileSchemaPattern, scanRawSecrets } from '@archwayai/flows-config';
 
 export type JsonSchema = Record<string, unknown>;
 const kinds = new Set(['null', 'boolean', 'object', 'array', 'number', 'integer', 'string']);
@@ -11,39 +11,9 @@ export interface ValidateJsonSchemaOptions {
   readonly strictPatterns?: boolean;
 }
 
-function isBacktrackingSafePattern(pattern: string, strictPatterns = false): boolean {
+function isValidSchemaPattern(pattern: string, strictPatterns = false): boolean {
   if (pattern === '') return !strictPatterns;
-  if (strictPatterns) {
-    return checkSchemaPattern(pattern, { allowLegacyPatterns: false }) === null;
-  }
-  if (/\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return false;
-  let inClass = false;
-  let escaped = false;
-  let unbounded = 0;
-  const groups: { complex: boolean }[] = [];
-  let lastGroupComplex = false;
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i]!;
-    if (escaped) { escaped = false; lastGroupComplex = false; continue; }
-    if (c === '\\') { escaped = true; continue; }
-    if (c === '[') { inClass = true; continue; }
-    if (c === ']' && inClass) { inClass = false; continue; }
-    if (inClass) continue;
-    if (c === '(') { groups.push({ complex: false }); lastGroupComplex = false; if (pattern.slice(i, i + 3) === '(?:') i += 2; continue; }
-    if (c === ')') { const group = groups.pop(); lastGroupComplex = group?.complex ?? true; if (group?.complex && groups.length) groups[groups.length - 1]!.complex = true; continue; }
-    if (c === '|') { if (groups.length) groups[groups.length - 1]!.complex = true; lastGroupComplex = false; continue; }
-    const quantifier = c === '*' || c === '+' || c === '?' || c === '{' && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(i));
-    if (quantifier) {
-      if (lastGroupComplex) return false;
-      if (groups.length) groups[groups.length - 1]!.complex = true;
-      if (c === '*' || c === '+' || c === '{' && /^\{\d+,\}/.test(pattern.slice(i))) unbounded++;
-      if (c === '{') i += pattern.slice(i).indexOf('}');
-      lastGroupComplex = false;
-      continue;
-    }
-    lastGroupComplex = false;
-  }
-  return unbounded <= 1;
+  return checkSchemaPattern(pattern, { allowLegacyPatterns: !strictPatterns }) === null;
 }
 
 function matchesFormat(value: string, format: string): boolean {
@@ -80,7 +50,7 @@ export function validateJsonSchema(
   if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean' && !validateJsonSchema(schema.additionalProperties, depth + 1, options)) return false;
   for (const k of ['minLength', 'maxLength', 'x-maxUtf8Bytes', 'minimum', 'maximum', 'minItems', 'maxItems']) if (schema[k] !== undefined && (!Number.isSafeInteger(schema[k]) || (k !== 'minimum' && k !== 'maximum' && Number(schema[k]) < 0))) return false;
   if (schema.enum !== undefined && (!Array.isArray(schema.enum) || schema.enum.length === 0)) return false;
-  if (schema.pattern !== undefined) { if (typeof schema.pattern !== 'string' || schema.pattern.length > 256 || !isBacktrackingSafePattern(schema.pattern, options.strictPatterns === true)) return false; try { new RegExp(schema.pattern, 'u'); } catch { return false; } }
+  if (schema.pattern !== undefined && (typeof schema.pattern !== 'string' || !isValidSchemaPattern(schema.pattern, options.strictPatterns === true))) return false;
   for (const k of ['description', 'title', 'format', '$schema']) if (schema[k] !== undefined && typeof schema[k] !== 'string') return false;
   if (schema.format !== undefined && !['date-time', 'uuid', 'uri'].includes(schema.format as string)) return false;
   for (const [min, max] of [['minimum', 'maximum'], ['minLength', 'maxLength'], ['minLength', 'x-maxUtf8Bytes'], ['minItems', 'maxItems']]) if (typeof schema[min!] === 'number' && typeof schema[max!] === 'number' && (schema[min!] as number) > (schema[max!] as number)) return false;
@@ -139,7 +109,13 @@ export function matchesJsonSchema(value: unknown, schema: JsonSchema, depth = 0)
     const length = [...value].length;
     if (typeof schema.minLength === 'number' && length < schema.minLength || typeof schema.maxLength === 'number' && length > schema.maxLength) return false;
     if (typeof schema['x-maxUtf8Bytes'] === 'number' && utf8.encode(value).byteLength > schema['x-maxUtf8Bytes']) return false;
-    if (typeof schema.pattern === 'string' && (length > 4096 || !isBacktrackingSafePattern(schema.pattern) || !new RegExp(schema.pattern, 'u').test(value))) return false;
+    if (typeof schema.pattern === 'string') {
+      if (length > 4096) return false;
+      if (schema.pattern.length > 0) {
+        const compiled = compileSchemaPattern(schema.pattern, { allowLegacyPatterns: true });
+        if (!compiled || !compiled.test(value)) return false;
+      }
+    }
     if (typeof schema.format === 'string' && !matchesFormat(value, schema.format)) return false;
   }
   if (typeof value === 'number' && (typeof schema.minimum === 'number' && value < schema.minimum || typeof schema.maximum === 'number' && value > schema.maximum)) return false;
