@@ -13,8 +13,9 @@ import {
   type ExtensionPicker,
   type PinnedConnectToolDescriptor,
 } from '@archwayai/flows-extensions';
-import { ChevronDown, Link2, MoreHorizontal, Play, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, Link2, MoreHorizontal, Play, Redo2, Search, Trash2, Undo2, Wand2, X } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { collectJumpableSteps, filterJumpableSteps, type JumpableStep } from '../lib/expression-autocomplete';
 import type { ConnectedAccount } from '../lib/wave5c-api';
 import { useStudioApiEnabled, useStudioOperations } from '../lib/studio-session';
 import { FlowsApiError } from '../lib/api-client';
@@ -508,6 +509,14 @@ export function FlowsStudioWorkspace({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerFocusToken, setPickerFocusToken] = useState(0);
   const [pendingSource, setPendingSource] = useState<PendingNodeSource | null>(null);
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [jumpQuery, setJumpQuery] = useState('');
+  const [jumpActiveIndex, setJumpActiveIndex] = useState(0);
+  const jumpListId = useId();
+  const jumpInputRef = useRef<HTMLInputElement>(null);
+  const jumpPopoverRef = useRef<HTMLDivElement>(null);
+  const jumpTriggerRef = useRef<HTMLButtonElement>(null);
+  const jumpReturnFocusRef = useRef<HTMLElement | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [assistantQuery, setAssistantQuery] = useState('');
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -1194,6 +1203,7 @@ export function FlowsStudioWorkspace({
     if (nextTab !== 'editor') {
       setPickerOpen(false);
       setPendingSource(null);
+      setJumpOpen(false);
       setSettingsOpen(false);
       setCheckOpen(false);
     }
@@ -1261,6 +1271,76 @@ export function FlowsStudioWorkspace({
 
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const jumpableSteps = useMemo(() => collectJumpableSteps(flow), [flow]);
+  const jumpMatches = useMemo(
+    () => filterJumpableSteps(jumpableSteps, jumpQuery),
+    [jumpableSteps, jumpQuery],
+  );
+  const boundedJumpIndex =
+    jumpMatches.length > 0 ? Math.max(0, Math.min(jumpActiveIndex, jumpMatches.length - 1)) : 0;
+  const jumpModalBlockedRef = useRef(false);
+
+  const openJump = useCallback((origin?: HTMLElement | null) => {
+    jumpReturnFocusRef.current = origin ?? (document.activeElement as HTMLElement | null);
+    setJumpQuery('');
+    setJumpActiveIndex(0);
+    setJumpOpen(true);
+    window.requestAnimationFrame(() => jumpInputRef.current?.focus());
+  }, []);
+
+  const closeJump = useCallback((restoreFocus = true) => {
+    setJumpOpen(false);
+    setJumpQuery('');
+    setJumpActiveIndex(0);
+    if (!restoreFocus) return;
+    const returnEl = jumpReturnFocusRef.current;
+    jumpReturnFocusRef.current = null;
+    window.requestAnimationFrame(() => {
+      if (returnEl && returnEl.isConnected && returnEl !== document.body) {
+        returnEl.focus();
+      } else {
+        jumpTriggerRef.current?.focus();
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!jumpOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (jumpPopoverRef.current?.contains(target) || jumpTriggerRef.current?.contains(target)) return;
+      setJumpOpen(false);
+      setJumpQuery('');
+      setJumpActiveIndex(0);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [jumpOpen]);
+
+  useEffect(() => {
+    function onSlashKeyDown(event: KeyboardEvent) {
+      if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey || event.repeat || event.isComposing) return;
+      if (tabRef.current !== 'editor' || jumpModalBlockedRef.current) return;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable ||
+        Boolean(target.closest('[contenteditable="true"], [contenteditable=""]'))
+      ) {
+        return;
+      }
+      const insideWorkspace = Boolean(rootRef.current?.contains(target));
+      if (!insideWorkspace && target !== document.body) return;
+      event.preventDefault();
+      openJump(target);
+    }
+    window.addEventListener('keydown', onSlashKeyDown);
+    return () => window.removeEventListener('keydown', onSlashKeyDown);
+  }, [openJump]);
+
   const togglePickerRef = useRef<() => void>(() => {});
   togglePickerRef.current = () => {
     if (pickerOpen) closePicker();
@@ -1412,6 +1492,18 @@ export function FlowsStudioWorkspace({
     setPanelTab('setup');
     updateSelectedNode(targetId);
     setFocusNodeRequest(previous => ({ id: targetId, seq: (previous?.seq ?? 0) + 1 }));
+    requestPanelFocus();
+  }
+
+  function handleJumpToStep(step: JumpableStep) {
+    closeJump(false);
+    setCheckOpen(false);
+    setCopilotOpen(false);
+    closePicker();
+    setSettingsOpen(false);
+    setPanelTab('setup');
+    updateSelectedNode(step.selectableId);
+    setFocusNodeRequest(previous => ({ id: step.selectableId, seq: (previous?.seq ?? 0) + 1 }));
     requestPanelFocus();
   }
 
@@ -2169,6 +2261,17 @@ export function FlowsStudioWorkspace({
   const [shortcuts, setShortcuts] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmPublish, setConfirmPublish] = useState(false);
+  jumpModalBlockedRef.current =
+    triggerTesterOpen ||
+    importModalOpen ||
+    comparePastRunsOpen ||
+    shareDialogOpen ||
+    confirmPauseFlow ||
+    confirmDeleteFlow ||
+    shortcuts ||
+    confirmDiscard ||
+    confirmPublish ||
+    leaveState.open;
   const preActivationSummary = useMemo(
     () =>
       showCheck || confirmPublish
@@ -2844,6 +2947,126 @@ export function FlowsStudioWorkspace({
               numbers={canShowNumbers ? numbers : undefined}
               onToggleNumbers={canShowNumbers ? toggleNumbers : undefined}
               onOpenStart={openStartPanel}
+              overlay={
+                tab === 'editor' && !(phone && !showDiagram) ? (
+                  <div className="studio-jump-overlay nokey">
+                    <button
+                      ref={jumpTriggerRef}
+                      type="button"
+                      className="studio-jump-trigger"
+                      aria-label="Jump to step"
+                      aria-keyshortcuts="/"
+                      aria-haspopup="dialog"
+                      aria-expanded={jumpOpen}
+                      onClick={() => (jumpOpen ? closeJump(false) : openJump(jumpTriggerRef.current))}
+                    >
+                      <Search size={14} aria-hidden="true" />
+                      <span>Jump to step</span>
+                      <kbd aria-hidden="true">/</kbd>
+                    </button>
+                    {jumpOpen && (
+                      <div
+                        ref={jumpPopoverRef}
+                        className="studio-jump-popover nokey"
+                        role="dialog"
+                        aria-label="Jump to step"
+                        onKeyDown={event => {
+                          if (event.key === 'Escape') {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            closeJump(true);
+                          }
+                        }}
+                      >
+                        <div className="studio-jump-search-row">
+                          <Search size={14} className="studio-jump-search-icon" aria-hidden="true" />
+                          <input
+                            ref={jumpInputRef}
+                            type="search"
+                            role="combobox"
+                            className="studio-jump-input"
+                            aria-label="Jump to step"
+                            aria-expanded={true}
+                            aria-autocomplete="list"
+                            aria-controls={jumpListId}
+                            aria-activedescendant={
+                              jumpMatches[boundedJumpIndex] ? `${jumpListId}-opt-${boundedJumpIndex}` : undefined
+                            }
+                            placeholder="Search by title, step ID, type, or tool…"
+                            value={jumpQuery}
+                            onChange={event => {
+                              setJumpQuery(event.target.value);
+                              setJumpActiveIndex(0);
+                            }}
+                            onKeyDown={event => {
+                              if (event.key === 'ArrowDown' && jumpMatches.length > 0) {
+                                event.preventDefault();
+                                setJumpActiveIndex(index => (index + 1) % jumpMatches.length);
+                              } else if (event.key === 'ArrowUp' && jumpMatches.length > 0) {
+                                event.preventDefault();
+                                setJumpActiveIndex(index => (index - 1 + jumpMatches.length) % jumpMatches.length);
+                              } else if (event.key === 'Enter' && jumpMatches[boundedJumpIndex]) {
+                                event.preventDefault();
+                                handleJumpToStep(jumpMatches[boundedJumpIndex]!);
+                              } else if (event.key === 'Escape') {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                closeJump(true);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="studio-icon-button"
+                            aria-label="Close jump to step"
+                            onClick={() => closeJump(true)}
+                          >
+                            <X size={14} aria-hidden="true" />
+                          </button>
+                        </div>
+                        <div
+                          id={jumpListId}
+                          role="listbox"
+                          className="studio-jump-list"
+                          aria-label="Flow steps"
+                        >
+                          {jumpMatches.length === 0 ? (
+                            <p className="studio-jump-empty">No matching steps</p>
+                          ) : (
+                            jumpMatches.map((step, index) => {
+                              const active = index === boundedJumpIndex;
+                              return (
+                                <button
+                                  key={`${step.selectableId}:${step.id}`}
+                                  id={`${jumpListId}-opt-${index}`}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={active}
+                                  className={`studio-jump-option${active ? ' is-active' : ''}`}
+                                  onMouseEnter={() => setJumpActiveIndex(index)}
+                                  onClick={() => handleJumpToStep(step)}
+                                >
+                                  <span className="studio-jump-option-title">{step.title}</span>
+                                  <span className="studio-jump-option-meta">
+                                    <code className="mono">{step.id}</code>
+                                    <span>{step.toolName ?? step.type}</span>
+                                    {step.parentLoopTitle && <span>in {step.parentLoopTitle}</span>}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                        <div className="studio-jump-foot" aria-hidden="true">
+                          <span>↑↓ navigate</span>
+                          <span>↵ jump</span>
+                          <span>esc close</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : undefined
+              }
             />
             {phone && tab === 'editor' && showDiagram && !showPicker && (
               <Button className="studio-show-steps" onClick={() => setShowDiagram(false)}>Show steps</Button>
@@ -3406,6 +3629,7 @@ export function FlowsStudioWorkspace({
             <tbody>
               {[
                 ...(frame ? [['Search', 'Command K']] : []),
+                ['Jump to step', '/'],
                 ['Add step', 'Command Shift K'],
                 ['Undo', 'Command Z'],
                 ['Redo', 'Command Shift Z'],
