@@ -2,9 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-COMPOSE_FILE="${ROOT_DIR}/compose.quickstart.yml"
+BUILD_COMPOSE_FILE="${ROOT_DIR}/compose.quickstart.yml"
+GHCR_COMPOSE_FILE="${ROOT_DIR}/compose.ghcr.yml"
 ENV_FILE="${FLOWS_ENV_FILE:-${ROOT_DIR}/.env}"
 WAIT_TIMEOUT="${FLOWS_WAIT_TIMEOUT:-240}"
+MODE="auto"
+IMAGE_TAG_FLAG=""
 TMP_ENV=""
 
 cleanup() {
@@ -14,19 +17,75 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for arg in "$@"; do
-  case "${arg}" in
+usage() {
+  cat <<'EOF'
+Usage: ./deploy/single-host/up.sh [--prebuilt | --build] [--tag <image-tag>]
+
+Generates or completes .env with local secrets and starts Postgres 18, Temporal,
+commerce-mcp, flows-api, flows-worker, and flows-studio.
+
+Options:
+  --prebuilt          Pull prebuilt multi-arch GHCR images via compose.ghcr.yml (fast boot).
+  --build             Build all container images locally from source via compose.quickstart.yml.
+  --tag <tag>         GHCR image tag to inspect/pull (default: ARCHWAY_FLOWS_IMAGE_TAG or latest).
+  -h, --help          Show this help text.
+
+Default behavior (no mode flag):
+  Probes whether prebuilt GHCR images for the selected tag are pullable. When available,
+  pulls from GHCR via compose.ghcr.yml; otherwise falls back cleanly to local --build.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prebuilt)
+      if [[ "${MODE}" == "build" ]]; then
+        echo "Cannot combine --prebuilt and --build." >&2
+        exit 2
+      fi
+      MODE="prebuilt"
+      shift
+      ;;
+    --build)
+      if [[ "${MODE}" == "prebuilt" ]]; then
+        echo "Cannot combine --prebuilt and --build." >&2
+        exit 2
+      fi
+      MODE="build"
+      shift
+      ;;
+    --tag)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "Missing value for --tag" >&2
+        exit 2
+      fi
+      IMAGE_TAG_FLAG="$2"
+      shift 2
+      ;;
+    --tag=*)
+      IMAGE_TAG_FLAG="${1#*=}"
+      if [[ -z "${IMAGE_TAG_FLAG}" ]]; then
+        echo "Missing value for --tag" >&2
+        exit 2
+      fi
+      shift
+      ;;
     -h|--help)
-      echo "Usage: ./deploy/single-host/up.sh"
-      echo "Generates or completes .env with local secrets and starts Postgres 18, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio."
+      usage
       exit 0
       ;;
     *)
-      echo "Unknown option: ${arg}" >&2
+      echo "Unknown option: $1" >&2
+      usage >&2
       exit 2
       ;;
   esac
 done
+
+if [[ -n "${IMAGE_TAG_FLAG}" && ! "${IMAGE_TAG_FLAG}" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+  echo "Invalid image tag '${IMAGE_TAG_FLAG}': expected 1-128 characters matching [A-Za-z0-9._-]." >&2
+  exit 2
+fi
 
 command -v docker >/dev/null 2>&1 || { echo "docker is required" >&2; exit 1; }
 command -v openssl >/dev/null 2>&1 || { echo "openssl is required" >&2; exit 1; }
@@ -163,6 +222,7 @@ ENV_MCP_PORT=""
 ENV_TEMPORAL_PORT=""
 ENV_TEMPORAL_UI_PORT=""
 ENV_PG_PORT=""
+ENV_IMAGE_TAG=""
 while IFS='=' read -r key val || [[ -n "${key}${val}" ]]; do
   val="${val%$'\r'}"
   val="${val%\"}"
@@ -176,6 +236,7 @@ while IFS='=' read -r key val || [[ -n "${key}${val}" ]]; do
     TEMPORAL_PORT) [[ -n "${val}" ]] && ENV_TEMPORAL_PORT="${val}" ;;
     TEMPORAL_UI_PORT) [[ -n "${val}" ]] && ENV_TEMPORAL_UI_PORT="${val}" ;;
     FLOWS_PG_PORT) [[ -n "${val}" ]] && ENV_PG_PORT="${val}" ;;
+    ARCHWAY_FLOWS_IMAGE_TAG) [[ -n "${val}" ]] && ENV_IMAGE_TAG="${val}" ;;
   esac
 done < "${ENV_FILE}"
 
@@ -185,12 +246,74 @@ MCP_PORT="${COMMERCE_MCP_PORT:-${ENV_MCP_PORT:-4105}}"
 TEMPORAL_PORT_OUT="${TEMPORAL_PORT:-${ENV_TEMPORAL_PORT:-7233}}"
 TEMPORAL_UI_PORT_OUT="${TEMPORAL_UI_PORT:-${ENV_TEMPORAL_UI_PORT:-8233}}"
 PG_PORT="${FLOWS_PG_PORT:-${ENV_PG_PORT:-5439}}"
+IMAGE_TAG="${IMAGE_TAG_FLAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-${ENV_IMAGE_TAG:-latest}}}"
 
-echo "Starting Postgres 18, db-init, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio..."
-docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build --wait --wait-timeout "${WAIT_TIMEOUT}"
+if [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+  echo "Invalid ARCHWAY_FLOWS_IMAGE_TAG '${IMAGE_TAG}': expected 1-128 characters matching [A-Za-z0-9._-]." >&2
+  exit 2
+fi
+
+probe_ghcr_prebuilt() {
+  local tag="$1"
+  local img
+  for img in flows-api flows-studio flows-worker flows-commerce-mcp; do
+    if ! docker manifest inspect "ghcr.io/archway-ai/${img}:${tag}" >/dev/null 2>&1; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+start_from_prebuilt() {
+  if [[ ! -f "${GHCR_COMPOSE_FILE}" ]]; then
+    echo "Missing ${GHCR_COMPOSE_FILE}." >&2
+    return 1
+  fi
+  echo "Pulling prebuilt GHCR images (tag: ${IMAGE_TAG}) via compose.ghcr.yml..."
+  if ! ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${GHCR_COMPOSE_FILE}" pull; then
+    return 1
+  fi
+  echo "Starting Postgres 18, db-init, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio (prebuilt)..."
+  ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${GHCR_COMPOSE_FILE}" up -d --wait --wait-timeout "${WAIT_TIMEOUT}"
+}
+
+start_from_build() {
+  echo "Building and starting Postgres 18, db-init, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio (local source build)..."
+  docker compose --env-file "${ENV_FILE}" -f "${BUILD_COMPOSE_FILE}" up -d --build --wait --wait-timeout "${WAIT_TIMEOUT}"
+}
+
+RESOLVED_MODE=""
+case "${MODE}" in
+  prebuilt)
+    if ! start_from_prebuilt; then
+      echo "Failed to start from prebuilt GHCR images (tag: ${IMAGE_TAG}). Run ./deploy/single-host/up.sh --build to build locally from source." >&2
+      exit 1
+    fi
+    RESOLVED_MODE="prebuilt (ghcr.io/archway-ai/flows-*:${IMAGE_TAG})"
+    ;;
+  build)
+    start_from_build
+    RESOLVED_MODE="local build (compose.quickstart.yml)"
+    ;;
+  auto)
+    if [[ -f "${GHCR_COMPOSE_FILE}" ]] && probe_ghcr_prebuilt "${IMAGE_TAG}"; then
+      if start_from_prebuilt; then
+        RESOLVED_MODE="prebuilt (ghcr.io/archway-ai/flows-*:${IMAGE_TAG})"
+      else
+        echo "Prebuilt GHCR pull failed for tag '${IMAGE_TAG}'; falling back to local source build (compose.quickstart.yml)." >&2
+        start_from_build
+        RESOLVED_MODE="local build fallback (compose.quickstart.yml)"
+      fi
+    else
+      echo "Prebuilt GHCR images for tag '${IMAGE_TAG}' are not publicly pullable; using local source build (compose.quickstart.yml)."
+      start_from_build
+      RESOLVED_MODE="local build (compose.quickstart.yml)"
+    fi
+    ;;
+esac
 
 echo ""
-echo "Archway Flows standalone stack is running."
+echo "Archway Flows standalone stack is running (${RESOLVED_MODE})."
 echo "  Flows Studio       http://127.0.0.1:${STUDIO_PORT}"
 echo "  API Readiness      http://127.0.0.1:${API_PORT}/readyz"
 echo "  Commerce MCP       http://127.0.0.1:${MCP_PORT}/healthz"

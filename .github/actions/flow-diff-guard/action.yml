@@ -1,0 +1,112 @@
+name: Archway Flows Diff Guard
+description: Semantic diff and commerce governance risk gate for Archway Flows (*.flow.json) pull requests.
+author: Archway AI
+
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  base-ref:
+    description: Git ref or commit SHA for the baseline revision (defaults to PR base SHA, push before SHA, or HEAD~1).
+    required: false
+    default: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}
+  head-ref:
+    description: Git ref or commit SHA for the head revision (defaults to PR head SHA, github.sha, or HEAD).
+    required: false
+    default: ${{ github.event.pull_request.head.sha || github.sha || 'HEAD' }}
+  paths:
+    description: Newline- or comma-separated glob patterns of flow definition files to inspect (supports !negation).
+    required: false
+    default: '**/*.flow.json'
+  fail-on-risk:
+    description: Exit with status 2 when one or more governance risk flags are detected.
+    required: false
+    default: 'true'
+  include-layout:
+    description: Include ui/position layout changes in semantic diff counts.
+    required: false
+    default: 'false'
+  comment-pr:
+    description: Post or update a sticky pull request comment with the Markdown governance report (requires pull-requests write permission).
+    required: false
+    default: 'false'
+  node-version:
+    description: Node.js version used to execute the diff guard.
+    required: false
+    default: '24'
+  working-directory:
+    description: Path to the git repository to inspect.
+    required: false
+    default: '.'
+  config-package:
+    description: Optional explicit path or module specifier for @archwayai/flows-config (auto-detected by default).
+    required: false
+    default: ''
+
+outputs:
+  changed-count:
+    description: Number of matched flow definition files changed between base-ref and head-ref.
+    value: ${{ steps.guard.outputs.changed-count }}
+  risk-count:
+    description: Total governance risk flags detected across all changed flow definitions.
+    value: ${{ steps.guard.outputs.risk-count }}
+  has-risk-flags:
+    description: "'true' when one or more governance risk flags were detected, otherwise 'false'."
+    value: ${{ steps.guard.outputs.has-risk-flags }}
+  summary-markdown:
+    description: Rendered Markdown governance report table.
+    value: ${{ steps.guard.outputs.summary-markdown }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Ensure @archwayai/flows-config is available
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_CONFIG_PACKAGE: ${{ inputs.config-package }}
+      run: |
+        set -euo pipefail
+        if [[ -n "${INPUT_CONFIG_PACKAGE}" ]]; then
+          exit 0
+        fi
+        REPO_FROM_ACTION="$(cd "${ACTION_ROOT}/../../.." 2>/dev/null && pwd || true)"
+        if [[ -n "${REPO_FROM_ACTION}" && -f "${REPO_FROM_ACTION}/packages/config/dist/index.js" ]]; then
+          exit 0
+        fi
+        if [[ -f "${INPUT_WORKING_DIRECTORY}/packages/config/dist/index.js" ]]; then
+          exit 0
+        fi
+        if node -e 'import { createRequire } from "node:module"; import path from "node:path"; const req = createRequire(path.resolve(process.env.INPUT_WORKING_DIRECTORY || ".", "package.json")); req.resolve("@archwayai/flows-config");' >/dev/null 2>&1; then
+          exit 0
+        fi
+        if [[ -n "${REPO_FROM_ACTION}" && -f "${REPO_FROM_ACTION}/packages/config/package.json" ]] && command -v pnpm >/dev/null 2>&1; then
+          pnpm --dir "${REPO_FROM_ACTION}" install --frozen-lockfile --filter @archwayai/flows-config...
+          pnpm --dir "${REPO_FROM_ACTION}" --filter @archwayai/flows-config build
+          exit 0
+        fi
+        echo "Error: @archwayai/flows-config not found. Install @archwayai/flows-config or build packages/config before running flow-diff-guard." >&2
+        exit 1
+
+    - name: Run Archway Flows semantic diff guard
+      id: guard
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_HEAD_REF: ${{ inputs.head-ref }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
+        INPUT_INCLUDE_LAYOUT: ${{ inputs.include-layout }}
+        INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_CONFIG_PACKAGE: ${{ inputs.config-package }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: node "${ACTION_ROOT}/run.mjs"

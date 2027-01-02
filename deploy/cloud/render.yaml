@@ -1,0 +1,171 @@
+# Render Blueprint for Archway Flows (API, Studio, Worker, private Commerce MCP sidecar, Postgres 18).
+#
+# Before first live traffic:
+#   1. Apply sql/migrations.json and sql/setup-app-role.sql against the Postgres 18 database
+#      to create the non-privileged flows_app role (NOSUPERUSER NOBYPASSRLS).
+#   2. Populate DATABASE_URL on flows-api with the flows_app connection string (never the admin user).
+#   3. Point TEMPORAL_ADDRESS on flows-worker at Temporal Cloud or a private Temporal server.
+#   4. Configure Archway Console OAuth (ARCHWAY_CONSOLE_*) on flows-api and flows-studio for public hosts.
+#
+# Credential boundary: Third-party OAuth/API tokens live ONLY on the private commerce-mcp service
+# (or paired Archway Connect / Console), never in Flows Postgres or flow definitions.
+
+databases:
+  - name: archway-flows-pg
+    databaseName: archway_flows
+    user: flows_admin
+    postgresMajorVersion: "18"
+    plan: basic-1gb
+
+services:
+  - type: web
+    name: archway-flows-api
+    runtime: image
+    image:
+      url: ghcr.io/archway-ai/flows-api:latest
+    plan: starter
+    healthCheckPath: /readyz
+    disk:
+      name: flows-blobs
+      mountPath: /var/lib/archway-flows/blobs
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "4101"
+      - key: ARCHWAY_FLOWS_BLOB_DIR
+        value: /var/lib/archway-flows/blobs
+      # Must use the non-privileged flows_app role (NOSUPERUSER NOBYPASSRLS) created by sql/setup-app-role.sql.
+      - key: DATABASE_URL
+        sync: false
+      - key: ARCHWAY_FLOWS_ORG_ID
+        value: org_demo
+      - key: ARCHWAY_FLOWS_INGRESS_ORG_SLUG
+        value: demo
+      - key: ARCHWAY_FLOWS_TOKEN
+        generateValue: true
+      - key: ARCHWAY_FLOWS_INTERNAL_SECRET
+        sync: false
+      - key: ARCHWAY_FLOWS_BRIDGE_SECRET
+        sync: false
+      - key: ARCHWAY_FLOWS_FORWARDED_IP_SECRET
+        sync: false
+      # Internal Render private service URL (full http:// scheme required by flows-api).
+      - key: ARCHWAY_FLOWS_BRIDGE_URL
+        value: http://archway-flows-worker:7234
+      - key: ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION
+        value: "on"
+      # Optional Archway Console OAuth 2.1 PKCE (paired Archway Estate mode)
+      - key: ARCHWAY_CONSOLE_ISSUER
+        sync: false
+      - key: ARCHWAY_CONSOLE_JWKS_URL
+        sync: false
+      - key: ARCHWAY_CONSOLE_RESOURCE_URI
+        sync: false
+      - key: ARCHWAY_CONSOLE_FIRST_PARTY_CLIENT_IDS
+        sync: false
+
+  - type: web
+    name: archway-flows-studio
+    runtime: image
+    image:
+      url: ghcr.io/archway-ai/flows-studio:latest
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4102"
+      # Set to 0 on internet-facing hosts; use ARCHWAY_CONSOLE_* sign-in or reverse-proxy auth.
+      - key: ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY
+        value: "0"
+      # Comma-separated public host[:port] values allowed for Studio POST / hosted form / chat requests.
+      - key: ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS
+        sync: false
+      - key: ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS
+        value: "1"
+      # Shared >=32-byte signing key matching flows-api ARCHWAY_FLOWS_FORWARDED_IP_SECRET.
+      - key: ARCHWAY_FLOWS_FORWARDED_IP_SECRET
+        sync: false
+      # Internal Render service URL (full http:// scheme required by flows-studio).
+      - key: ARCHWAY_FLOWS_API_URL
+        value: http://archway-flows-api:4101
+      - key: ARCHWAY_CONSOLE_URL
+        sync: false
+      - key: ARCHWAY_CONSOLE_JWKS_URL
+        sync: false
+      - key: ARCHWAY_CONSOLE_CLIENT_ID
+        sync: false
+      - key: ARCHWAY_CONSOLE_RESOURCE_URI
+        sync: false
+      - key: ARCHWAY_CONSOLE_REDIRECT_URI
+        sync: false
+      - key: ARCHWAY_CONSOLE_COOKIE_KEYS
+        sync: false
+
+  - type: pserv
+    name: archway-flows-commerce-mcp
+    runtime: image
+    image:
+      url: ghcr.io/archway-ai/flows-commerce-mcp:latest
+    plan: starter
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "4105"
+      # Shared internal bearer token matching ARCHWAY_CONNECT_TOKEN on flows-worker.
+      - key: COMMERCE_MCP_TOKEN
+        sync: false
+      # Runs simulated fixtures until a real provider token or sealed AES-256-GCM vault is configured.
+      - key: COMMERCE_MCP_DEMO_MODE
+        value: "1"
+      - key: COMMERCE_MCP_CREDENTIALS_FILE
+        sync: false
+      - key: COMMERCE_MCP_MASTER_KEY
+        sync: false
+
+  - type: pserv
+    name: archway-flows-worker
+    runtime: image
+    image:
+      url: ghcr.io/archway-ai/flows-worker:latest
+    plan: starter
+    envVars:
+      - key: RUST_LOG
+        value: info
+      - key: ARCHWAY_FLOWS_BRIDGE_BIND
+        value: 0.0.0.0:7234
+      - key: TEMPORAL_ADDRESS
+        sync: false
+      - key: TEMPORAL_NAMESPACE
+        value: default
+      - key: TEMPORAL_TASK_QUEUE
+        value: archway-flows
+      # Internal Render service URL (full http:// scheme required by flows-worker).
+      - key: ARCHWAY_FLOWS_API_URL
+        value: http://archway-flows-api:4101
+      - key: ARCHWAY_FLOWS_INTERNAL_SECRET
+        sync: false
+      - key: ARCHWAY_FLOWS_BRIDGE_SECRET
+        sync: false
+      # Built-in standalone HMAC approvals; set ACTION_LEDGER_URL + ACTION_LEDGER_API_KEY to pair with Action Ledger.
+      - key: ARCHWAY_FLOWS_STANDALONE_APPROVALS
+        value: "1"
+      - key: ACTION_LEDGER_URL
+        sync: false
+      - key: ACTION_LEDGER_API_KEY
+        sync: false
+      # Swap to paired Archway Connect (mcp-server) URL/token when running inside Archway Estate.
+      - key: ARCHWAY_CONNECT_URL
+        value: http://archway-flows-commerce-mcp:4105/api/mcp
+      - key: ARCHWAY_CONNECT_TOKEN
+        sync: false
