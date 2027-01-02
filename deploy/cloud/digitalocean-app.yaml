@@ -7,13 +7,56 @@
 #   1. Apply sql/migrations.json and sql/setup-app-role.sql to create the non-privileged
 #      flows_app role (NOSUPERUSER NOBYPASSRLS) and set DATABASE_URL on flows-api accordingly.
 #   2. Point TEMPORAL_ADDRESS on flows-worker at Temporal Cloud or a self-hosted Temporal cluster.
-#   3. Keep commerce-mcp (4105) and flows-worker (7234) on internal_ports only (never public ingress).
+#   3. Keep flows-worker (7234) on internal_ports only (never public ingress). commerce-mcp (4105)
+#      is routed over TLS HTTPS at /commerce-mcp with mandatory >=32-byte COMMERCE_MCP_TOKEN Bearer
+#      auth so flows-worker's GuardedDns SSRF guard stays active without weakening RFC 1918 checks.
 #   4. Configure ARCHWAY_CONSOLE_* on flows-api and flows-studio for public Studio authentication.
-#   5. Set the same >=32-byte bearer token for COMMERCE_MCP_TOKEN, ARCHWAY_CONNECT_TOKEN, and
-#      ARCHWAY_CONNECT_TOKEN_DEMO.
+#   5. Set the same >=32-byte random bearer token for COMMERCE_MCP_TOKEN, ARCHWAY_CONNECT_TOKEN,
+#      and ARCHWAY_CONNECT_TOKEN_DEMO, and populate ARCHWAY_FLOWS_CONNECT_BINDINGS + ARCHWAY_CONNECT_URL
+#      with your app's public HTTPS URL (https://<your-app-domain>/commerce-mcp/api/mcp) or an
+#      external HTTPS Archway Connect URL.
 
 name: archway-flows
 region: nyc
+
+ingress:
+  rules:
+    - match:
+        path:
+          prefix: /commerce-mcp
+      component:
+        name: commerce-mcp
+        preserve_path_prefix: false
+    - match:
+        path:
+          prefix: /v1
+      component:
+        name: flows-api
+        preserve_path_prefix: true
+    - match:
+        path:
+          prefix: /.well-known
+      component:
+        name: flows-api
+        preserve_path_prefix: true
+    - match:
+        path:
+          prefix: /llms.txt
+      component:
+        name: flows-api
+        preserve_path_prefix: true
+    - match:
+        path:
+          prefix: /readyz
+      component:
+        name: flows-api
+        preserve_path_prefix: true
+    - match:
+        path:
+          prefix: /
+      component:
+        name: flows-studio
+        preserve_path_prefix: true
 
 databases:
   - name: archway-flows-pg
@@ -129,6 +172,9 @@ services:
         type: SECRET
         value: ""
 
+  # HTTPS-routed service (/commerce-mcp -> strip prefix -> :4105) protected by strong Bearer auth
+  # (COMMERCE_MCP_TOKEN >=32 random bytes, 401 fail-closed) so flows-worker's GuardedDns SSRF guard
+  # reaches it over public TLS instead of failing on private RFC 1918 service DNS.
   - name: commerce-mcp
     image:
       registry_type: GHCR
@@ -137,8 +183,12 @@ services:
       tag: latest
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-0.5gb
-    internal_ports:
-      - 4105
+    http_port: 4105
+    health_check:
+      http_path: /healthz
+      initial_delay_seconds: 15
+      period_seconds: 15
+      timeout_seconds: 5
     envs:
       - key: NODE_ENV
         value: production
@@ -194,16 +244,20 @@ services:
         value: "1"
       - key: ARCHWAY_FLOWS_STANDALONE_APPROVALS
         value: "1"
-      # Static Connect binding so org_demo / store-primary resolves without ProfileUnconfigured.
-      # Note: flows-worker's outbound SSRF guard blocks RFC 1918 private IPs for Connect calls;
-      # swap this URL to an authenticated HTTPS Archway Connect / MCP endpoint in split-container production.
+      # Required operator-supplied SSRF-safe public TLS Connect binding (orgId, profileSlug, url, tokenEnv).
+      # Never use private-network HTTP URLs (blocked by GuardedDns). Set to your App Platform HTTPS route
+      # or a dedicated HTTPS Archway Connect URL:
+      #   [{"orgId":"org_demo","profileSlug":"store-primary","url":"https://<your-app-domain>/commerce-mcp/api/mcp","tokenEnv":"ARCHWAY_CONNECT_TOKEN_DEMO"}]
       - key: ARCHWAY_FLOWS_CONNECT_BINDINGS
-        value: '[{"orgId":"org_demo","profileSlug":"store-primary","url":"http://commerce-mcp:4105/api/mcp","tokenEnv":"ARCHWAY_CONNECT_TOKEN_DEMO"}]'
+        type: SECRET
+        value: ""
       - key: ARCHWAY_CONNECT_TOKEN_DEMO
         type: SECRET
         value: ""
+      # Public TLS Connect/MCP URL matching ARCHWAY_FLOWS_CONNECT_BINDINGS:
+      #   https://<your-app-domain>/commerce-mcp/api/mcp
       - key: ARCHWAY_CONNECT_URL
-        value: http://commerce-mcp:4105/api/mcp
+        value: ""
       - key: ARCHWAY_CONNECT_TOKEN
         type: SECRET
         value: ""

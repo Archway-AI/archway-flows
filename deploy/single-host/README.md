@@ -7,20 +7,42 @@ This directory ships a turnkey Docker Compose launcher (`up.sh`), hardened syste
 Run the full standalone stack (Postgres 18 with FORCE RLS, Temporal, `commerce-mcp`, `flows-api`, `flows-worker`, and `flows-studio`) on loopback with generated mode-600 secrets:
 
 ```sh
-# Auto-detects pullable prebuilt GHCR images (docker-compose.prebuilt.yml) and falls back to local build (compose.quickstart.yml) only on manifest/pull failure
+# Auto-probes pullable prebuilt GHCR images (docker-compose.prebuilt.yml, default tag: latest)
+# and falls back to local build (compose.quickstart.yml) only on manifest/pull failure
 ./deploy/single-host/up.sh
 
-# Explicitly pull prebuilt multi-arch GHCR images (fast startup once GHCR packages are public)
+# Explicitly pull prebuilt multi-arch GHCR images (all 5 targets on linux/amd64 and linux/arm64)
 ./deploy/single-host/up.sh --prebuilt
 
-# Pin a specific release or commit tag from GHCR
-./deploy/single-host/up.sh --prebuilt --tag v0.1.0
+# Pin a specific 5-image release tag (v0.2.0+) or main commit tag (sha-<40-hex>) from GHCR
+# (Note: v0.1.0 predates flows-commerce-mcp and flows-agent-worker)
+./deploy/single-host/up.sh --prebuilt --tag v0.2.0
+./deploy/single-host/up.sh --prebuilt --tag sha-<40-hex-commit>
 
 # Explicitly build all containers locally from source
 ./deploy/single-host/up.sh --build
 ```
 
-`docker-compose.prebuilt.yml` (and `compose.ghcr.yml`) share the same service names, volumes (`quickstart-pg-data`, `quickstart-temporal-data`, `quickstart-blobs`), environment variables, and `/sql/migrations.json` bootstrap as `compose.quickstart.yml`, so you can switch between `--prebuilt` and `--build` without losing state. Image pull (`docker compose pull`) is separated from service startup (`docker compose up -d --no-build --wait`): once prebuilt images pull cleanly, any startup, healthcheck, or migration failure exits non-zero immediately with container `ps`/`logs` commands rather than falling back to a local `--build`. For managed cloud PaaS templates (Fly.io, Render, Railway, DigitalOcean App Platform), see [`../cloud/README.md`](../cloud/README.md).
+`docker-compose.prebuilt.yml` is the single canonical prebuilt Compose stack (with `compose.ghcr.yml` maintained as a thin `include:` compatibility wrapper rendering identically on both the default profile and `--profile agents`). It shares the exact same service names, volumes (`quickstart-pg-data`, `quickstart-temporal-data`, `quickstart-blobs`), environment variables, and `/sql/migrations.json` bootstrap as `compose.quickstart.yml`, so you can switch between `--prebuilt` and `--build` without losing state. Image pull (`docker compose pull`) is separated from service startup (`docker compose up -d --no-build --wait`): once prebuilt images pull cleanly, any startup, healthcheck, or migration failure exits non-zero immediately with container `ps`/`logs` commands rather than falling back to a local `--build`. If `.env` already sets a non-blank `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON`, `up.sh` preserves multi-org ingress without generating a conflicting `ARCHWAY_FLOWS_WEBHOOK_SECRET`. For managed cloud PaaS templates (Fly.io, Render, Railway, DigitalOcean App Platform), see [`../cloud/README.md`](../cloud/README.md).
+
+### Customizing Compose worker tokens, Temporal ports, drain overrides, and the `agents` profile
+
+Both `docker-compose.prebuilt.yml` and `compose.quickstart.yml` forward `TEMPORAL_ADDRESS` (default `temporal:7233`), `TEMPORAL_PORT` (falling back to `FLOWS_TEMPORAL_PORT`, then `7233`), `ARCHWAY_CONNECT_TOKEN_DEMO`, `ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED`, and `ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE` to `flows-worker`, and forward `ARCHWAY_FLOWS_API_URL`, `ARCHWAY_FLOWS_STANDALONE_APPROVALS`, `ACTION_LEDGER_URL`, and `ACTION_LEDGER_API_KEY` to `agent-worker` under `--profile agents`.
+
+For additional per-org `ARCHWAY_CONNECT_TOKEN_<ORG>` secrets or a dedicated Temporal drain override without editing the tracked Compose files, layer a local `compose.override.yml`:
+
+```yaml
+services:
+  flows-worker:
+    environment:
+      # Forward extra per-tenant Connect bearer tokens referenced by ARCHWAY_FLOWS_CONNECT_BINDINGS
+      ARCHWAY_CONNECT_TOKEN_ACME: "${ARCHWAY_CONNECT_TOKEN_ACME:?Set ARCHWAY_CONNECT_TOKEN_ACME in .env}"
+      # Optional: run a dedicated drain worker on an isolated queue (never on default prod queues)
+      # TEMPORAL_TASK_QUEUE: "archway-flows-drain-0b082ad0"
+      # ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED: "1"
+```
+
+Run with `docker compose -f docker-compose.prebuilt.yml -f compose.override.yml up -d --no-build --wait` (or add `--profile agents` to start `agent-worker`).
 
 ## Bare-Metal Systemd Prerequisites
 

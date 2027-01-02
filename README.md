@@ -53,12 +53,14 @@ Run `pnpm run demo:durable-recovery` for the 90-second durable recovery sequence
 
 ## PR governance in 5 lines of YAML
 
-Block unreviewed commerce risk in pull requests with the bundled [`.github/actions/flow-diff-guard`](.github/actions/flow-diff-guard/README.md) composite action (powered by `archway-flows diff --fail-on-risk`). It ignores cosmetic JSON key sorting and Studio layout coordinates while failing (exit code `2`) on newly activated writes (`new_external_write` / `external_write_activated`), removed approval gates (`removed_approval_gate`), weakened `onError` policies, or changed tool and agent-loop `schemaHash` pins (`tool_schema_pin_changed`):
+Block unreviewed commerce risk in pull requests with the bundled [`.github/actions/flow-diff-guard`](.github/actions/flow-diff-guard/README.md) composite action (powered by `archway-flows diff --fail-on-risk`). By default it inspects both `**/*.flow.json` definitions and `**/archway.flows.config.json` deployment envelopes (`archway.flows.config.v1`), ignoring cosmetic JSON key sorting and Studio layout coordinates while failing (exit code `2`) on newly activated writes (`new_external_write` / `external_write_activated`), removed approval gates (`removed_approval_gate`), weakened `onError` policies, or changed tool and agent-loop `schemaHash` pins (`tool_schema_pin_changed`):
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
 - uses: Archway-AI/archway-flows/.github/actions/flow-diff-guard@main
   with:
-    paths: '**/*.flow.json'
     fail-on-risk: 'true'
     comment-pr: 'true'
 ```
@@ -104,14 +106,16 @@ Measured locally with `pnpm run bench` (`scripts/bench-core.mjs`), `pnpm run flo
 Start PostgreSQL 18 (`FORCE ROW LEVEL SECURITY`), schema bootstrap (`db-init`), Temporal, the bundled Commerce MCP sidecar (88 executable tools across 25 built-in providers — 26 Shopify Admin `2026-10` + 62 across 24 ecosystem providers — with demo fixtures enabled until real provider keys are added, 2026 Shopify Dev Dashboard 24-hour client-credentials auto-refresh, side-effect-safe 429/502/503 and Shopify GraphQL `THROTTLED` backoff, an OpenAPI pack runtime, and an AES-256-GCM encrypted sidecar credentials vault), `flows-api`, `flows-worker` (with standalone built-in HMAC-signed approvals active by default when `ACTION_LEDGER_URL` is unset), and `flows-studio` in one command. The script generates a mode-600 `.env` with strong local secrets on first run and preserves your existing `.env` on reruns:
 
 ```sh
-# Auto-detects prebuilt multi-arch GHCR images (compose.ghcr.yml) for fast boot
-# and falls back cleanly to local source build (compose.quickstart.yml) if unavailable:
+# Auto-probes pullable prebuilt multi-arch GHCR images (docker-compose.prebuilt.yml,
+# default tag: latest) and falls back cleanly to local source build (compose.quickstart.yml)
+# only if manifest inspection or image pull fails:
 ./deploy/single-host/up.sh
 
 # Or choose explicitly:
-./deploy/single-host/up.sh --prebuilt            # fast pull via compose.ghcr.yml
-./deploy/single-host/up.sh --build               # build locally via compose.quickstart.yml
-./deploy/single-host/up.sh --prebuilt --tag v0.2.0
+./deploy/single-host/up.sh --prebuilt                     # fast pull via docker-compose.prebuilt.yml
+./deploy/single-host/up.sh --build                        # build locally via compose.quickstart.yml
+./deploy/single-host/up.sh --prebuilt --tag v0.2.0        # pin a 5-image release tag
+./deploy/single-host/up.sh --prebuilt --tag sha-<40-hex>  # pin a main commit build
 ```
 
 Verify readiness, save a draft flow, and run a zero-write dry-run simulation:
@@ -124,9 +128,9 @@ curl -fsS -X POST http://127.0.0.1:4101/v1/flows -H "Authorization: Bearer $ARCH
 curl -fsS -X POST http://127.0.0.1:4101/v1/flows/hello-sim/simulate -H "Authorization: Bearer $ARCHWAY_FLOWS_TOKEN" -H "Content-Type: application/json" -d '{"triggerPayload":{"warehouse":"pdx"}}'
 ```
 
-All ports bind to `127.0.0.1` by default (`4102` for `flows-studio`, `4101` for `flows-api`, `4105` for `commerce-mcp`, `8233` for Temporal UI, `7233` for Temporal gRPC, and `5439` for PostgreSQL 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry as `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, `ghcr.io/archway-ai/flows-worker`, and `ghcr.io/archway-ai/flows-commerce-mcp` (`compose.ghcr.yml`); if private registry visibility requires authentication on your host, run `docker login ghcr.io` before `--prebuilt`, or let `up.sh` fall back automatically to local `--build` (`compose.quickstart.yml`).
+All ports bind to `127.0.0.1` by default (`4102` for `flows-studio`, `4101` for `flows-api`, `4105` for `commerce-mcp`, `8233` for Temporal UI, `7233` for Temporal gRPC, and `5439` for PostgreSQL 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry for all five targets — `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, `ghcr.io/archway-ai/flows-worker`, `ghcr.io/archway-ai/flows-commerce-mcp`, and optional `ghcr.io/archway-ai/flows-agent-worker` (`--profile agents`) — and wired into the canonical [`docker-compose.prebuilt.yml`](docker-compose.prebuilt.yml) (`compose.ghcr.yml` is a thin compatibility alias). Default prebuilt tag is `latest` (use `latest`, `v0.2.0+`, or `sha-<40-hex>`; `v0.1.0` predates `flows-commerce-mcp` and `flows-agent-worker`). If private registry visibility requires authentication on your host, run `docker login ghcr.io` before `--prebuilt`, or let `up.sh` fall back automatically to local `--build` (`compose.quickstart.yml`).
 
-- **Managed cloud deploy templates:** Ship on **Fly.io**, **Render**, **Railway**, or **DigitalOcean App Platform** with production-honest Postgres 18, private sidecar networking, and health-check manifests in **[deploy/cloud/README.md](deploy/cloud/README.md)**.
+- **Managed cloud deploy templates:** Ship on **Fly.io**, **Render**, **Railway**, or **DigitalOcean App Platform** with production-honest Postgres 18, SSRF-safe authenticated TLS `commerce-mcp` / Archway Connect networking, and health-check manifests in **[deploy/cloud/README.md](deploy/cloud/README.md)**.
 - **Single-host Linux systemd & nightly backups:** See **[deploy/single-host/README.md](deploy/single-host/README.md)** and the [database guide](docs/database.md#privilege-manifest-and-timing).
 
 ### Starter templates: standalone OSS vs paired Archway Estate
@@ -161,7 +165,7 @@ Every command below runs from the repository root after `pnpm install && pnpm ru
 | Architecture, SQL `FORCE RLS`, determinism & OSS license checks | `pnpm check` (`node scripts/check-invariants.mjs`) | Verifies PostgreSQL 18 `FORCE RLS`, zero credential columns in SQL, Temporal workflow determinism, 0 enterprise dirs, and permissive OSS licenses |
 | Documentation & CLI command drift check | `node scripts/check-doc-drift.mjs` | Verifies tool counts, quickstart commands, Recharge V2 vs legacy webhook accuracy, canonical 166 active ISO-4217 Table A.1 decimal codes, Klaviyo revision drift in optional `packages/commerce-mcp/README.md` and `examples/standalone/README.md` when present, and executes `node packages/cli/dist/index.js --version` |
 | Standalone stack E2E verification (Developer preview, mock-backed) | `node scripts/e2e-standalone-stack.mjs` | Runs mock-backed multi-process verification across `commerce-mcp`, `flows-api`, and an optional Rust Temporal worker against controlled loopback mock servers (`demo` vs Shopify-only live discovery and `10/10` standalone `connect-tool-digest/v1` parity). Distinct from live external vendor store qualification; verify on a Shopify Partners development store before production cutover |
-| One-command self-hosted stack | `./deploy/single-host/up.sh` | Generates mode-600 `.env`, auto-selects prebuilt GHCR (`compose.ghcr.yml`) or local build (`compose.quickstart.yml`), and starts Postgres 18, Temporal, `commerce-mcp`, `flows-api`, `flows-worker`, and `flows-studio` on `127.0.0.1` |
+| One-command self-hosted stack | `./deploy/single-host/up.sh` | Generates mode-600 `.env`, auto-probes pullable prebuilt GHCR images (`docker-compose.prebuilt.yml`, default tag `latest`; `compose.ghcr.yml` is a compatibility alias) and falls back to local `--build` (`compose.quickstart.yml`) only on manifest/pull failure, and starts Postgres 18, Temporal, `commerce-mcp`, `flows-api`, `flows-worker`, and `flows-studio` on `127.0.0.1` |
 | Isolated sandbox, Rust kernel & fair-queue benchmarks | `node scripts/bench/run-all.mjs` | Reproduces warm/cold QuickJS-NG, native Rust kernel, and Temporal per-tenant fair-queue measurements ([methodology](docs/BENCHMARKS.md)) |
 
 ## What works without an Archway account?
@@ -169,7 +173,7 @@ Every command below runs from the repository root after `pnpm install && pnpm ru
 | Capability | Works without an Archway account? | Standalone behavior |
 | --- | --- | --- |
 | CLI importers (`import-shopify-flow`, `import-n8n`, `import-openapi`), `validate`, `diff --fail-on-risk`, `doctor`, zero-write `test --dry-run` | **Yes (zero Docker, zero Rust)** | Runs locally via `pnpm run flows ...` or `node packages/cli/dist/index.js ...` with bundled Top-25 descriptors and bounded JS `code` evaluation |
-| Full self-hosted stack (`flows-api`, `flows-worker`, `flows-studio`, PostgreSQL 18 `FORCE RLS`, Temporal) | **Yes** | `./deploy/single-host/up.sh` bootstraps local secrets, auto-pulls GHCR images (`compose.ghcr.yml`) or builds locally (`compose.quickstart.yml`), and binds all services to `127.0.0.1` |
+| Full self-hosted stack (`flows-api`, `flows-worker`, `flows-studio`, PostgreSQL 18 `FORCE RLS`, Temporal) | **Yes** | `./deploy/single-host/up.sh` bootstraps local secrets, auto-probes prebuilt GHCR images (`docker-compose.prebuilt.yml`, default `latest`) or falls back to local build (`compose.quickstart.yml`), and binds all services to `127.0.0.1` |
 | Commerce connectors & credential custody | **Yes** | Bundled Apache-2.0 `commerce-mcp` sidecar (88 executable tools across 25 built-in providers — 26 Shopify Admin `2026-10` with 24h Dev Dashboard client-credentials auto-refresh and GraphQL `THROTTLED` cost-bucket retry + 62 across 24 ecosystem providers, HTTP 429 `Retry-After` backoff, OpenAPI 3.x packs, AES-256-GCM vault outside Flows Postgres) |
 | Agent-First MCP (`POST /v1/mcp/agent`, `/v1/mcp/control-plane`, `/v1/mcp`, `/.well-known/agent-card.json`) | **Yes** | Connects Claude Code, Cursor, Codex, or custom MCP clients with standalone bearer tokens ([Agent-First Guide](docs/AGENT-FIRST-GUIDE.md)) |
 | Human approvals (`approval` nodes) | **Yes** | Built-in HMAC-SHA256-signed local warrants (`ARCHWAY_FLOWS_STANDALONE_APPROVALS=1` when `ACTION_LEDGER_URL` is unset) |
@@ -263,7 +267,7 @@ flowchart LR
 
 - [Agent-first guide](docs/AGENT-FIRST-GUIDE.md) covers connecting Claude Code, Cursor, Codex, and custom MCP clients to `flows-api` (`POST /v1/mcp/agent`, `/v1/mcp/control-plane`, `/v1/mcp`) and `commerce-mcp`, governed `agent_loop` warrant schema pins, `diff --fail-on-risk` CI gating, and standalone-to-estate interoperability.
 - [Shopify dev-store quickstart](docs/SHOPIFY-QUICKSTART.md) walks through creating a 2026 Shopify Dev Dashboard (`dev.shopify.com`) app on a Partners development store with 14 minimal Admin GraphQL `2026-10` scopes (including `write_publications`, `write_draft_orders`, `write_order_edits`, `write_merchant_managed_fulfillment_orders`, `write_assigned_fulfillment_orders`, and `write_third_party_fulfillment_orders`), sealing `SHOPIFY_CLIENT_ID`/`SHOPIFY_CLIENT_SECRET` with `node packages/commerce-mcp/dist/seal-cli.js` (or global `archway-commerce-mcp-seal`) and mounting `./vault.enc.json` via `compose.override.yml`, running a copy-pasteable 1-store, 1-test-order VIP tagging tutorial (`examples/standalone/shopify-webhook-vip-order-tag.flow.json`), importing and dry-running a `.flow` export, running standalone built-in approvals with `examples/standalone/shopify-webhook-high-value-hold-slack.flow.json`, and testing a mid-wait Temporal worker restart.
-- [Cloud deployment templates](deploy/cloud/README.md) provides ready-to-deploy manifests for Fly.io, Render, Railway, and DigitalOcean App Platform alongside prebuilt GHCR images (`compose.ghcr.yml`).
+- [Cloud deployment templates](deploy/cloud/README.md) provides ready-to-deploy manifests for Fly.io, Render, Railway, and DigitalOcean App Platform alongside canonical prebuilt GHCR images (`docker-compose.prebuilt.yml`; `compose.ghcr.yml` is a thin compatibility alias).
 - [PR diff guard GitHub Action](.github/actions/flow-diff-guard/README.md) documents inputs, outputs, sticky PR comments, and exit-code-2 risk gating for `*.flow.json` pull requests.
 - [Production readiness operations guide](docs/PRODUCTION-READINESS.md) consolidates PostgreSQL 18 and encrypted blob backup/restore drills (`deploy/single-host/backup.test.sh`), Phase 2 soak and runtime benchmarks (`scripts/soak-phase2.mjs`), credential vault rotation, Temporal worker restart and replay safety (`replay_origin_main_compat`), local source-build vs authenticated GHCR image guidance, and the Gate D 30-day controlled live production soak checklist (Developer preview).
 - [Backup and restore runbook](docs/BACKUP-AND-RESTORE.md) provides copy-pasteable PostgreSQL 18 `pg_dump`/`pg_restore`, Temporal persistence, encrypted `commerce-mcp` vault, and blob backups plus an isolated restore verification drill (`FORCE RLS`, `archway-flows list`, and immutability triggers).

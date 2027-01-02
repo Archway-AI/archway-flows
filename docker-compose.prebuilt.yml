@@ -1,11 +1,14 @@
-# Prebuilt GHCR Docker Compose stack for Archway Flows (zero local builds).
+# Canonical prebuilt GHCR Docker Compose stack for Archway Flows (zero local builds).
 #
 # Pulls multi-arch (linux/amd64, linux/arm64) images published by
 # .github/workflows/publish-images.yml instead of building locally from source.
 # Pulling requires public or authenticated GHCR image access for the selected
-# tag (FLOWS_IMAGE_TAG or ARCHWAY_FLOWS_IMAGE_TAG, defaulting to v0.1.0).
+# 5-image tag (FLOWS_IMAGE_TAG or ARCHWAY_FLOWS_IMAGE_TAG, defaulting to latest).
+# Note: v0.1.0 predates flows-commerce-mcp and flows-agent-worker; pin latest,
+# v0.2.0+, or a main commit tag (sha-<40-hex>).
 #
 # Note: `db-init` mounts `./sql:/sql:ro` from the repository checkout.
+# `compose.ghcr.yml` is a thin `include:` compatibility wrapper around this file.
 #
 # Recommended entrypoint (generates .env and starts the stack):
 #   ./deploy/single-host/up.sh --prebuilt
@@ -14,8 +17,9 @@
 #   docker compose -f docker-compose.prebuilt.yml pull
 #   docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
 #
-# Pin a release or commit tag with FLOWS_IMAGE_TAG (defaults to v0.1.0):
-#   FLOWS_IMAGE_TAG=v0.1.0 docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
+# Pin a release or commit tag with FLOWS_IMAGE_TAG (defaults to latest):
+#   FLOWS_IMAGE_TAG=v0.2.0 docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
+#   FLOWS_IMAGE_TAG=sha-<40-hex-commit> docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
 #
 # To build from local source instead, use compose.quickstart.yml (or ./deploy/single-host/up.sh --build).
 #
@@ -155,7 +159,7 @@ services:
         condition: service_completed_successfully
     command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--ui-port", "8233", "--db-filename", "/data/temporal.db"]
     ports:
-      - "127.0.0.1:${TEMPORAL_PORT:-7233}:7233"
+      - "127.0.0.1:${TEMPORAL_PORT:-${FLOWS_TEMPORAL_PORT:-7233}}:7233"
       - "127.0.0.1:${TEMPORAL_UI_PORT:-8233}:8233"
     volumes:
       - quickstart-temporal-data:/data
@@ -178,7 +182,7 @@ services:
       - "mkdir -p /blobs && chown 1000:1050 /blobs && chmod 2770 /blobs && find /blobs -mindepth 1 -maxdepth 1 -type d ! -type l -exec chgrp 1050 {} + -exec chmod 2770 {} + && find /blobs -mindepth 2 -maxdepth 2 -type f -name '*.blob' ! -type l -exec chgrp 1050 {} + -exec chmod 0640 {} +"
 
   flows-api:
-    image: "ghcr.io/archway-ai/flows-api:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-v0.1.0}}"
+    image: "ghcr.io/archway-ai/flows-api:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
     depends_on:
       db-init:
         condition: service_completed_successfully
@@ -237,7 +241,7 @@ services:
       retries: 20
 
   commerce-mcp:
-    image: "ghcr.io/archway-ai/flows-commerce-mcp:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-v0.1.0}}"
+    image: "ghcr.io/archway-ai/flows-commerce-mcp:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
     networks:
       default:
         aliases:
@@ -286,7 +290,7 @@ services:
       retries: 20
 
   flows-worker:
-    image: "ghcr.io/archway-ai/flows-worker:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-v0.1.0}}"
+    image: "ghcr.io/archway-ai/flows-worker:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
     network_mode: "service:commerce-mcp"
     depends_on:
       commerce-mcp:
@@ -301,7 +305,7 @@ services:
       - quickstart-blobs:/var/lib/archway-flows/blobs
     environment:
       RUST_LOG: "${RUST_LOG:-info}"
-      TEMPORAL_ADDRESS: "temporal:7233"
+      TEMPORAL_ADDRESS: "${TEMPORAL_ADDRESS:-temporal:7233}"
       TEMPORAL_NAMESPACE: "${TEMPORAL_NAMESPACE:-default}"
       TEMPORAL_TASK_QUEUE: "${TEMPORAL_TASK_QUEUE:-archway-flows}"
       ARCHWAY_FLOWS_API_URL: "http://flows-api:3000"
@@ -312,12 +316,15 @@ services:
       ARCHWAY_FLOWS_SINGLE_TENANT_DEV: "${ARCHWAY_FLOWS_SINGLE_TENANT_DEV:-1}"
       ARCHWAY_FLOWS_STANDALONE_APPROVALS: "${ARCHWAY_FLOWS_STANDALONE_APPROVALS:-1}"
       ARCHWAY_FLOWS_CONNECT_BINDINGS: "${ARCHWAY_FLOWS_CONNECT_BINDINGS:-}"
+      ARCHWAY_CONNECT_TOKEN_DEMO: "${ARCHWAY_CONNECT_TOKEN_DEMO:-}"
       ARCHWAY_CONNECT_URL: "${ARCHWAY_CONNECT_URL:-http://127.0.0.1:4105/api/mcp}"
       ARCHWAY_CONNECT_TOKEN: "${ARCHWAY_CONNECT_TOKEN:-${COMMERCE_MCP_TOKEN:?Set COMMERCE_MCP_TOKEN in .env}}"
       ACTION_LEDGER_URL: "${ACTION_LEDGER_URL:-}"
       ACTION_LEDGER_API_KEY: "${ACTION_LEDGER_API_KEY:-}"
       ARCHWAY_FLOWS_AGENT_WORKER_URL:
       ARCHWAY_FLOWS_WORKER_THREADS: "${ARCHWAY_FLOWS_WORKER_THREADS:-4}"
+      ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED: "${ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED:-}"
+      ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE: "${ARCHWAY_FLOWS_DRAIN_CONFIRM_DEFAULT_QUEUE:-}"
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/7234 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"ok.:true\" <&3'"]
       interval: 5s
@@ -326,7 +333,7 @@ services:
 
   agent-worker:
     profiles: ["agents"]
-    image: "ghcr.io/archway-ai/flows-agent-worker:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-v0.1.0}}"
+    image: "ghcr.io/archway-ai/flows-agent-worker:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
     network_mode: "service:commerce-mcp"
     depends_on:
       commerce-mcp:
@@ -334,7 +341,11 @@ services:
     environment:
       HOST: "127.0.0.1"
       PORT: "4106"
+      ARCHWAY_FLOWS_API_URL: "http://flows-api:3000"
       ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
+      ARCHWAY_FLOWS_STANDALONE_APPROVALS: "${ARCHWAY_FLOWS_STANDALONE_APPROVALS:-1}"
+      ACTION_LEDGER_URL: "${ACTION_LEDGER_URL:-}"
+      ACTION_LEDGER_API_KEY: "${ACTION_LEDGER_API_KEY:-}"
       ARCHWAY_AGENT_LLM_BASE_URL: "${ARCHWAY_AGENT_LLM_BASE_URL:-}"
       ARCHWAY_AGENT_LLM_API_KEY: "${ARCHWAY_AGENT_LLM_API_KEY:-}"
       ARCHWAY_AGENT_LLM_MODEL: "${ARCHWAY_AGENT_LLM_MODEL:-gpt-4o-mini}"
@@ -348,7 +359,7 @@ services:
       retries: 20
 
   flows-studio:
-    image: "ghcr.io/archway-ai/flows-studio:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-v0.1.0}}"
+    image: "ghcr.io/archway-ai/flows-studio:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
     depends_on:
       flows-api:
         condition: service_healthy

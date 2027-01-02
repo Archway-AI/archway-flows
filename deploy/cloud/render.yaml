@@ -1,4 +1,4 @@
-# Render Blueprint for Archway Flows (API, Studio, Worker, private Commerce MCP sidecar, Postgres 18).
+# Render Blueprint for Archway Flows (API, Studio, authenticated TLS Commerce MCP, private Worker, Postgres 18).
 #
 # Before first live traffic:
 #   1. Apply sql/migrations.json and sql/setup-app-role.sql against the Postgres 18 database
@@ -6,10 +6,14 @@
 #   2. Populate DATABASE_URL on flows-api with the flows_app connection string (never the admin user).
 #   3. Point TEMPORAL_ADDRESS on flows-worker at Temporal Cloud or a private Temporal server.
 #   4. Configure Archway Console OAuth (ARCHWAY_CONSOLE_*) on flows-api and flows-studio for public hosts.
-#   5. Set the same >=32-byte bearer token for COMMERCE_MCP_TOKEN, ARCHWAY_CONNECT_TOKEN, and
-#      ARCHWAY_CONNECT_TOKEN_DEMO so flows-worker authenticates to the private commerce-mcp sidecar.
+#   5. Set the same >=32-byte random bearer token for COMMERCE_MCP_TOKEN, ARCHWAY_CONNECT_TOKEN, and
+#      ARCHWAY_CONNECT_TOKEN_DEMO. commerce-mcp is deployed as a TLS-fronted `web` service protected
+#      by timing-safe Bearer authentication (401 fail-closed on missing/invalid tokens) so flows-worker's
+#      GuardedDns SSRF protection stays enabled without weakening RFC 1918 / cloud metadata blocks.
+#   6. Populate ARCHWAY_FLOWS_CONNECT_BINDINGS and ARCHWAY_CONNECT_URL on flows-worker with the
+#      public HTTPS URL of archway-flows-commerce-mcp (or your external Archway Connect HTTPS URL).
 #
-# Credential boundary: Third-party OAuth/API tokens live ONLY on the private commerce-mcp service
+# Credential boundary: Third-party OAuth/API tokens live ONLY on the commerce-mcp service
 # (or paired Archway Connect / Console), never in Flows Postgres or flow definitions.
 
 databases:
@@ -111,12 +115,16 @@ services:
       - key: ARCHWAY_CONSOLE_COOKIE_KEYS
         sync: false
 
-  - type: pserv
+  # Authenticated TLS web service (NOT a private pserv) because flows-worker's GuardedDns SSRF guard
+  # blocks RFC 1918 private IPs on Connect calls. /api/mcp and /api/credentials/resolve require
+  # timing-safe Bearer auth via COMMERCE_MCP_TOKEN (>=32 random bytes) and fail closed with HTTP 401.
+  - type: web
     name: archway-flows-commerce-mcp
     runtime: image
     image:
       url: ghcr.io/archway-ai/flows-commerce-mcp:latest
     plan: starter
+    healthCheckPath: /healthz
     envVars:
       - key: NODE_ENV
         value: production
@@ -124,7 +132,7 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: "4105"
-      # Shared internal bearer token matching ARCHWAY_CONNECT_TOKEN and ARCHWAY_CONNECT_TOKEN_DEMO on flows-worker.
+      # Strong >=32-byte random Bearer token matching ARCHWAY_CONNECT_TOKEN and ARCHWAY_CONNECT_TOKEN_DEMO on flows-worker.
       - key: COMMERCE_MCP_TOKEN
         sync: false
       # Runs simulated fixtures until a real provider token or sealed AES-256-GCM vault is configured.
@@ -175,16 +183,16 @@ services:
         sync: false
       - key: ACTION_LEDGER_API_KEY
         sync: false
-      # Static Connect binding so org_demo / store-primary resolves without ProfileUnconfigured.
-      # Note: flows-worker's outbound SSRF guard blocks RFC 1918 private IPs for Connect calls;
-      # swap this URL to an authenticated HTTPS Archway Connect / MCP endpoint in split-container production
-      # (or colocate worker + commerce-mcp on loopback as in compose.quickstart.yml).
+      # Required SSRF-safe public TLS Connect binding (orgId, profileSlug, url, tokenEnv).
+      # Set to the public HTTPS URL of archway-flows-commerce-mcp (or your external Archway Connect URL):
+      #   [{"orgId":"org_demo","profileSlug":"store-primary","url":"https://<your-commerce-mcp-service>.onrender.com/api/mcp","tokenEnv":"ARCHWAY_CONNECT_TOKEN_DEMO"}]
       - key: ARCHWAY_FLOWS_CONNECT_BINDINGS
-        value: '[{"orgId":"org_demo","profileSlug":"store-primary","url":"http://archway-flows-commerce-mcp:4105/api/mcp","tokenEnv":"ARCHWAY_CONNECT_TOKEN_DEMO"}]'
+        sync: false
       - key: ARCHWAY_CONNECT_TOKEN_DEMO
         sync: false
-      # Credential broker bootstrap endpoint (matches ARCHWAY_CONNECT_TOKEN_DEMO / COMMERCE_MCP_TOKEN).
+      # Public TLS credential broker bootstrap URL matching ARCHWAY_FLOWS_CONNECT_BINDINGS:
+      #   https://<your-commerce-mcp-service>.onrender.com/api/mcp
       - key: ARCHWAY_CONNECT_URL
-        value: http://archway-flows-commerce-mcp:4105/api/mcp
+        sync: false
       - key: ARCHWAY_CONNECT_TOKEN
         sync: false
