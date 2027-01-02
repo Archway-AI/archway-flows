@@ -100,8 +100,22 @@ import { StepMetricsPanel } from './StepMetricsPanel';
 import { TriggerAnomalyChart } from './TriggerAnomalyChart';
 import { PinDataPanel } from './PinDataPanel';
 import { ConditionBuilder } from './ConditionBuilder';
-import { ExpressionEditor } from './ExpressionEditor';
+import { ExpressionInput } from './ExpressionInput';
 import { ExpressionTarget, RepairTarget, SourceTarget, SchemaForm, type JsonSchema } from './SchemaForm';
+import { collectExpressionSuggestions } from '../lib/expression-autocomplete';
+
+function exprStringOf(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 1 && typeof record.$expr === 'string' ? record.$expr : undefined;
+}
+
+function formatArgLabel(key: string, title?: string): string {
+  if (title) return title;
+  if (key === 'order_id') return 'Order';
+  const words = key.replaceAll('_', ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
 
 interface LoadOptionChoice {
   label: string;
@@ -390,6 +404,10 @@ export function NodeInspector({
   const expressionPaths = useMemo(
     () => computeUpstreamPaths(flow, node.id, manifests, runSteps, connectTools, observedSchemas),
     [flow, node.id, manifests, runSteps, connectTools, observedSchemas],
+  );
+  const autocompleteSuggestions = useMemo(
+    () => collectExpressionSuggestions(flow, node.id, { manifests, connectTools }),
+    [flow, node.id, manifests, connectTools],
   );
   const samples = expressionPaths.filter(path => path.group !== 'functions' && path.fieldLabel
     && path.sampleSource !== 'schema' && path.sampleValue !== undefined && typeof path.sampleValue !== 'object');
@@ -2078,22 +2096,54 @@ export function NodeInspector({
               </p>
             )}
 
-            <ExpressionTarget.Provider value={httpTarget}>
-            <SchemaForm
-              mapInEditor
-              key={`${node.id}-http-url`}
-              expressionPaths={expressionPaths}
-              allowedIds={allowedIds}
-              previewContext={previewBundle.context}
-              wasmKernel={wasmKernel}
-              label="URL"
-              schema={{ type: 'string' }}
-              value={node.url ?? ''}
-              disabled={disabled}
-              required
-              onChange={value => updateField('url', value)}
-            />
-            </ExpressionTarget.Provider>
+            {missingUrlSource ? (
+              <ExpressionTarget.Provider value={httpTarget}>
+              <SchemaForm
+                mapInEditor
+                key={`${node.id}-http-url`}
+                expressionPaths={expressionPaths}
+                allowedIds={allowedIds}
+                previewContext={previewBundle.context}
+                wasmKernel={wasmKernel}
+                label="URL"
+                schema={{ type: 'string' }}
+                value={node.url ?? ''}
+                disabled={disabled}
+                required
+                onChange={value => updateField('url', value)}
+              />
+              </ExpressionTarget.Provider>
+            ) : (() => {
+              const urlExpr = exprStringOf(node.url);
+              const isUrlExpr = urlExpr !== undefined;
+              return (
+                <div className="studio-field">
+                  <div className="studio-field-heading">
+                    <span className="studio-field-label">URL</span>
+                    {!disabled && (
+                      <button
+                        type="button"
+                        className="studio-segment-btn"
+                        aria-pressed={isUrlExpr}
+                        onClick={() => updateField('url', isUrlExpr ? '' : { $expr: typeof node.url === 'string' ? node.url : '' })}
+                      >
+                        {isUrlExpr ? '$expr' : '{{ }}'}
+                      </button>
+                    )}
+                  </div>
+                  <ExpressionInput
+                    ariaLabel={isUrlExpr ? 'URL expression' : 'URL'}
+                    mode={isUrlExpr ? 'expr' : 'template'}
+                    value={isUrlExpr ? urlExpr : typeof node.url === 'string' ? node.url : ''}
+                    suggestions={autocompleteSuggestions}
+                    disabled={disabled}
+                    placeholder={isUrlExpr ? 'concat("https://api.example.com/orders/", trigger.id)' : 'https://api.example.com/orders/{{ trigger.id }}'}
+                    dataAttribute="http-url"
+                    onChange={nextValue => updateField('url', isUrlExpr ? { $expr: nextValue } : nextValue)}
+                  />
+                </div>
+              );
+            })()}
             </div>
             {typeof node.url === 'string' && !node.url.startsWith('https://') && <p className="studio-help">Use an HTTPS address.</p>}
 
@@ -2219,6 +2269,47 @@ export function NodeInspector({
               onChange={onChange}
               exprCtx={{ expressionPaths, allowedIds, previewContext: previewBundle.context, wasmKernel }}
             />
+
+            {(node.body === undefined || typeof node.body === 'string' || exprStringOf(node.body) !== undefined) && (() => {
+              const bodyExpr = exprStringOf(node.body);
+              const isBodyExpr = bodyExpr !== undefined;
+              return (
+                <div className="studio-field">
+                  <div className="studio-field-heading">
+                    <span className="studio-field-label">
+                      {isBodyExpr ? 'Request body expression' : 'Request body template'}
+                    </span>
+                    {!disabled && (
+                      <button
+                        type="button"
+                        className="studio-segment-btn"
+                        aria-pressed={isBodyExpr}
+                        onClick={() =>
+                          updateField(
+                            'body',
+                            isBodyExpr ? '' : { $expr: typeof node.body === 'string' ? node.body : 'trigger' },
+                          )
+                        }
+                      >
+                        {isBodyExpr ? '$expr' : '{{ }}'}
+                      </button>
+                    )}
+                  </div>
+                  <ExpressionInput
+                    multiline
+                    rows={3}
+                    ariaLabel={isBodyExpr ? 'HTTP body expression' : 'HTTP body template'}
+                    mode={isBodyExpr ? 'expr' : 'template'}
+                    value={isBodyExpr ? bodyExpr : typeof node.body === 'string' ? node.body : ''}
+                    suggestions={autocompleteSuggestions}
+                    disabled={disabled}
+                    placeholder={isBodyExpr ? 'trigger' : '{"order_id": "{{ trigger.id }}"}'}
+                    dataAttribute="http-body"
+                    onChange={nextValue => updateField('body', isBodyExpr ? { $expr: nextValue } : nextValue || undefined)}
+                  />
+                </div>
+              );
+            })()}
 
             <label className="studio-field">
               <span className="studio-field-label">Read more pages</span>
@@ -2519,24 +2610,195 @@ export function NodeInspector({
           exprCtx={{ expressionPaths, allowedIds, previewContext: previewBundle.context, wasmKernel }}
         />
       )}
-      {schema && !isTrigger && !(schema.type === 'object' && !Object.keys(schema.properties ?? {}).length && !schema.required?.length && !schema.description && node.type === 'connect_tool') && (
-        <section className="studio-inspector-section">
-          <SourceTarget.Provider value={sourceTarget}>
-          <SchemaForm
-            key={`${node.id}:${typeof node.tool === 'string' ? node.tool : ''}:${typeof node.schemaHash === 'string' ? node.schemaHash : ''}`}
-            label="Arguments" hideLabel mapInEditor
-            expressionPaths={expressionPaths}
-            allowedIds={allowedIds}
-            previewContext={previewBundle.context}
-            wasmKernel={wasmKernel}
-            schema={schema}
-            value={node.args ?? {}}
-            disabled={disabled}
-            onChange={value => onChange({ ...node, args: value })}
-          />
-          </SourceTarget.Provider>
-        </section>
-      )}
+      {!isTrigger && (node.type === 'llm' || node.type === 'agent' || node.type === 'agent_loop') && (() => {
+        const instructionsExpr = exprStringOf(node.instructions);
+        const isInstructionsExpr = instructionsExpr !== undefined;
+        const inputExpr = exprStringOf(node.input);
+        const isInputExpr = inputExpr !== undefined || node.input === undefined;
+        return (
+          <section className="studio-inspector-section" aria-label="Prompt and input expressions">
+            <div className="studio-field">
+              <div className="studio-field-heading">
+                <span className="studio-field-label">Instructions template</span>
+                {!disabled && (
+                  <button
+                    type="button"
+                    className="studio-segment-btn"
+                    aria-pressed={isInstructionsExpr}
+                    onClick={() =>
+                      updateField(
+                        'instructions',
+                        isInstructionsExpr
+                          ? instructionsExpr
+                          : { $expr: typeof node.instructions === 'string' ? node.instructions : '' },
+                      )
+                    }
+                  >
+                    {isInstructionsExpr ? '$expr' : '{{ }}'}
+                  </button>
+                )}
+              </div>
+              <ExpressionInput
+                multiline
+                rows={3}
+                ariaLabel="LLM instructions template"
+                mode={isInstructionsExpr ? 'expr' : 'template'}
+                value={isInstructionsExpr ? instructionsExpr : typeof node.instructions === 'string' ? node.instructions : ''}
+                suggestions={autocompleteSuggestions}
+                disabled={disabled}
+                placeholder="Summarize order {{ trigger.order_number }} for {{ trigger.customer.email }}"
+                dataAttribute="llm-instructions"
+                onChange={nextValue => updateField('instructions', isInstructionsExpr ? { $expr: nextValue } : nextValue)}
+              />
+            </div>
+            {node.type === 'llm' && (isInputExpr || typeof node.input === 'string') && (
+              <div className="studio-field">
+                <span className="studio-field-label">Input expression</span>
+                <ExpressionInput
+                  ariaLabel="LLM input expression"
+                  mode={isInputExpr ? 'expr' : 'template'}
+                  value={inputExpr ?? (typeof node.input === 'string' ? node.input : '')}
+                  suggestions={autocompleteSuggestions}
+                  disabled={disabled}
+                  placeholder="trigger"
+                  dataAttribute="llm-input"
+                  onChange={nextValue => {
+                    const trimmed = nextValue.trim();
+                    if (!trimmed) {
+                      updateField('input', undefined);
+                    } else if (isInputExpr) {
+                      updateField('input', { $expr: nextValue });
+                    } else {
+                      updateField('input', nextValue);
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </section>
+        );
+      })()}
+      {(() => {
+        if (isTrigger) return null;
+        const argsRecord =
+          node.args && typeof node.args === 'object' && !Array.isArray(node.args)
+            ? (node.args as Record<string, unknown>)
+            : {};
+        const isConnectTool = node.type === 'connect_tool';
+        const schemaProps = schema?.properties ?? {};
+        const requiredSet = new Set(schema?.required ?? []);
+        const stringArgEntries: Array<[string, JsonSchema]> = [];
+        const remainingProps: Record<string, JsonSchema> = {};
+
+        if (isConnectTool && !brokenArgument) {
+          for (const [key, prop] of Object.entries(schemaProps)) {
+            if (prop.type === 'string' && !prop.enum) {
+              stringArgEntries.push([key, prop]);
+            } else {
+              remainingProps[key] = prop;
+            }
+          }
+          for (const [key, val] of Object.entries(argsRecord)) {
+            if (Object.hasOwn(schemaProps, key)) continue;
+            if (typeof val === 'string' || exprStringOf(val) !== undefined) {
+              stringArgEntries.push([key, { type: 'string' }]);
+            }
+          }
+        }
+
+        const remainingSchema: JsonSchema | undefined =
+          isConnectTool && !brokenArgument
+            ? Object.keys(remainingProps).length > 0
+              ? {
+                  ...schema,
+                  properties: remainingProps,
+                  required: (schema?.required ?? []).filter(key => Object.hasOwn(remainingProps, key)),
+                }
+              : undefined
+            : schema;
+
+        const showSchemaForm =
+          Boolean(remainingSchema) &&
+          !(
+            remainingSchema!.type === 'object' &&
+            !Object.keys(remainingSchema!.properties ?? {}).length &&
+            !remainingSchema!.required?.length &&
+            !remainingSchema!.description &&
+            isConnectTool
+          );
+
+        return (
+          <>
+            {stringArgEntries.length > 0 && (
+              <section className="studio-inspector-section" aria-label="Tool template arguments">
+                {stringArgEntries.map(([argKey, argSchema]) => {
+                  const rawVal = argsRecord[argKey];
+                  const exprVal = exprStringOf(rawVal);
+                  const isArgExpr = exprVal !== undefined;
+                  const argLabel = formatArgLabel(argKey, argSchema.title);
+                  const updateArg = (nextVal: unknown) => {
+                    const updated = { ...argsRecord };
+                    if (nextVal === undefined) delete updated[argKey];
+                    else updated[argKey] = nextVal;
+                    onChange({ ...node, args: updated });
+                  };
+                  return (
+                    <div key={argKey} className="studio-field">
+                      <div className="studio-field-heading">
+                        <span className="studio-field-label">
+                          {argLabel}
+                          {requiredSet.has(argKey) && <span className="studio-sr-only"> required</span>}
+                        </span>
+                        {!disabled && (
+                          <button
+                            type="button"
+                            className="studio-segment-btn"
+                            aria-pressed={isArgExpr}
+                            onClick={() =>
+                              updateArg(isArgExpr ? '' : { $expr: typeof rawVal === 'string' ? rawVal : '' })
+                            }
+                          >
+                            {isArgExpr ? '$expr' : '{{ }}'}
+                          </button>
+                        )}
+                      </div>
+                      {argSchema.description && <p className="studio-help">{argSchema.description}</p>}
+                      <ExpressionInput
+                        ariaLabel={argLabel}
+                        mode={isArgExpr ? 'expr' : 'template'}
+                        value={isArgExpr ? exprVal : typeof rawVal === 'string' ? rawVal : ''}
+                        suggestions={autocompleteSuggestions}
+                        disabled={disabled}
+                        placeholder={isArgExpr ? 'trigger.id' : 'Type {{ to insert data'}
+                        dataAttribute={`connect-arg-${argKey}`}
+                        onChange={nextValue => updateArg(isArgExpr ? { $expr: nextValue } : nextValue)}
+                      />
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+            {showSchemaForm && remainingSchema && (
+              <section className="studio-inspector-section">
+                <SourceTarget.Provider value={sourceTarget}>
+                <SchemaForm
+                  key={`${node.id}:${typeof node.tool === 'string' ? node.tool : ''}:${typeof node.schemaHash === 'string' ? node.schemaHash : ''}`}
+                  label="Arguments" hideLabel mapInEditor
+                  expressionPaths={expressionPaths}
+                  allowedIds={allowedIds}
+                  previewContext={previewBundle.context}
+                  wasmKernel={wasmKernel}
+                  schema={remainingSchema}
+                  value={node.args ?? {}}
+                  disabled={disabled}
+                  onChange={value => onChange({ ...node, args: value })}
+                />
+                </SourceTarget.Provider>
+              </section>
+            )}
+          </>
+        );
+      })()}
 
       {!groupStartSettings && condition && (isTrigger
         ? <Disclosure summary={eventName.startsWith('order_') ? 'Limit which orders can start it' : 'Trigger filter'}
@@ -2555,6 +2817,28 @@ export function NodeInspector({
             </div>
         : <section className="studio-inspector-section" aria-label="Condition filter preview">
             <h3>Condition</h3>{condition}
+            {node.type === 'branch' && (
+              <div className="studio-field studio-branch-expr-field">
+                <span className="studio-field-label">Condition expression ($expr)</span>
+                <ExpressionInput
+                  ariaLabel="Condition expression"
+                  mode="expr"
+                  value={exprStringOf(node.condition) ?? ''}
+                  suggestions={autocompleteSuggestions}
+                  disabled={disabled}
+                  placeholder="trigger.total_price"
+                  dataAttribute="branch-condition"
+                  onChange={nextValue => {
+                    if (nextValue.trim() === '' && exprStringOf(node.condition) !== undefined) {
+                      commitCondition('condition', { $expr: '' });
+                    } else if (nextValue.length > 0) {
+                      commitCondition('condition', { $expr: nextValue });
+                    }
+                  }}
+                />
+                <span className="studio-help">Type trigger., steps., vars., or press Ctrl+Space for suggestions.</span>
+              </div>
+            )}
           </section>)}
       {isEvent && (node.reentryPolicy || reentryDrafts[node.id]) && frequency}
       {isEvent && onToggleNumbers && <>
@@ -2615,7 +2899,7 @@ export function NodeInspector({
 
       <StepMetricsPanel numbers={numbers} nodeId={node.id} isTrigger={isTrigger} />
 
-      {!schema && node.args != null && <div className="studio-inspector-section"><p className="studio-muted">These fields can only be edited in the automation’s For developers view.</p></div>}
+      {!schema && node.args != null && node.type !== 'connect_tool' && <div className="studio-inspector-section"><p className="studio-muted">These fields can only be edited in the automation’s For developers view.</p></div>}
       {!isTrigger && !isCodeNode && node.type !== 'branch' && typeof node.tool !== 'string' && exits}
       {(!isTrigger || node.type === 'schedule' || isEvent || groupStartSettings || typeof node.eventName === 'string' || (!isEvent && node.type !== 'manual' && frequency)) &&
         !['branch', 'poll', 'webhook', 'http_request', 'chat'].includes(node.type) && <Disclosure className="studio-inspector-section studio-developer-details" open={(groupStartSettings && (node.filter != null || filterDrafts[node.id])) || (keyIssue && !requiresKey) || invalidSchedule || isCodeNode || activeCodeInputError || ['wait', 'hold_until', 'subflow', 'merge', 'for_each', 'approval'].includes(node.type) ? true : undefined} openOnError summary="For developers">
@@ -2725,6 +3009,8 @@ export function NodeInspector({
               disabled={disabled}
               language={node.language === 'typescript' || node.language === 'ts' ? 'typescript' : 'javascript'}
               value={typeof node.code === 'string' ? node.code : ''}
+              contextSuggestions={autocompleteSuggestions}
+              inputExpr={codeExprInput ? String((node.input as { $expr: string }).$expr) : 'trigger'}
               previewInput={
                 flow.pinData && Object.keys(flow.pinData).length > 0
                   ? buildPreviewInput(flow, node.id)
@@ -2818,14 +3104,14 @@ export function NodeInspector({
 
 
             {codeExprInput ? (
-              <ExpressionEditor
-                label="Input payload"
+              <ExpressionInput
+                ariaLabel="Input payload expression"
+                mode="expr"
                 value={String((node.input as { $expr: string }).$expr)}
+                suggestions={autocompleteSuggestions}
                 disabled={disabled}
-                paths={expressionPaths}
-                allowedIds={allowedIds}
-                previewContext={previewBundle.context}
-                wasmKernel={wasmKernel}
+                placeholder="trigger"
+                dataAttribute="code-input"
                 onChange={nextExpr => onChange({ ...node, input: { $expr: nextExpr } })}
               />
             ) : (

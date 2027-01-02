@@ -16,6 +16,10 @@ import {
   type CodePreviewRunner,
   type InputSuggestion,
 } from '../lib/code-editor-utils';
+import {
+  buildCodeContextChips,
+  type ExpressionSuggestion,
+} from '../lib/expression-autocomplete';
 import '../wave5c.css';
 
 export interface CodeNodeEditorProps {
@@ -24,6 +28,8 @@ export interface CodeNodeEditorProps {
   onChange: (value: string) => void;
   onLanguageChange: (language: CodeLanguage) => void;
   previewInput?: unknown;
+  contextSuggestions?: readonly ExpressionSuggestion[];
+  inputExpr?: string;
   runner?: CodePreviewRunner | null;
   label?: string;
   disabled?: boolean;
@@ -113,6 +119,8 @@ export function CodeNodeEditor({
   onChange,
   onLanguageChange,
   previewInput = {},
+  contextSuggestions,
+  inputExpr,
   runner,
   label = 'Code',
   disabled = false,
@@ -121,24 +129,34 @@ export function CodeNodeEditor({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const highlightRef = useRef<HTMLPreElement | null>(null);
   const [query, setQuery] = useState('');
+  const [showAllChips, setShowAllChips] = useState(false);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<CodePreviewResult | null>(null);
   const suggestions = useMemo(() => buildInputSuggestions(previewInput), [previewInput]);
+  const contextChips = useMemo(
+    () => buildCodeContextChips(contextSuggestions ?? [], previewInput, inputExpr),
+    [contextSuggestions, previewInput, inputExpr],
+  );
+  const visibleChips = showAllChips ? contextChips : contextChips.slice(0, 8);
   const highlighted = value.length <= HIGHLIGHT_MAX_CHARS;
   const visible = useMemo<InputSuggestion[]>(() => filterInputSuggestions(suggestions, query).slice(0, 60), [suggestions, query]);
 
-  const insertSuggestion = (suggestion: InputSuggestion) => {
+  const insertTextAtCursor = (insertText: string) => {
     if (disabled) return;
     const area = textareaRef.current;
     const start = area ? area.selectionStart : value.length;
     const end = area ? area.selectionEnd : value.length;
-    const next = insertAtSelection(value, start, end, suggestion.insertText);
+    const next = insertAtSelection(value, start, end, insertText);
     onChange(next.value);
     requestAnimationFrame(() => {
       if (!area) return;
       area.focus();
       area.setSelectionRange(next.cursor, next.cursor);
     });
+  };
+
+  const insertSuggestion = (suggestion: InputSuggestion) => {
+    insertTextAtCursor(suggestion.insertText);
   };
 
   const run = async () => {
@@ -176,6 +194,36 @@ export function CodeNodeEditor({
           <span>{running ? 'Running…' : 'Run preview'}</span>
         </button>
       </div>
+      {contextChips.length > 0 && (
+        <div className="studio-code-chips" role="group" aria-label="Insert context fields">
+          <span className="studio-code-chips-label">Quick insert</span>
+          <div className="studio-code-chips-list">
+            {visibleChips.map(chip => (
+              <button
+                key={chip.id}
+                type="button"
+                className="studio-code-chip mono"
+                disabled={disabled}
+                title={chip.preview ? `${chip.detail ?? chip.label} · ${chip.preview}` : chip.detail ?? chip.label}
+                onMouseDown={event => event.preventDefault()}
+                onClick={() => insertTextAtCursor(chip.insertText)}
+              >
+                <span>{chip.label}</span>
+                {chip.preview !== undefined && <span className="studio-code-chip-preview">{chip.preview}</span>}
+              </button>
+            ))}
+            {contextChips.length > 8 && (
+              <button
+                type="button"
+                className="studio-code-chip-more"
+                onClick={() => setShowAllChips(current => !current)}
+              >
+                {showAllChips ? 'Show fewer' : `+${contextChips.length - 8} more`}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <div className="w5c-code-surface">
         {highlighted && (
           <pre ref={highlightRef} className="w5c-code-highlight mono" aria-hidden="true">
