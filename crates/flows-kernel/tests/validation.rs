@@ -1032,3 +1032,193 @@ fn webhook_trigger_validates_declared_providers_and_event_types() {
         rejects(&f, "INVALID_WEBHOOK_TRIGGER");
     }
 }
+
+#[test]
+fn dynamic_governed_agent_requires_full_schema_hash_coverage_and_optional_bounds() {
+    let pin_read = format!("sha256:{}", "a".repeat(64));
+    let pin_write = format!("sha256:{}", "b".repeat(64));
+    let pin_other = format!("sha256:{}", "c".repeat(64));
+
+    let make_dynamic_gov_flow = |approval_extra: serde_json::Map<String, Value>,
+                                 agent_extra: serde_json::Map<String, Value>,
+                                 include_hashes: bool| {
+        let mut approval = json!({
+            "id": "approve",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": "ord_1",
+            "governedTool": {"$expr": "trigger.tool"},
+            "governedArgs": {"order_id": "ord_1"}
+        });
+        approval.as_object_mut().unwrap().extend(approval_extra);
+        let mut agent = json!({
+            "id": "triage",
+            "type": "agent",
+            "instructions": "Inspect and capture.",
+            "allowedTools": ["shopify_get_order", "shopify_capture_payment"],
+            "allowGovernedWrites": true,
+            "warrantRef": {"$expr": "steps.approve.output.warrant"},
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "trigger.id"},
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "additionalProperties": false}
+        });
+        if include_hashes {
+            agent["schemaHashes"] = json!({
+                "shopify_get_order": pin_read,
+                "shopify_capture_payment": pin_write
+            });
+        }
+        agent.as_object_mut().unwrap().extend(agent_extra);
+        json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "v28-dynamic-governed-agent",
+            "title": "V28 Dynamic Governed Agent",
+            "tenant": {"connectProfileSlug": "store-primary"},
+            "trigger": {"id": "start", "type": "manual"},
+            "nodes": [approval, agent],
+            "edges": [
+                {"from": "start", "port": "out", "to": "approve"},
+                {"from": "approve", "port": "approved", "to": "triage"}
+            ]
+        })
+    };
+
+    // Missing schemaHashes -> rejected
+    let missing_hashes = make_dynamic_gov_flow(Default::default(), Default::default(), false);
+    rejects(&missing_hashes, "INVALID_AGENT");
+
+    // Partial schemaHashes (only read tool pinned) -> rejected
+    let mut partial_extra = serde_json::Map::new();
+    partial_extra.insert(
+        "schemaHashes".into(),
+        json!({"shopify_get_order": pin_read}),
+    );
+    rejects(
+        &make_dynamic_gov_flow(Default::default(), partial_extra, false),
+        "INVALID_AGENT",
+    );
+
+    // All allowedTools pinned -> accepted (absent, dynamic, or matching static governedSchemaHash)
+    clean(&make_dynamic_gov_flow(
+        Default::default(),
+        Default::default(),
+        true,
+    ));
+    let mut dyn_hash = serde_json::Map::new();
+    dyn_hash.insert(
+        "governedSchemaHash".into(),
+        json!({"$expr": "trigger.schemaHash"}),
+    );
+    clean(&make_dynamic_gov_flow(dyn_hash, Default::default(), true));
+    let mut match_hash = serde_json::Map::new();
+    match_hash.insert("governedSchemaHash".into(), json!(pin_write));
+    clean(&make_dynamic_gov_flow(match_hash, Default::default(), true));
+
+    // Static governedSchemaHash matching none of schemaHashes -> rejected
+    let mut mismatch_hash = serde_json::Map::new();
+    mismatch_hash.insert("governedSchemaHash".into(), json!(pin_other));
+    rejects(
+        &make_dynamic_gov_flow(mismatch_hash, Default::default(), true),
+        "INVALID_AGENT",
+    );
+
+    // Legacy replay opt-out still accepts historical dynamic flow without schemaHashes
+    let legacy_report = flows_kernel::validate_flow_with_schemas_opts(
+        &missing_hashes,
+        &BTreeMap::new(),
+        flows_kernel::ValidateOptions {
+            allow_legacy_approvals: true,
+            ..flows_kernel::ValidateOptions::default()
+        },
+    );
+    assert!(legacy_report.valid, "{legacy_report:?}");
+
+    // V28-P2-01: all 8 optional agent bounds + static $expr instructions
+    let make_agent = |extra: Value| {
+        let mut node = json!({
+            "id": "ag",
+            "type": "agent",
+            "instructions": "Inspect order.",
+            "allowedTools": ["shopify_get_order"],
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "additionalProperties": false}
+        });
+        node.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        flow(json!([node]))
+    };
+
+    for valid in [
+        json!({"maxTotalTokens": 1}),
+        json!({"maxTotalTokens": 250_000}),
+        json!({"maxOutputTokens": 1}),
+        json!({"maxOutputTokens": 250_000}),
+        json!({"maxToolOutputBytes": 1}),
+        json!({"maxToolOutputBytes": 524_288}),
+        json!({"maxToolCallsPerTurn": 1}),
+        json!({"maxToolCallsPerTurn": 16}),
+        json!({"temperature": 0}),
+        json!({"temperature": 0.7}),
+        json!({"temperature": 2}),
+        json!({"model": "gpt-4o-mini"}),
+        json!({"model": "\u{0085}"}),
+        json!({"preloadToolSchemas": true}),
+        json!({"preloadToolSchemas": false}),
+        json!({"toolResultSecretPolicy": "redact"}),
+        json!({"toolResultSecretPolicy": "fail_closed"}),
+        json!({"instructions": {"$expr": "trigger.instruction"}}),
+    ] {
+        clean(&make_agent(valid));
+    }
+
+    for invalid in [
+        json!({"maxTotalTokens": 0}),
+        json!({"maxTotalTokens": -1}),
+        json!({"maxTotalTokens": 250_001}),
+        json!({"maxTotalTokens": 1.5}),
+        json!({"maxTotalTokens": "100"}),
+        json!({"maxTotalTokens": null}),
+        json!({"maxOutputTokens": 0}),
+        json!({"maxOutputTokens": 250_001}),
+        json!({"maxOutputTokens": 2.5}),
+        json!({"maxToolOutputBytes": 0}),
+        json!({"maxToolOutputBytes": 524_289}),
+        json!({"maxToolOutputBytes": 1.5}),
+        json!({"maxToolCallsPerTurn": 0}),
+        json!({"maxToolCallsPerTurn": 17}),
+        json!({"maxToolCallsPerTurn": 2.5}),
+        json!({"temperature": -0.1}),
+        json!({"temperature": 3}),
+        json!({"temperature": "0.5"}),
+        json!({"temperature": null}),
+        json!({"model": ""}),
+        json!({"model": "   "}),
+        json!({"model": "\u{FEFF}"}),
+        json!({"model": 123}),
+        json!({"preloadToolSchemas": 1}),
+        json!({"preloadToolSchemas": "true"}),
+        json!({"preloadToolSchemas": null}),
+        json!({"toolResultSecretPolicy": "xxx"}),
+        json!({"toolResultSecretPolicy": 123}),
+        json!({"toolResultSecretPolicy": null}),
+        json!({"instructions": {"$expr": "'   '"}}),
+        json!({"instructions": {"$expr": "'\u{FEFF}'"}}),
+        json!({"instructions": {"$expr": "42"}}),
+    ] {
+        rejects(&make_agent(invalid), "INVALID_AGENT");
+    }
+
+    let legacy_bounds = flows_kernel::validate_flow_with_schemas_opts(
+        &make_agent(json!({"maxTotalTokens": 0})),
+        &BTreeMap::new(),
+        flows_kernel::ValidateOptions {
+            allow_legacy_approvals: true,
+            ..flows_kernel::ValidateOptions::default()
+        },
+    );
+    assert!(legacy_bounds.valid, "{legacy_bounds:?}");
+}

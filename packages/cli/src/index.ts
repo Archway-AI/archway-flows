@@ -1258,7 +1258,7 @@ export function buildDryRunProvenance(
 async function runCliDryRun(
   definition: unknown,
   triggerPayload: unknown,
-  options: { readonly ignorePins?: boolean } = {},
+  options: { readonly ignorePins?: boolean; readonly strict?: boolean } = {},
 ): Promise<{
   readonly result: DryRunSimulationResult & { readonly steps: readonly DryRunStepTraceWithExecutionKind[] };
   readonly provenance: DryRunProvenanceSummary;
@@ -1303,6 +1303,7 @@ async function runCliDryRun(
   let simResult: DryRunSimulationResult = await simulateFlowDryRun(definition, {
     ...(triggerPayload !== undefined ? { triggerPayload } : {}),
     ...(options.ignorePins ? { ignorePins: true } : {}),
+    ...(options.strict ? { strictKernelExpr: true } : {}),
     codeEvaluator: trackedEvaluator,
   } as DryRunSimulationOptionsWithCode);
 
@@ -1374,6 +1375,7 @@ async function runCliDryRun(
       }
       simResult = await simulateFlowDryRun(effectiveDefinition, {
         ...(triggerPayload !== undefined ? { triggerPayload } : {}),
+        ...(options.strict ? { strictKernelExpr: true } : {}),
         pinData: nextPins,
         codeEvaluator: trackedEvaluator,
       } as DryRunSimulationOptionsWithCode);
@@ -2346,6 +2348,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       const triggerPayload = await readTestInput(options);
       const { result, provenance, pinWarnings } = await runCliDryRun(definition, triggerPayload, {
         ignorePins: options.ignorePins,
+        strict: options.strict,
       });
       const requiredFixtures = computeRequiredFixtures(provenance, result.steps);
       const simulatedDecisionPathVerified =

@@ -1,6 +1,7 @@
 import { isValidKernelPath, parseKernelExpr } from './kernel-expr.js';
 import { canonicalizeJson } from './canonical-json.js';
 import { compileSchemaPattern } from './form-schema.js';
+import { resolveUnicode16PropertyClassFragment } from './unicode16-properties.js';
 import { isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import {
   isValidFiveFieldCron,
@@ -1452,6 +1453,19 @@ const AGENT_PATTERN_MAX_FIXED_REPEAT = 1_000;
 const AGENT_PATTERN_MAX_VARIABLE_REPEAT = 16;
 const AGENT_PATTERN_MAX_VARIABLE_QUANTIFIERS = 2;
 
+function consumeUnicodePropertyEscape(chars: readonly string[], startIndex: number): number | null {
+  const kind = chars[startIndex + 1];
+  if ((kind !== 'p' && kind !== 'P') || chars[startIndex + 2] !== '{') return null;
+  let end = startIndex + 3;
+  while (end < chars.length && chars[end] !== '}') {
+    end += 1;
+  }
+  if (end >= chars.length || end === startIndex + 3) return null;
+  const spec = chars.slice(startIndex + 3, end).join('');
+  if (resolveUnicode16PropertyClassFragment(spec, kind === 'P') === null) return null;
+  return end + 1;
+}
+
 function isSupportedAgentPattern(pattern: string): boolean {
   if (new TextEncoder().encode(pattern).byteLength > MAX_AGENT_PATTERN_BYTES) return false;
   const chars = [...pattern];
@@ -1467,8 +1481,14 @@ function isSupportedAgentPattern(pattern: string): boolean {
     }
     if (current === '\\') {
       const escaped = chars[index + 1];
-      if (escaped === undefined || !AGENT_PATTERN_ESCAPABLE.test(escaped)) return false;
-      index += 2;
+      if (escaped === 'p' || escaped === 'P') {
+        const nextIndex = consumeUnicodePropertyEscape(chars, index);
+        if (nextIndex === null) return false;
+        index = nextIndex;
+      } else {
+        if (escaped === undefined || !AGENT_PATTERN_ESCAPABLE.test(escaped)) return false;
+        index += 2;
+      }
     } else if (current === '[') {
       index += 1;
       if (chars[index] === '^') index += 1;
@@ -1482,8 +1502,14 @@ function isSupportedAgentPattern(pattern: string): boolean {
         }
         if (member === '\\') {
           const escaped = chars[index + 1];
-          if (escaped === undefined || !AGENT_PATTERN_ESCAPABLE.test(escaped)) return false;
-          index += 2;
+          if (escaped === 'p' || escaped === 'P') {
+            const nextIndex = consumeUnicodePropertyEscape(chars, index);
+            if (nextIndex === null) return false;
+            index = nextIndex;
+          } else {
+            if (escaped === undefined || !AGENT_PATTERN_ESCAPABLE.test(escaped)) return false;
+            index += 2;
+          }
         } else {
           index += 1;
         }

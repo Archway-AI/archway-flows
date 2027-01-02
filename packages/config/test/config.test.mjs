@@ -6234,3 +6234,193 @@ test('V27-P1-02 / V27-P1-03 / V27-P2-06: simulator validates approval runtime ty
   assert.deepEqual(guideSim.provenanceSummary.suppressed, ['approve_capture', 'triage_and_capture']);
   assert.deepEqual(guideSim.provenanceSummary.simulated, []);
 });
+
+test('V28-P1-02 & V28-P2-01: dynamic governedTool requires full schemaHashes coverage, all 8 optional agent bounds are enforced, and simulator validates resolved instructions', async () => {
+  const pinRead = `sha256:${'a'.repeat(64)}`;
+  const pinWrite = `sha256:${'b'.repeat(64)}`;
+  const pinOther = `sha256:${'c'.repeat(64)}`;
+
+  const makeDynamicGovFlow = (approvalOverrides = {}, agentOverrides = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'v28-dynamic-governed-agent',
+    title: 'V28 Dynamic Governed Agent',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'approve',
+        type: 'approval',
+        ledgerAction: 'shopify.order.capture_payment',
+        target: 'ord_1',
+        governedTool: { $expr: 'trigger.tool' },
+        governedArgs: { order_id: 'ord_1' },
+        ...approvalOverrides,
+      },
+      {
+        id: 'triage',
+        type: 'agent',
+        instructions: 'Inspect and capture.',
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        schemaHashes: {
+          shopify_get_order: pinRead,
+          shopify_capture_payment: pinWrite,
+        },
+        allowGovernedWrites: true,
+        warrantRef: { $expr: 'steps.approve.output.warrant' },
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false },
+        ...agentOverrides,
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'approve' },
+      { from: 'approve', port: 'approved', to: 'triage' },
+    ],
+  });
+
+  // Dynamic governedTool with missing schemaHashes -> rejected
+  const noHashesFlow = makeDynamicGovFlow();
+  delete noHashesFlow.nodes[1].schemaHashes;
+  const noHashesRes = validateFlowDefinition(noHashesFlow, { strict: true });
+  assert.equal(noHashesRes.ok, false);
+  assert.ok(noHashesRes.findings.some(f => f.rule === 'R08_AGENT_BOUNDS' && f.path.endsWith('.schemaHashes')));
+
+  // Dynamic governedTool with partial schemaHashes (write tool omitted) -> rejected
+  const partialRes = validateFlowDefinition(
+    makeDynamicGovFlow({}, { schemaHashes: { shopify_get_order: pinRead } }),
+    { strict: true },
+  );
+  assert.equal(partialRes.ok, false);
+  assert.ok(partialRes.findings.some(f => f.rule === 'R08_AGENT_BOUNDS' && f.path.endsWith('.schemaHashes')));
+
+  // Dynamic governedTool with ALL allowedTools pinned -> accepted (absent, dynamic, or matching static governedSchemaHash)
+  assert.equal(validateFlowDefinition(makeDynamicGovFlow(), { strict: true }).ok, true);
+  assert.equal(
+    validateFlowDefinition(makeDynamicGovFlow({ governedSchemaHash: { $expr: 'trigger.schemaHash' } }), { strict: true }).ok,
+    true,
+  );
+  assert.equal(
+    validateFlowDefinition(makeDynamicGovFlow({ governedSchemaHash: pinWrite }), { strict: true }).ok,
+    true,
+  );
+
+  // Dynamic governedTool with static governedSchemaHash matching NONE of schemaHashes -> rejected
+  const mismatchStaticHash = validateFlowDefinition(
+    makeDynamicGovFlow({ governedSchemaHash: pinOther }),
+    { strict: true },
+  );
+  assert.equal(mismatchStaticHash.ok, false);
+  assert.ok(mismatchStaticHash.findings.some(f => f.rule === 'R08_AGENT_BOUNDS' && f.path.endsWith('.warrantRef')));
+
+  // Historical replay compatibility: allowLegacyApprovals continues accepting legacy flows
+  assert.equal(validateFlowDefinition(noHashesFlow, { allowLegacyApprovals: true }).ok, true);
+
+  // V28-P2-01: all 8 optional agent bounds + static $expr instructions
+  const makeAgentFlow = (extra = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'v28-agent-bounds',
+    title: 'V28 Agent Bounds',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'ag',
+        type: 'agent',
+        instructions: 'Inspect order.',
+        allowedTools: ['shopify_get_order'],
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false },
+        ...extra,
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'ag' }],
+  });
+
+  for (const [label, extra] of [
+    ['maxTotalTokens min', { maxTotalTokens: 1 }],
+    ['maxTotalTokens max', { maxTotalTokens: 250000 }],
+    ['maxOutputTokens min', { maxOutputTokens: 1 }],
+    ['maxOutputTokens max', { maxOutputTokens: 250000 }],
+    ['maxToolOutputBytes min', { maxToolOutputBytes: 1 }],
+    ['maxToolOutputBytes max', { maxToolOutputBytes: 524288 }],
+    ['maxToolCallsPerTurn min', { maxToolCallsPerTurn: 1 }],
+    ['maxToolCallsPerTurn max', { maxToolCallsPerTurn: 16 }],
+    ['temperature min', { temperature: 0 }],
+    ['temperature mid', { temperature: 0.7 }],
+    ['temperature max', { temperature: 2 }],
+    ['model normal', { model: 'gpt-4o-mini' }],
+    ['model NEL accepted', { model: '\u0085' }],
+    ['preloadToolSchemas true', { preloadToolSchemas: true }],
+    ['preloadToolSchemas false', { preloadToolSchemas: false }],
+    ['toolResultSecretPolicy redact', { toolResultSecretPolicy: 'redact' }],
+    ['toolResultSecretPolicy fail_closed', { toolResultSecretPolicy: 'fail_closed' }],
+    ['dynamic instructions expr', { instructions: { $expr: 'trigger.instruction' } }],
+  ]) {
+    const res = validateFlowDefinition(makeAgentFlow(extra), { strict: true });
+    assert.equal(res.ok, true, `${label}: ${JSON.stringify(res.findings)}`);
+  }
+
+  for (const [label, extra, field] of [
+    ['maxTotalTokens 0', { maxTotalTokens: 0 }, 'maxTotalTokens'],
+    ['maxTotalTokens -1', { maxTotalTokens: -1 }, 'maxTotalTokens'],
+    ['maxTotalTokens 250001', { maxTotalTokens: 250001 }, 'maxTotalTokens'],
+    ['maxTotalTokens float', { maxTotalTokens: 1.5 }, 'maxTotalTokens'],
+    ['maxTotalTokens string', { maxTotalTokens: '100' }, 'maxTotalTokens'],
+    ['maxTotalTokens null', { maxTotalTokens: null }, 'maxTotalTokens'],
+    ['maxOutputTokens 0', { maxOutputTokens: 0 }, 'maxOutputTokens'],
+    ['maxOutputTokens 250001', { maxOutputTokens: 250001 }, 'maxOutputTokens'],
+    ['maxOutputTokens float', { maxOutputTokens: 10.5 }, 'maxOutputTokens'],
+    ['maxToolOutputBytes 0', { maxToolOutputBytes: 0 }, 'maxToolOutputBytes'],
+    ['maxToolOutputBytes 524289', { maxToolOutputBytes: 524289 }, 'maxToolOutputBytes'],
+    ['maxToolOutputBytes float', { maxToolOutputBytes: 100.2 }, 'maxToolOutputBytes'],
+    ['maxToolCallsPerTurn 0', { maxToolCallsPerTurn: 0 }, 'maxToolCallsPerTurn'],
+    ['maxToolCallsPerTurn 17', { maxToolCallsPerTurn: 17 }, 'maxToolCallsPerTurn'],
+    ['maxToolCallsPerTurn float', { maxToolCallsPerTurn: 2.5 }, 'maxToolCallsPerTurn'],
+    ['temperature negative', { temperature: -0.1 }, 'temperature'],
+    ['temperature high', { temperature: 3 }, 'temperature'],
+
+    ['temperature string', { temperature: '0.5' }, 'temperature'],
+    ['model empty', { model: '' }, 'model'],
+    ['model spaces', { model: '   ' }, 'model'],
+    ['model BOM', { model: '\uFEFF' }, 'model'],
+    ['model number', { model: 42 }, 'model'],
+    ['preloadToolSchemas 1', { preloadToolSchemas: 1 }, 'preloadToolSchemas'],
+    ['preloadToolSchemas string', { preloadToolSchemas: 'true' }, 'preloadToolSchemas'],
+    ['preloadToolSchemas null', { preloadToolSchemas: null }, 'preloadToolSchemas'],
+    ['toolResultSecretPolicy xxx', { toolResultSecretPolicy: 'xxx' }, 'toolResultSecretPolicy'],
+    ['toolResultSecretPolicy 123', { toolResultSecretPolicy: 123 }, 'toolResultSecretPolicy'],
+    ['toolResultSecretPolicy null', { toolResultSecretPolicy: null }, 'toolResultSecretPolicy'],
+    ['instructions static blank', { instructions: { $expr: "'   '" } }, 'instructions'],
+    ['instructions static BOM', { instructions: { $expr: "'\uFEFF'" } }, 'instructions'],
+    ['instructions static number', { instructions: { $expr: '42' } }, 'instructions'],
+  ]) {
+    const res = validateFlowDefinition(makeAgentFlow(extra), { strict: true });
+    assert.equal(res.ok, false, label);
+    assert.ok(res.findings.some(f => f.rule === 'R08_AGENT_BOUNDS' && f.path.endsWith(`.${field}`)), `${label}: ${JSON.stringify(res.findings)}`);
+  }
+
+  assert.equal(validateFlowDefinition(makeAgentFlow({ temperature: Number.NaN }), { strict: true }).ok, false);
+
+  // Legacy replay opt-out preserves pre-V28 pinned flows
+  assert.equal(validateFlowDefinition(makeAgentFlow({ maxTotalTokens: 0 }), { allowLegacyApprovals: true }).ok, true);
+
+  // Simulator rejects dynamic instructions resolving to whitespace or non-string with AGENT_MODEL_ERROR
+  const dynInstrFlow = makeAgentFlow({ instructions: { $expr: 'trigger.instruction' } });
+  for (const [label, payload] of [
+    ['spaces', { instruction: '   ' }],
+    ['bom', { instruction: '\uFEFF' }],
+    ['number', { instruction: 42 }],
+    ['null', { instruction: null }],
+    ['missing', {}],
+  ]) {
+    const sim = await simulateFlowDryRun(dynInstrFlow, { triggerPayload: payload, strictKernelExpr: true });
+    assert.equal(sim.ok, false, label);
+    assert.equal(sim.error, 'AGENT_MODEL_ERROR', label);
+  }
+  const okSim = await simulateFlowDryRun(dynInstrFlow, { triggerPayload: { instruction: 'Inspect order.' }, strictKernelExpr: true });
+  assert.equal(okSim.ok, true, okSim.error);
+});

@@ -697,6 +697,11 @@ const APPROVAL_EXPIRY_RANGE: std::ops::RangeInclusive<i64> = 1..=604_800;
 const AGENT_MAX_TOOLS: usize = 64;
 const AGENT_STEPS: std::ops::RangeInclusive<i64> = 1..=25;
 const AGENT_TIMEOUT_MS: std::ops::RangeInclusive<i64> = 100..=300_000;
+const AGENT_TOTAL_TOKENS: std::ops::RangeInclusive<i64> = 1..=250_000;
+const AGENT_OUTPUT_TOKENS: std::ops::RangeInclusive<i64> = 1..=250_000;
+const AGENT_TOOL_OUTPUT_BYTES: std::ops::RangeInclusive<i64> = 1..=524_288;
+const AGENT_TOOL_CALLS_PER_TURN: std::ops::RangeInclusive<i64> = 1..=16;
+const AGENT_TEMPERATURE: std::ops::RangeInclusive<f64> = 0.0..=2.0;
 
 enum StaticApprovalExpr {
     Invalid,
@@ -1251,6 +1256,90 @@ fn check_agent_bounds(
             "Agent allowGovernedWrites must be a boolean.",
         );
     }
+    if let Some(value) = node.get("maxTotalTokens")
+        && !safe_integer_value(value).is_some_and(|n| AGENT_TOTAL_TOKENS.contains(&n))
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.maxTotalTokens"),
+            id,
+            "Agent maxTotalTokens must be an integer from 1 to 250000.",
+        );
+    }
+    if let Some(value) = node.get("maxOutputTokens")
+        && !safe_integer_value(value).is_some_and(|n| AGENT_OUTPUT_TOKENS.contains(&n))
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.maxOutputTokens"),
+            id,
+            "Agent maxOutputTokens must be an integer from 1 to 250000.",
+        );
+    }
+    if let Some(value) = node.get("maxToolOutputBytes")
+        && !safe_integer_value(value).is_some_and(|n| AGENT_TOOL_OUTPUT_BYTES.contains(&n))
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.maxToolOutputBytes"),
+            id,
+            "Agent maxToolOutputBytes must be an integer from 1 to 524288.",
+        );
+    }
+    if let Some(value) = node.get("maxToolCallsPerTurn")
+        && !safe_integer_value(value).is_some_and(|n| AGENT_TOOL_CALLS_PER_TURN.contains(&n))
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.maxToolCallsPerTurn"),
+            id,
+            "Agent maxToolCallsPerTurn must be an integer from 1 to 16.",
+        );
+    }
+    if let Some(value) = node.get("temperature")
+        && !value
+            .as_f64()
+            .is_some_and(|t| t.is_finite() && AGENT_TEMPERATURE.contains(&t))
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.temperature"),
+            id,
+            "Agent temperature must be a finite number from 0 to 2.",
+        );
+    }
+    if let Some(value) = node.get("model")
+        && !value
+            .as_str()
+            .is_some_and(|s| !trim_ecma_whitespace(s).is_empty())
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.model"),
+            id,
+            "Agent model must be a non-empty string.",
+        );
+    }
+    if let Some(value) = node.get("preloadToolSchemas")
+        && !value.is_boolean()
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.preloadToolSchemas"),
+            id,
+            "Agent preloadToolSchemas must be a boolean.",
+        );
+    }
+    if let Some(value) = node.get("toolResultSecretPolicy")
+        && !matches!(value.as_str(), Some("redact" | "fail_closed"))
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.toolResultSecretPolicy"),
+            id,
+            "Agent toolResultSecretPolicy must be \"redact\" or \"fail_closed\".",
+        );
+    }
     if let Some(schema_hashes) = node.get("schemaHashes") {
         let valid_hashes = schema_hashes.as_object().is_some_and(|map| {
             map.iter().all(|(tool, hash)| {
@@ -1350,7 +1439,62 @@ fn check_governed_agent(
         }
         ApprovalBindingField::Present(tool_val) => {
             let Some(tool) = static_approval_string(tool_val) else {
-                // Dynamic $expr governedTool validated for syntax; runtime consume_for_agent verifies membership.
+                let allowed_list = node.get("allowedTools").and_then(Value::as_array);
+                let hashes = node.get("schemaHashes").and_then(Value::as_object);
+                let missing_pin = match (allowed_list, hashes) {
+                    (Some(list), Some(map)) if !list.is_empty() => list.iter().any(|entry| {
+                        entry.as_str().is_none_or(|tool_name| {
+                            !map.get(tool_name)
+                                .and_then(Value::as_str)
+                                .is_some_and(valid_schema_hash)
+                        })
+                    }),
+                    _ => true,
+                };
+                if missing_pin {
+                    report.error(
+                        "INVALID_AGENT",
+                        &format!("{base}.schemaHashes"),
+                        id,
+                        "Governed agent with dynamic approval governedTool requires a valid sha256 pin in schemaHashes for every tool in allowedTools.",
+                    );
+                }
+                match resolve_approval_binding_field(
+                    approval,
+                    "governedSchemaHash",
+                    &["schemaHash", "_governed_schema_hash"],
+                    ApprovalBindingKind::SchemaHash,
+                ) {
+                    ApprovalBindingField::Invalid => {
+                        report.error(
+                            "INVALID_AGENT",
+                            &format!("{base}.warrantRef"),
+                            id,
+                            "Approval gating a governed agent has an invalid, null, or conflicting governedSchemaHash binding.",
+                        );
+                    }
+                    ApprovalBindingField::Present(hash_val) => {
+                        if !missing_pin
+                            && let Some(approval_hash) = static_approval_string(hash_val)
+                            && let (Some(list), Some(map)) = (allowed_list, hashes)
+                            && !list.iter().any(|entry| {
+                                entry
+                                    .as_str()
+                                    .and_then(|tool_name| map.get(tool_name))
+                                    .and_then(Value::as_str)
+                                    == Some(approval_hash.as_str())
+                            })
+                        {
+                            report.error(
+                                "INVALID_AGENT",
+                                &format!("{base}.warrantRef"),
+                                id,
+                                "Approval governedSchemaHash must match a pinned digest in the governed agent's schemaHashes.",
+                            );
+                        }
+                    }
+                    ApprovalBindingField::Absent => {}
+                }
                 return;
             };
             let allowed = node

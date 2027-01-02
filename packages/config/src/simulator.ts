@@ -2488,6 +2488,18 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         consumeSimulatedWarrant(node.warrantRef, () => {});
       }
     };
+    const validateAgentInstructions = (node: Node, budget?: OutputByteBudget): void => {
+      if (node.type !== 'agent') return;
+      const hasInstructions = Object.hasOwn(node, 'instructions') && node.instructions !== undefined;
+      if (!hasInstructions) {
+        if (strictKernelExpr) throw new Error('AGENT_MODEL_ERROR');
+        return;
+      }
+      const resolvedInstructions = resolveVal(node.instructions, context, budget);
+      if (typeof resolvedInstructions !== 'string' || resolvedInstructions.trim().length === 0) {
+        throw new Error('AGENT_MODEL_ERROR');
+      }
+    };
     const simulateFileTransformInputs = (node: Node, operation: FileTransformOperation): void => {
       const accepts = (value: unknown, valid: (resolved: unknown) => boolean): boolean =>
         value === null || value === undefined ? !strictKernelExpr : valid(value);
@@ -2599,7 +2611,11 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         skippedWrite = fileTransform ? isBlobPutSpec(node) : external && !readOnly;
         if (external || isBlobPutSpec(node)) validateExternalIdempotency(node);
         if (!hasPin) {
-          if (external) validateExternalWarrant(node, args(createStepBudget(node.id)), localNodes, localEdges);
+          if (external) {
+            const modeBudget = createStepBudget(node.id);
+            validateAgentInstructions(node, modeBudget);
+            validateExternalWarrant(node, args(modeBudget), localNodes, localEdges);
+          }
           syntheticDryRunStepIds.add(node.id);
           output = runMode === 'draft'
             ? { dryRun: true, runMode, skipped: true, nodeId: node.id }
@@ -2692,6 +2708,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               ? undefined
               : createStepBudget(node.id);
           const resolvedArgs = args(externalBudget);
+          validateAgentInstructions(node, externalBudget);
           validateExternalWarrant(node, resolvedArgs, localNodes, localEdges);
           if (readOnly && options.onReadOnlyTool) {
             syntheticDryRunStepIds.delete(node.id);

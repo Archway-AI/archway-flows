@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
-import { importN8nWorkflow, simulateFlowDryRun } from '@archwayai/flows-config';
+import { PureTsFlowValidator, importN8nWorkflow, simulateFlowDryRun } from '@archwayai/flows-config';
 import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import { buildDryRunProvenance, parseJsonPreservingUnsafeIds, runCli, type CliIo, type DryRunProvenanceSummary, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
 
@@ -2628,13 +2628,13 @@ test('test --strict succeeds (exit 0) with simulatedDecisionPathVerified=true an
         input: {},
         fields: {
           order_id: { $expr: 'trigger.order_id' },
-          is_high: { $expr: 'trigger.total_cents >= 50000' },
+          total_cents: { $expr: 'trigger.total_cents' },
         },
       },
       {
         id: 'check_high',
         type: 'branch',
-        condition: { op: 'eq', path: 'steps.calc.output.is_high', value: true },
+        condition: { op: 'gte', path: 'steps.calc.output.total_cents', value: 50000 },
       },
       { id: 'vip_done', type: 'noop', output: { tier: 'vip' } },
       { id: 'std_done', type: 'noop', output: { tier: 'standard' } },
@@ -3817,4 +3817,293 @@ test('V27-P2-06 / V27-P1-02: CLI test --dry-run --strict reports unified suppres
   assert.equal(badBody.ok, false);
   assert.equal(badBody.error, 'INVALID_APPROVAL');
   assert.equal(badBody.simulatedDecisionPathVerified, false);
+});
+
+test('V28-P1-01 / V28-P1-02 / V28-P2-01: CLI test --dry-run --strict enforces strict warrant contracts, dynamic pins, optional agent bounds, and resolved instructions', async () => {
+  const readPin = 'sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0';
+  const capturePin = 'sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca';
+  const otherPin = `sha256:${'f'.repeat(64)}`;
+  const validPayload = JSON.stringify({
+    payload: {
+      id: 5678905099,
+      admin_graphql_api_id: 'gid://shopify/Order/5678905099',
+      name: '#1042',
+      total_price: '920.00',
+      currency: 'USD',
+    },
+  });
+
+  // Positive control: documented capture workflow from docs/AGENT-FIRST-GUIDE.md
+  const guideAgentFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'shopify-warranted-agent-capture',
+    title: 'Warranted Agent Payment Capture',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order_created', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] },
+    nodes: [
+      {
+        id: 'approve_capture',
+        type: 'approval',
+        ledgerAction: 'shopify.order.capture_payment',
+        target: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+        governedTool: 'shopify_capture_payment',
+        governedSchemaHash: capturePin,
+        governedArgs: {
+          order_id: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+          amount: { $expr: 'trigger.payload.total_price' },
+          currency: { $expr: 'trigger.payload.currency' },
+        },
+        expiresInSec: 3600,
+        summary: { $expr: "concat('Approve payment capture for order ', trigger.payload.name)" },
+      },
+      {
+        id: 'triage_and_capture',
+        type: 'agent',
+        instructions: 'Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.',
+        input: {
+          orderId: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+          orderName: { $expr: 'trigger.payload.name' },
+          totalPrice: { $expr: 'trigger.payload.total_price' },
+          currency: { $expr: 'trigger.payload.currency' },
+        },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        schemaHashes: {
+          shopify_get_order: readPin,
+          shopify_capture_payment: capturePin,
+        },
+        allowGovernedWrites: true,
+        warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('capture:', trigger.payload.id)" },
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' }, summary: { type: 'string' } },
+          required: ['captured', 'summary'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_created', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage_and_capture' },
+    ],
+  };
+
+  const runStrictCase = async (name: string, flow: unknown, inputJson: string) => {
+    const p = join(dir, `${name}.flow.json`);
+    await writeFile(p, JSON.stringify(flow, null, 2));
+    const cap = capture();
+    const exitCode = await runCli(['test', p, '--input', inputJson, '--dry-run', '--strict'], cap.io);
+    const body = JSON.parse(cap.out()) as {
+      ok: boolean;
+      error?: string;
+      simulatedDecisionPathVerified: boolean;
+      liveProviderVerified: boolean;
+      executedExternalWrites: number;
+      validation?: { ok: boolean; findings: Array<{ rule: string; path: string; message: string }> };
+    };
+    return { exitCode, body, err: cap.err() };
+  };
+
+  const positive = await runStrictCase('v28-positive-guide-agent', guideAgentFlow, validPayload);
+  assert.equal(positive.exitCode, 0, positive.err);
+  assert.equal(positive.body.ok, true);
+  assert.equal(positive.body.simulatedDecisionPathVerified, true);
+  assert.equal(positive.body.liveProviderVerified, false);
+  assert.equal(positive.body.executedExternalWrites, 0);
+
+  // Case 1: Dynamic tool, missing write pin
+  // Caught at publish/validation boundary (V28-P1-02) AND by strict simulator defense-in-depth (AGENT_TOOL_NOT_READ_ONLY)
+  const case1Flow = structuredClone(guideAgentFlow) as Record<string, unknown>;
+  const case1Nodes = case1Flow.nodes as Array<Record<string, unknown>>;
+  case1Nodes[0]!.governedTool = { $expr: 'trigger.tool' };
+  delete case1Nodes[0]!.governedSchemaHash;
+  case1Nodes[1]!.schemaHashes = { shopify_get_order: readPin };
+  const case1Payload = JSON.stringify({
+    tool: 'shopify_capture_payment',
+    payload: { id: 5678905099, admin_graphql_api_id: 'gid://shopify/Order/5678905099', name: '#1042', total_price: '920.00', currency: 'USD' },
+  });
+  const case1 = await runStrictCase('v28-case1-missing-pin', case1Flow, case1Payload);
+  assert.equal(case1.exitCode, 1);
+  assert.equal(case1.body.ok, false);
+  assert.equal(case1.body.simulatedDecisionPathVerified, false);
+  assert.ok(case1.body.validation?.findings.some(f => f.rule === 'R08_AGENT_BOUNDS' && f.path.endsWith('.schemaHashes')));
+  const case1LegacySim = await simulateFlowDryRun(case1Flow, {
+    triggerPayload: JSON.parse(case1Payload),
+    strictKernelExpr: true,
+    validator: new PureTsFlowValidator({ allowLegacyApprovals: true }),
+  });
+  assert.equal(case1LegacySim.ok, false);
+  assert.equal(case1LegacySim.error, 'AGENT_TOOL_NOT_READ_ONLY');
+
+  // Case 2: Dynamic schema hash resolving to another valid digest
+  const case2Flow = structuredClone(guideAgentFlow) as Record<string, unknown>;
+  (case2Flow.nodes as Array<Record<string, unknown>>)[0]!.governedSchemaHash = { $expr: 'trigger.schemaHash' };
+  const case2Payload = JSON.stringify({
+    schemaHash: otherPin,
+    payload: { id: 5678905099, admin_graphql_api_id: 'gid://shopify/Order/5678905099', name: '#1042', total_price: '920.00', currency: 'USD' },
+  });
+  const case2 = await runStrictCase('v28-case2-hash-mismatch', case2Flow, case2Payload);
+  assert.equal(case2.exitCode, 1);
+  assert.equal(case2.body.ok, false);
+  assert.equal(case2.body.simulatedDecisionPathVerified, false);
+  assert.equal(case2.body.error, 'WARRANT_BINDING_MISMATCH');
+
+  // Case 3: Dynamic tool resolving outside allowedTools
+  const case3Flow = structuredClone(guideAgentFlow) as Record<string, unknown>;
+  (case3Flow.nodes as Array<Record<string, unknown>>)[0]!.governedTool = { $expr: 'trigger.tool' };
+  (case3Flow.nodes as Array<Record<string, unknown>>)[0]!.governedSchemaHash = { $expr: 'trigger.schemaHash' };
+  const case3Payload = JSON.stringify({
+    tool: 'shopify_refund_order',
+    schemaHash: capturePin,
+    payload: { id: 5678905099, admin_graphql_api_id: 'gid://shopify/Order/5678905099', name: '#1042', total_price: '920.00', currency: 'USD' },
+  });
+  const case3 = await runStrictCase('v28-case3-tool-outside-allowed', case3Flow, case3Payload);
+  assert.equal(case3.exitCode, 1);
+  assert.equal(case3.body.ok, false);
+  assert.equal(case3.body.simulatedDecisionPathVerified, false);
+  assert.equal(case3.body.error, 'WARRANT_BINDING_MISMATCH');
+
+  // Case 4: Two sequential governed agent nodes consuming the SAME approval
+  const case4Flow = structuredClone(guideAgentFlow) as Record<string, unknown>;
+  const case4Nodes = case4Flow.nodes as Array<Record<string, unknown>>;
+  const secondAgent = structuredClone(case4Nodes[1]!);
+  secondAgent.id = 'second_capture';
+  secondAgent.idempotencyKey = { $expr: "concat('capture-2:', trigger.payload.id)" };
+  case4Nodes.push(secondAgent);
+  (case4Flow.edges as Array<Record<string, unknown>>).push({ from: 'triage_and_capture', port: 'out', to: 'second_capture' });
+  const case4 = await runStrictCase('v28-case4-double-agent-warrant', case4Flow, validPayload);
+  assert.equal(case4.exitCode, 1);
+  assert.equal(case4.body.ok, false);
+  assert.equal(case4.body.simulatedDecisionPathVerified, false);
+  assert.equal(case4.body.error, 'WARRANT_ALREADY_CONSUMED');
+
+  // Case 5: Two sequential warranted agent_loop nodes consuming the SAME approval
+  const case5Flow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v28-double-agent-loop-warrant',
+    title: 'Double Warranted Agent Loop',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order_created', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] },
+    nodes: [
+      structuredClone((guideAgentFlow.nodes as Array<Record<string, unknown>>)[0]!),
+      {
+        id: 'loop_one',
+        type: 'agent_loop',
+        instructions: 'Capture payment once.',
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('loop-1:', trigger.payload.id)" },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        warrants: {
+          shopify_capture_payment: { warrantRef: { $expr: 'steps.approve_capture.output.warrant' }, schemaHash: capturePin },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: { type: 'object', properties: { captured: { type: 'boolean' } }, required: ['captured'], additionalProperties: false },
+      },
+      {
+        id: 'loop_two',
+        type: 'agent_loop',
+        instructions: 'Attempt second capture with same warrant.',
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('loop-2:', trigger.payload.id)" },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        warrants: {
+          shopify_capture_payment: { warrantRef: { $expr: 'steps.approve_capture.output.warrant' }, schemaHash: capturePin },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: { type: 'object', properties: { captured: { type: 'boolean' } }, required: ['captured'], additionalProperties: false },
+      },
+    ],
+    edges: [
+      { from: 'on_order_created', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'loop_one' },
+      { from: 'loop_one', port: 'out', to: 'loop_two' },
+    ],
+  };
+  const case5 = await runStrictCase('v28-case5-double-loop-warrant', case5Flow, validPayload);
+  assert.equal(case5.exitCode, 1);
+  assert.equal(case5.body.ok, false);
+  assert.equal(case5.body.simulatedDecisionPathVerified, false);
+  assert.equal(case5.body.error, 'WARRANT_ALREADY_CONSUMED');
+
+  // V28-P2-01: CLI --strict rejects all 8 invalid optional agent bounds and dynamic blank/non-string instructions
+  const plainAgentFlow = (extra: Record<string, unknown>) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'v28-agent-bounds-cli',
+    title: 'V28 Agent Bounds CLI',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'triage',
+        type: 'agent',
+        instructions: 'Inspect order.',
+        allowedTools: ['shopify_get_order'],
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false },
+        ...extra,
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'triage' }],
+  });
+
+  const validFullOpts = await runStrictCase(
+    'v28-agent-valid-opts',
+    plainAgentFlow({
+      instructions: { $expr: 'trigger.instruction' },
+      maxTotalTokens: 32000,
+      maxOutputTokens: 4096,
+      maxToolOutputBytes: 65536,
+      maxToolCallsPerTurn: 8,
+      temperature: 0.7,
+      model: 'gpt-4o-mini',
+      preloadToolSchemas: true,
+      toolResultSecretPolicy: 'fail_closed',
+    }),
+    JSON.stringify({ instruction: 'Inspect order #1042' }),
+  );
+  assert.equal(validFullOpts.exitCode, 0, validFullOpts.err);
+  assert.equal(validFullOpts.body.ok, true);
+  assert.equal(validFullOpts.body.simulatedDecisionPathVerified, true);
+
+  for (const [label, extra] of [
+    ['maxTotalTokens-0', { maxTotalTokens: 0 }],
+    ['maxOutputTokens-250001', { maxOutputTokens: 250001 }],
+    ['maxToolOutputBytes-524289', { maxToolOutputBytes: 524289 }],
+    ['maxToolCallsPerTurn-17', { maxToolCallsPerTurn: 17 }],
+    ['temperature-neg', { temperature: -0.1 }],
+    ['model-blank', { model: '   ' }],
+    ['preloadToolSchemas-str', { preloadToolSchemas: 'true' }],
+    ['toolResultSecretPolicy-bad', { toolResultSecretPolicy: 'xxx' }],
+  ] as Array<[string, Record<string, unknown>]>) {
+    const res = await runStrictCase(`v28-bad-${label}`, plainAgentFlow(extra), '{}');
+    assert.equal(res.exitCode, 1, label);
+    assert.equal(res.body.ok, false, label);
+    assert.equal(res.body.simulatedDecisionPathVerified, false, label);
+  }
+
+  for (const [label, inputJson] of [
+    ['blank', JSON.stringify({ instruction: '   ' })],
+    ['bom', JSON.stringify({ instruction: '\uFEFF' })],
+    ['number', JSON.stringify({ instruction: 42 })],
+  ] as const) {
+    const res = await runStrictCase(
+      `v28-bad-instr-${label}`,
+      plainAgentFlow({ instructions: { $expr: 'trigger.instruction' } }),
+      inputJson,
+    );
+    assert.equal(res.exitCode, 1, label);
+    assert.equal(res.body.ok, false, label);
+    assert.equal(res.body.simulatedDecisionPathVerified, false, label);
+    assert.equal(res.body.error, 'AGENT_MODEL_ERROR', label);
+  }
 });
