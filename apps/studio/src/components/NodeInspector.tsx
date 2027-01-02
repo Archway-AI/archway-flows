@@ -68,7 +68,7 @@ import {
 import type {
   FlowValidationFinding,
   PaletteItem,
-  SingleStepSimulationResult,
+  StudioSingleStepSimulationResult,
   StudioNode,
   StudioFlow,
   StudioDataSource,
@@ -288,7 +288,7 @@ export function NodeInspector({
     key: string;
     signature: string;
     running: boolean;
-    result: SingleStepSimulationResult | null;
+    result: StudioSingleStepSimulationResult | null;
     error: string;
   }>(() => ({ key: `${flow.slug}:${node.id}`, signature: computeStepTestSignature(flow, node.id), running: false, result: null, error: '' }));
   const stepTestSeqRef = useRef(0);
@@ -950,14 +950,20 @@ export function NodeInspector({
             </p>
           )}
           {stepTestView === 'stale' && visibleStepTest?.result && (() => {
+            const staleResult = visibleStepTest.result;
             const staleProvenance =
-              visibleStepTest.result.status !== 'failed'
+              staleResult.status !== 'failed'
                 ? classifyDryRunStepProvenance({
-                    status: visibleStepTest.result.status,
-                    type: visibleStepTest.result.type ?? node.type,
-                    usedPinData: visibleStepTest.result.usedPinData,
-                    skippedWrite: visibleStepTest.result.skippedWrite,
-                    output: visibleStepTest.result?.output,
+                    nodeId: staleResult.nodeId,
+                    status: staleResult.status,
+                    type: staleResult.type ?? node.type,
+                    usedPinData: staleResult.usedPinData,
+                    skippedWrite: staleResult.skippedWrite,
+                    executionKind: staleResult.executionKind,
+                    inconclusive: staleResult.inconclusive,
+                    dependsOnSyntheticSteps: staleResult.dependsOnSyntheticSteps,
+                    missingFixtures: staleResult.missingFixtures,
+                    output: staleResult?.output,
                   })
                 : null;
             return (
@@ -978,14 +984,20 @@ export function NodeInspector({
             );
           })()}
           {currentStepResult && (() => {
+            const currentResult = currentStepResult;
             const stepProvenance =
-              currentStepResult.status !== 'failed'
+              currentResult.status !== 'failed'
                 ? classifyDryRunStepProvenance({
-                    status: currentStepResult.status,
-                    type: currentStepResult.type ?? node.type,
-                    usedPinData: currentStepResult.usedPinData,
-                    skippedWrite: currentStepResult.skippedWrite,
-                    output: currentStepResult.output,
+                    nodeId: currentResult.nodeId,
+                    status: currentResult.status,
+                    type: currentResult.type ?? node.type,
+                    usedPinData: currentResult.usedPinData,
+                    skippedWrite: currentResult.skippedWrite,
+                    executionKind: currentResult.executionKind,
+                    inconclusive: currentResult.inconclusive,
+                    dependsOnSyntheticSteps: currentResult.dependsOnSyntheticSteps,
+                    missingFixtures: currentResult.missingFixtures,
+                    output: currentResult.output,
                   })
                 : null;
             return (
@@ -996,11 +1008,26 @@ export function NodeInspector({
                 </p>
               )}
               {stepProvenance && (
-                <p className="studio-test-provenance-detail" data-provenance={stepProvenance.kind}>
+                <p
+                  className="studio-test-provenance-detail"
+                  data-provenance={stepProvenance.kind}
+                  data-inconclusive={stepProvenance.inconclusive ? 'true' : undefined}
+                >
                   <Badge tone={stepProvenance.tone} className={`studio-provenance-badge is-${stepProvenance.kind}`}>
                     {stepProvenance.label}
                   </Badge>
                   <span className="studio-muted">{stepProvenance.description}</span>
+                </p>
+              )}
+              {stepProvenance?.missingFixtures && stepProvenance.missingFixtures.length > 0 && (
+                <p className="studio-test-required-fixtures">
+                  Pin fixture for:{' '}
+                  {stepProvenance.missingFixtures.map((fixtureId, idx) => (
+                    <span key={fixtureId}>
+                      {idx > 0 ? ', ' : null}
+                      <code className="mono">{fixtureId}</code>
+                    </span>
+                  ))}
                 </p>
               )}
               {currentStepResult.skippedWrite && (

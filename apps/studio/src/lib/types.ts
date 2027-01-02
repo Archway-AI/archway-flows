@@ -59,6 +59,25 @@ export interface ValidationSummary {
 }
 export type StudioRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'waiting_approval' | 'cancelled' | 'skipped' | string;
 export type PersistedStepProvenance = 'simulated' | 'live' | 'unattested' | 'internal';
+export type SimulationExecutionKind = 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped';
+
+export interface StudioSimulationProvenanceSummary {
+  readonly executed: number;
+  readonly simulated: number;
+  readonly pinned: number;
+  readonly suppressed: number;
+  readonly skipped: number;
+  readonly executedExternalWrites: number;
+  readonly inconclusive: readonly string[];
+  readonly missingFixtures?: readonly string[];
+}
+
+export interface StudioSingleStepSimulationResult extends SingleStepSimulationResult {
+  readonly executionKind?: SimulationExecutionKind;
+  readonly inconclusive?: boolean;
+  readonly dependsOnSyntheticSteps?: readonly string[];
+  readonly missingFixtures?: readonly string[];
+}
 
 export interface StudioRunStep {
   id?: string;
@@ -71,6 +90,10 @@ export interface StudioRunStep {
   skippedWrite?: boolean;
   paused?: boolean;
   simulated?: boolean;
+  executionKind?: SimulationExecutionKind;
+  inconclusive?: boolean;
+  dependsOnSyntheticSteps?: readonly string[];
+  missingFixtures?: readonly string[];
   provenance?: PersistedStepProvenance;
   outputTruncated?: boolean;
   outputCleared?: boolean;
@@ -204,6 +227,11 @@ export interface StudioRun {
   reconciliation_resolution?: StudioRunReconciliationResolution | null;
   executedExternalWrites?: number;
   webhookResponse?: DryRunWebhookResponse;
+  liveProviderVerified?: boolean;
+  simulatedDecisionPathVerified?: boolean;
+  requiredFixtures?: string[];
+  provenanceSummary?: StudioSimulationProvenanceSummary;
+  pinWarnings?: string[];
 }
 export interface StudioFlowSummary {
   slug: string;
@@ -395,7 +423,7 @@ export interface StudioDataSource {
       triggerPayload?: unknown;
       ignoreTargetPin?: boolean;
     },
-  ): Promise<SingleStepSimulationResult>;
+  ): Promise<StudioSingleStepSimulationResult>;
   uploadBlob?(contentBase64: string): Promise<StudioBlobUploadResult>;
   blobDownloadUrl?(sha256: string): string;
   draftWithCopilot?(request: StudioCopilotDraftRequest): Promise<StudioCopilotDraftResponse>;

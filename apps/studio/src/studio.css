@@ -3596,7 +3596,8 @@ button.studio-inline-link {
   color: var(--ds-info);
 }
 
-.studio-node-status.is-provenance-suppressed {
+.studio-node-status.is-provenance-suppressed,
+.studio-node-status.is-provenance-inconclusive {
   color: var(--ds-warning);
 }
 
@@ -3604,9 +3605,57 @@ button.studio-inline-link {
   color: var(--ds-muted);
 }
 
-.studio-provenance-summary {
+.studio-provenance-summary,
+.studio-provenance-verification {
   margin: 0;
   font-size: 0.75rem;
+}
+
+.studio-test-inconclusive-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0 0 0.5rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--ds-line);
+  border-inline-start: 3px solid var(--ds-warning);
+  border-radius: var(--ds-radius-sm);
+  background: var(--ds-subtle);
+  font-size: 0.8125rem;
+}
+
+.studio-test-inconclusive-banner > svg {
+  flex: none;
+  margin-top: 0.125rem;
+  color: var(--ds-warning);
+}
+
+.studio-test-inconclusive-banner > div {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.studio-test-inconclusive-banner p {
+  margin: 0;
+}
+
+.studio-test-inconclusive-title {
+  font-weight: 600;
+  color: var(--ds-foreground);
+}
+
+.studio-test-required-fixtures {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--ds-foreground);
+}
+
+.studio-test-pin-warnings {
+  margin: 0.25rem 0 0;
+  padding-inline-start: 1rem;
+  font-size: 0.75rem;
+  color: var(--ds-muted);
 }
 
 .studio-provenance-badge {

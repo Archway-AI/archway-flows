@@ -1341,7 +1341,7 @@ function RunDetail({
                   const receipt = step.receiptId ? ledgerHref(actionLedgerUrl, step.actionId) : null;
                   const dryRunProvenance =
                     run.dryRun && (step.status === 'succeeded' || step.status === 'skipped')
-                      ? classifyDryRunStepProvenance(step)
+                      ? classifyDryRunStepProvenance(step, run)
                       : null;
                   const recordedSimulated = !run.dryRun && isStepSimulated(step);
                   const stepProvenanceAttr = dryRunProvenance?.kind ?? (recordedSimulated ? 'simulated' : undefined);

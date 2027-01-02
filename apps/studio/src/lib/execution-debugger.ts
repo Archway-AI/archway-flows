@@ -487,7 +487,7 @@ function classifyStepProvenance(
 } {
   const dryRunProvenance =
     run.dryRun && (step.status === 'succeeded' || step.status === 'skipped')
-      ? classifyDryRunStepProvenance(step)
+      ? classifyDryRunStepProvenance(step, run)
       : null;
 
   if (step.usedPinData === true) {
@@ -1059,6 +1059,8 @@ export function buildExecutionDebuggerTrace(
         dryRunProvenance: isDryRun
           ? {
               kind: 'skipped',
+              executionKind: 'skipped',
+              inconclusive: false,
               label: 'Skipped',
               description: 'Step was not reached along the dry-run path.',
               tone: 'idle',
