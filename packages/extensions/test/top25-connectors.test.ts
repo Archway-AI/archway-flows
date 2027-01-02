@@ -542,23 +542,24 @@ test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share 
     assert.equal(matchesJsonSchema({ after: accented4098Bytes }, tool.inputSchema), false, `${fixture.name} input 4098 UTF-8 bytes rejected`);
   }
 
-  // V22-P2-04: ShipStation & GitHub page cursors enforce canonical positive-integer pattern ^[1-9][0-9]*$ at schema level
+  // V22-P2-04 & V23-P2-04: ShipStation & GitHub page cursors enforce canonical 1..1_000_000 pattern at schema level
+  const expectedPagePattern = '^(?:[1-9][0-9]{0,5}|1000000)$';
   for (const toolName of ['shipstation_list_awaiting_shipments', 'github_list_pull_requests'] as const) {
     const tool = byName.get(toolName)!;
     assert.equal(validateJsonSchema(tool.inputSchema, 0, { strictPatterns: true }), true, `${toolName} strict input pattern`);
     assert.equal(validateJsonSchema(tool.outputSchema, 0, { strictPatterns: true }), true, `${toolName} strict output pattern`);
     const inputCursor = (tool.inputSchema.properties as Record<string, { pattern?: string }>).cursor;
     const outputCursor = (tool.outputSchema!.properties as Record<string, { pattern?: string }>).next_cursor;
-    assert.equal(inputCursor?.pattern, '^[1-9][0-9]*$', `${toolName} input pattern`);
-    assert.equal(outputCursor?.pattern, '^[1-9][0-9]*$', `${toolName} output pattern`);
+    assert.equal(inputCursor?.pattern, expectedPagePattern, `${toolName} input pattern`);
+    assert.equal(outputCursor?.pattern, expectedPagePattern, `${toolName} output pattern`);
 
     const baseInput = toolName === 'github_list_pull_requests' ? { repo: 'archway/storefront' } : {};
     const baseOutput = toolName === 'github_list_pull_requests' ? { pull_requests: [] } : { shipments: [] };
-    for (const validPage of ['1', '2', '1000000']) {
+    for (const validPage of ['1', '2', '999999', '1000000']) {
       assert.equal(matchesJsonSchema({ ...baseInput, cursor: validPage }, tool.inputSchema), true, `${toolName} input ${validPage}`);
       assert.equal(matchesJsonSchema({ ...baseOutput, next_cursor: validPage }, tool.outputSchema!), true, `${toolName} output ${validPage}`);
     }
-    for (const invalidPage of ['01', '0002', '0', '-1', ' 2 ', '1e2', 'abc']) {
+    for (const invalidPage of ['01', '0002', '0', '-1', ' 2 ', '1e2', 'abc', '1000001', '9999999', '9007199254740993']) {
       assert.equal(matchesJsonSchema({ ...baseInput, cursor: invalidPage }, tool.inputSchema), false, `${toolName} input rejects ${invalidPage}`);
       assert.equal(matchesJsonSchema({ ...baseOutput, next_cursor: invalidPage }, tool.outputSchema!), false, `${toolName} output rejects ${invalidPage}`);
     }

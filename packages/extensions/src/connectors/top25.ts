@@ -78,7 +78,7 @@ const pageCursor = (): JsonSchema => ({
   minLength: 1,
   maxLength: MAX_OPAQUE_CURSOR_BYTES,
   'x-maxUtf8Bytes': MAX_OPAQUE_CURSOR_BYTES,
-  pattern: '^[1-9][0-9]*$',
+  pattern: '^(?:[1-9][0-9]{0,5}|1000000)$',
 });
 const int = (minimum = 0): JsonSchema => ({ type: 'integer', minimum });
 const bool = (): JsonSchema => ({ type: 'boolean' });

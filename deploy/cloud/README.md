@@ -8,11 +8,11 @@ Production-honest deployment templates for running Archway Flows on managed cont
 
 | Platform | Template | Image Source | Postgres 18 | Temporal | Private Sidecar Network | Blob Persistence | Best Fit |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Self-Host Docker** | [`../../compose.ghcr.yml`](../../compose.ghcr.yml) / [`../single-host/up.sh`](../single-host/up.sh) | Prebuilt GHCR (auto-fallback to local build) | Included (`postgres:18-alpine`) | Included dev server (swap for Temporal Cloud in prod) | Docker Compose bridge (`127.0.0.1` loopback) | Named volume (`quickstart-blobs`) | Fastest local evaluation, single-VPS self-hosting |
-| **Fly.io** | [`fly.toml`](fly.toml) | `ghcr.io/archway-ai/flows-*:latest` (or root `Dockerfile`) | Managed Postgres 18 / Neon | Temporal Cloud or Fly private app | Fly 6PN (`*.internal`) | Fly Volume (`/var/lib/archway-flows/blobs`) | Low-latency multi-region API + isolated private workers |
-| **Render** | [`render.yaml`](render.yaml) | `ghcr.io/archway-ai/flows-*:latest` | Blueprint `postgresMajorVersion: "18"` | Temporal Cloud or Render private service | Render Private Services (`type: pserv`) | Render Disk (`flows-blobs`) | Full-stack single-blueprint deploy (API + Studio + Worker + MCP) |
-| **Railway** | [`railway.json`](railway.json) | `deploy/Dockerfile.api` or GHCR images | Railway Postgres 18 plugin | Temporal Cloud or Railway private service | Railway private networking (`*.railway.internal`) | Railway Volume | Rapid staging environments and monorepo auto-deploys |
-| **DigitalOcean App Platform** | [`digitalocean-app.yaml`](digitalocean-app.yaml) | `ghcr.io/archway-ai/flows-*:latest` | Managed Postgres 18 | Temporal Cloud or DO private component | `internal_ports` (no public ingress) | External DB/object storage recommended for multi-replica | Managed teams using `doctl` and native `do-connecting-ip` headers |
+| **Self-Host Docker** | [`../../docker-compose.prebuilt.yml`](../../docker-compose.prebuilt.yml) / [`../single-host/up.sh`](../single-host/up.sh) | Prebuilt GHCR (pull-only auto-fallback to local build) | Included (`postgres:18-alpine`) | Included dev server (swap for Temporal Cloud in prod) | Shared loopback (`127.0.0.1`) | Shared named POSIX volume (`quickstart-blobs`, API + worker) | Fastest local evaluation, single-VPS self-hosting with shared `/v1/blobs` |
+| **Fly.io** | [`fly.toml`](fly.toml) | `ghcr.io/archway-ai/flows-*:latest` (or root `Dockerfile`) | Managed Postgres 18 / Neon | Temporal Cloud or Fly private app | Fly 6PN (`*.internal`) | Per-machine worker Fly Volume (`flows_worker_blobs`) or `ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1`; API `/v1/blobs` disabled unless sharing POSIX storage | Low-latency multi-region API + isolated private workers |
+| **Render** | [`render.yaml`](render.yaml) | `ghcr.io/archway-ai/flows-*:latest` | Blueprint `postgresMajorVersion: "18"` | Temporal Cloud or Render private service | Render Private Services (`type: pserv`) | Per-service worker Render Disk (`flows-worker-blobs`); API `/v1/blobs` disabled unless sharing POSIX storage | Full-stack single-blueprint deploy (API + Studio + Worker + MCP) |
+| **Railway** | [`railway.json`](railway.json) | `deploy/Dockerfile.api` or GHCR images | Railway Postgres 18 plugin | Temporal Cloud or Railway private service | Railway private networking (`*.railway.internal`) | Per-service worker Railway Volume (`ARCHWAY_FLOWS_BLOB_DIR`) or `ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1`; API `/v1/blobs` disabled unless sharing POSIX storage | Rapid staging environments and monorepo auto-deploys |
+| **DigitalOcean App Platform** | [`digitalocean-app.yaml`](digitalocean-app.yaml) | `ghcr.io/archway-ai/flows-*:latest` | Managed Postgres 18 | Temporal Cloud or DO private component | `internal_ports` (no public ingress) | Ephemeral worker memory (`ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1`); use DO Droplet + `up.sh` or shared POSIX storage for durable blobs | Managed teams using `doctl` and native `do-connecting-ip` headers |
 
 ## Service Topology, Ports, and Health Checks
 
@@ -25,6 +25,16 @@ Every template targets the exact container ports and health endpoints defined in
 | `commerce-mcp` | `ghcr.io/archway-ai/flows-commerce-mcp:latest` | `4105` (via `PORT=4105`) | **Private internal only** | `GET /healthz` (alias `GET /health`) | 88-tool MCP sidecar across 25 built-in commerce providers (26 Shopify Admin `2026-10` tools) |
 | `flows-worker` | `ghcr.io/archway-ai/flows-worker:latest` | `7234` (bridge bind) | **Private internal only** | `GET /healthz` | Rust Temporal worker + internal HTTP start/signal bridge |
 | `agent-worker` *(optional)* | `ghcr.io/archway-ai/flows-agent-worker:latest` | `4106` | **Private internal only** | `GET /healthz` | Optional LLM agent step executor |
+
+## Required Runtime Configuration (Ingress, Blobs, and Connect Bindings)
+
+1. **API connection ingress secret (`flows-api` startup requirement):** `flows-api` requires either `ARCHWAY_FLOWS_WEBHOOK_SECRET` (single-org) or `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON` (multi-org production JSON map of `{ "<slug>": { "orgId", "webhookSecret", "ledgerWebhookSecret"? } }`, each signing secret >=32 UTF-8 bytes) at startup for `/v1/ingress/connections/{slug}`. Never commit secrets in templates; provision them via platform secret stores (`generateValue: true` on Render, `type: SECRET` on DO, `fly secrets set`, or Railway Variables). Per-flow merchant webhooks are configured separately via `archway-flows mint-token <slug> --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_<PROVIDER>`.
+2. **Blob storage architecture (`flows-worker` startup requirement & no split-brain local disks):** Both `flows-api` and `flows-worker` currently implement local/POSIX filesystem blob storage (`ARCHWAY_FLOWS_BLOB_DIR`), and `flows-worker` also supports an explicit ephemeral opt-in (`ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1`). Object-storage blob backends (S3/R2/Spaces) are not implemented in runtime yet. Outside `ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1`, `flows-worker` **refuses to start** unless `ARCHWAY_FLOWS_BLOB_DIR` or `ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1` is set.
+   - **Never attach two separate unshared per-service disks** to `flows-api` and `flows-worker`. On PaaS platforms with single-service disks (Render, Fly.io, Railway), mount a durable disk on `flows-worker` (`ARCHWAY_FLOWS_BLOB_DIR=/var/lib/archway-flows/blobs`, single worker replica) so >64 KiB worker step payloads survive restarts, and leave `ARCHWAY_FLOWS_BLOB_DIR` unset on `flows-api` so `/v1/blobs` fails closed with HTTP `503 blob_storage_not_configured` instead of accepting uploads the worker cannot read.
+   - On platforms without persistent volumes (DigitalOcean App Platform), set `ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1` on `flows-worker` (ephemeral >64 KiB payloads, lost on restart).
+   - When you need cross-service API↔Worker `/v1/blobs`, inbound email attachments, or multi-replica workers, deploy on a shared POSIX filesystem (single-host Docker/systemd via [`../single-host/up.sh`](../single-host/up.sh) or Kubernetes RWX PVC) mounted at the same `ARCHWAY_FLOWS_BLOB_DIR` on both `flows-api` and `flows-worker`.
+3. **Static Connect sidecar binding (`flows-worker`):** Outside `ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1`, setting only `ARCHWAY_CONNECT_URL` + `ARCHWAY_CONNECT_TOKEN` configures credential-broker bootstrap only and leaves tool profiles unconfigured (`CONNECT_PROFILE_UNCONFIGURED`). Every cloud template therefore declares `ARCHWAY_FLOWS_CONNECT_BINDINGS` (JSON array of `{ "orgId", "profileSlug", "url", "tokenEnv" }`) together with the referenced `ARCHWAY_CONNECT_TOKEN_*` secret (for example `ARCHWAY_CONNECT_TOKEN_DEMO` matching `COMMERCE_MCP_TOKEN`).
+   - **SSRF boundary note:** `flows-worker`'s Connect HTTP client (`GuardedDns`) blocks RFC 1918 and ULA private IPs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `100.64.0.0/10`) outside loopback dev mode. In split-container cloud production, point `ARCHWAY_FLOWS_CONNECT_BINDINGS[].url` at an authenticated HTTPS Archway Connect (`mcp-server`) or TLS-fronted MCP endpoint, or colocate `flows-worker` and `commerce-mcp` on loopback (`127.0.0.1` with `ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1`, as in `docker-compose.prebuilt.yml`).
 
 ## Agent-First Discovery and MCP Endpoints
 
@@ -41,17 +51,60 @@ Once `flows-api` is reachable over HTTPS, AI agents and MCP clients can discover
 | Capability | Standalone Mode (Default in Templates) | Paired Archway Estate Mode |
 | --- | --- | --- |
 | **Approvals** | Built-in HMAC-signed standalone approvals (`ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`); external Action Ledger is optional | External Action Ledger (`ACTION_LEDGER_URL` + `ACTION_LEDGER_API_KEY`) for organization-wide warrants and audit |
-| **Connectors & Credentials** | Bundled private `commerce-mcp` sidecar (`ARCHWAY_CONNECT_URL=http://commerce-mcp:4105/api/mcp`) with optional AES-256-GCM sealed vault (`COMMERCE_MCP_CREDENTIALS_FILE` + `COMMERCE_MCP_MASTER_KEY`) | Archway Connect (`mcp-server`) by updating `ARCHWAY_CONNECT_URL` and `ARCHWAY_CONNECT_TOKEN` |
+| **Connectors & Credentials** | Bundled private `commerce-mcp` sidecar wired via `ARCHWAY_FLOWS_CONNECT_BINDINGS` + `ARCHWAY_CONNECT_TOKEN_DEMO` with optional AES-256-GCM sealed vault (`COMMERCE_MCP_CREDENTIALS_FILE` + `COMMERCE_MCP_MASTER_KEY`) | Archway Connect (`mcp-server`) over HTTPS via `ARCHWAY_FLOWS_CONNECT_BINDINGS` or dynamic control-plane bindings |
 | **Operator Auth** | Static bearer token (`ARCHWAY_FLOWS_TOKEN` + `ARCHWAY_FLOWS_ORG_ID`) behind private network or reverse-proxy auth | Archway Console OAuth 2.1 PKCE (`ARCHWAY_CONSOLE_ISSUER`, `ARCHWAY_CONSOLE_JWKS_URL`, `ARCHWAY_CONSOLE_RESOURCE_URI`, `ARCHWAY_CONSOLE_CLIENT_ID`, `ARCHWAY_CONSOLE_COOKIE_KEYS`) |
 
 ## Multi-Service Railway Setup
 
-`deploy/cloud/railway.json` configures the `flows-api` service build and `/readyz` health check. For a complete Railway project:
+`deploy/cloud/railway.json` configures the `flows-api` Dockerfile build and `/readyz` health check (Railway's `railway.schema.json` intentionally excludes environment variables from `railway.json`; set them in the Railway service **Variables** tab or via `railway variables`). For a complete Railway project:
 
-1. Create a Railway project with a **Postgres 18** service.
+1. Create a Railway project with a **Postgres 18** service, apply `sql/migrations.json` and `sql/setup-app-role.sql`, and use the non-privileged `flows_app` role in `DATABASE_URL`.
 2. Add four container services using prebuilt GHCR images (`ghcr.io/archway-ai/flows-api:latest`, `ghcr.io/archway-ai/flows-studio:latest`, `ghcr.io/archway-ai/flows-worker:latest`, `ghcr.io/archway-ai/flows-commerce-mcp:latest`) or the per-service Dockerfiles (`deploy/Dockerfile.api`, `deploy/Dockerfile.studio`, `deploy/Dockerfile.worker`).
 3. Expose public domains **only** on `flows-api` (`PORT=4101`, health `/readyz`) and `flows-studio` (`PORT=4102`, health `/api/health`).
 4. Keep `commerce-mcp` (`PORT=4105`) and `flows-worker` (`ARCHWAY_FLOWS_BRIDGE_BIND=0.0.0.0:7234`) private on `*.railway.internal`.
+5. Attach a Railway Volume at `/var/lib/archway-flows/blobs` on `flows-worker` (single replica) and leave `ARCHWAY_FLOWS_BLOB_DIR` unset on `flows-api` so API and worker never write to unshared local disks.
+
+Required Railway variables for `flows-api`:
+
+```dotenv
+# railway:flows-api
+NODE_ENV=production
+HOST=0.0.0.0
+PORT=4101
+DATABASE_URL=postgresql://flows_app:<password>@<postgres-host>:5432/archway_flows
+ARCHWAY_FLOWS_ORG_ID=org_demo
+ARCHWAY_FLOWS_INGRESS_ORG_SLUG=demo
+ARCHWAY_FLOWS_TOKEN=<32-byte-hex-secret>
+ARCHWAY_FLOWS_WEBHOOK_SECRET=<32-byte-hex-secret>
+ARCHWAY_FLOWS_INTERNAL_SECRET=<32-byte-hex-secret>
+ARCHWAY_FLOWS_BRIDGE_SECRET=<32-byte-hex-secret>
+ARCHWAY_FLOWS_FORWARDED_IP_SECRET=<32-byte-hex-secret>
+ARCHWAY_FLOWS_BRIDGE_URL=http://flows-worker.railway.internal:7234
+ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS=1
+ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION=on
+```
+
+For multi-org production on Railway, replace `ARCHWAY_FLOWS_WEBHOOK_SECRET` with `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON`.
+
+Required Railway variables for `flows-worker`:
+
+```dotenv
+# railway:flows-worker
+RUST_LOG=info
+ARCHWAY_FLOWS_BRIDGE_BIND=0.0.0.0:7234
+TEMPORAL_ADDRESS=<temporal-host>:7233
+TEMPORAL_NAMESPACE=default
+TEMPORAL_TASK_QUEUE=archway-flows
+ARCHWAY_FLOWS_API_URL=http://flows-api.railway.internal:4101
+ARCHWAY_FLOWS_INTERNAL_SECRET=<same-as-flows-api>
+ARCHWAY_FLOWS_BRIDGE_SECRET=<same-as-flows-api>
+ARCHWAY_FLOWS_BLOB_DIR=/var/lib/archway-flows/blobs
+ARCHWAY_FLOWS_STANDALONE_APPROVALS=1
+ARCHWAY_FLOWS_CONNECT_BINDINGS=[{"orgId":"org_demo","profileSlug":"store-primary","url":"http://commerce-mcp.railway.internal:4105/api/mcp","tokenEnv":"ARCHWAY_CONNECT_TOKEN_DEMO"}]
+ARCHWAY_CONNECT_TOKEN_DEMO=<same-as-COMMERCE_MCP_TOKEN>
+ARCHWAY_CONNECT_URL=http://commerce-mcp.railway.internal:4105/api/mcp
+ARCHWAY_CONNECT_TOKEN=<same-as-COMMERCE_MCP_TOKEN>
+```
 
 ## Security Checklist Before Going Live
 

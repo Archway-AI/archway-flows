@@ -7,7 +7,7 @@ This directory ships a turnkey Docker Compose launcher (`up.sh`), hardened syste
 Run the full standalone stack (Postgres 18 with FORCE RLS, Temporal, `commerce-mcp`, `flows-api`, `flows-worker`, and `flows-studio`) on loopback with generated mode-600 secrets:
 
 ```sh
-# Auto-detects pullable prebuilt GHCR images (compose.ghcr.yml) and falls back to local build (compose.quickstart.yml)
+# Auto-detects pullable prebuilt GHCR images (docker-compose.prebuilt.yml) and falls back to local build (compose.quickstart.yml) only on manifest/pull failure
 ./deploy/single-host/up.sh
 
 # Explicitly pull prebuilt multi-arch GHCR images (fast startup once GHCR packages are public)
@@ -20,7 +20,7 @@ Run the full standalone stack (Postgres 18 with FORCE RLS, Temporal, `commerce-m
 ./deploy/single-host/up.sh --build
 ```
 
-`compose.ghcr.yml` shares the same service names, volumes (`quickstart-pg-data`, `quickstart-temporal-data`, `quickstart-blobs`), environment variables, and `/sql/migrations.json` bootstrap as `compose.quickstart.yml`, so you can switch between `--prebuilt` and `--build` without losing state. For managed cloud PaaS templates (Fly.io, Render, Railway, DigitalOcean App Platform), see [`../cloud/README.md`](../cloud/README.md).
+`docker-compose.prebuilt.yml` (and `compose.ghcr.yml`) share the same service names, volumes (`quickstart-pg-data`, `quickstart-temporal-data`, `quickstart-blobs`), environment variables, and `/sql/migrations.json` bootstrap as `compose.quickstart.yml`, so you can switch between `--prebuilt` and `--build` without losing state. Image pull (`docker compose pull`) is separated from service startup (`docker compose up -d --no-build --wait`): once prebuilt images pull cleanly, any startup, healthcheck, or migration failure exits non-zero immediately with container `ps`/`logs` commands rather than falling back to a local `--build`. For managed cloud PaaS templates (Fly.io, Render, Railway, DigitalOcean App Platform), see [`../cloud/README.md`](../cloud/README.md).
 
 ## Bare-Metal Systemd Prerequisites
 
