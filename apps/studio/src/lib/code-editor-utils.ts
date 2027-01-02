@@ -895,16 +895,47 @@ export function insertAtSelection(source: string, start: number, end: number, in
   return { value: `${source.slice(0, from)}${insert}${source.slice(to)}`, cursor: from + insert.length };
 }
 
-type PreviewScope = { trigger: unknown; steps: Record<string, { output: unknown }>; vars: Record<string, unknown> };
+export type CodePreviewInputState =
+  | { readonly kind: 'omitted'; readonly value: null }
+  | { readonly kind: 'literal'; readonly value: unknown }
+  | { readonly kind: 'bound_pinned'; readonly expr: string; readonly value: unknown }
+  | { readonly kind: 'bound_unpinned'; readonly expr: string; readonly value: null; readonly sourceId?: string };
+
+type PreviewScopeData = {
+  trigger: unknown;
+  steps: Record<string, { output: unknown }>;
+  vars: Record<string, unknown>;
+};
+
+type PreviewScope = {
+  readonly data: PreviewScopeData;
+  readonly hasPinnedTrigger: boolean;
+  readonly pinnedStepIds: ReadonlySet<string>;
+};
 
 function buildPreviewScope(flow: StudioFlow, nodeId: string): PreviewScope {
   const pins = flow.pinData ?? {};
   const steps: Record<string, { output: unknown }> = {};
+  const pinnedStepIds = new Set<string>();
   for (const id of upstreamIds(flow, nodeId)) {
     if (id === flow.trigger.id || !Object.hasOwn(pins, id)) continue;
     steps[id] = { output: pins[id] };
+    pinnedStepIds.add(id);
   }
-  return { trigger: Object.hasOwn(pins, flow.trigger.id) ? pins[flow.trigger.id] : {}, steps, vars: {} };
+  const hasPinnedTrigger = Object.hasOwn(pins, flow.trigger.id);
+  const vars =
+    flow.vars && typeof flow.vars === 'object' && !Array.isArray(flow.vars)
+      ? (flow.vars as Record<string, unknown>)
+      : {};
+  return {
+    data: {
+      trigger: hasPinnedTrigger ? pins[flow.trigger.id] : undefined,
+      steps,
+      vars,
+    },
+    hasPinnedTrigger,
+    pinnedStepIds,
+  };
 }
 
 function readPath(scope: unknown, expression: string): unknown {
@@ -919,7 +950,7 @@ function readPath(scope: unknown, expression: string): unknown {
   return current;
 }
 
-function resolveInputValue(value: unknown, scope: PreviewScope, depth: number): unknown {
+function resolveInputValue(value: unknown, scope: PreviewScopeData, depth: number): unknown {
   if (isCodeInputExpr(value)) return readPath(scope, value.$expr) ?? null;
   if (depth > 16 || value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(item => resolveInputValue(item, scope, depth + 1));
@@ -930,10 +961,59 @@ function resolveInputValue(value: unknown, scope: PreviewScope, depth: number): 
   return out;
 }
 
-export function buildPreviewInput(flow: StudioFlow, nodeId: string): unknown {
+function classifyUnpinnedRoot(
+  expression: string,
+  flow: StudioFlow,
+  scope: PreviewScope,
+): { readonly unpinned: boolean; readonly sourceId?: string } {
+  const parts = expression.trim().match(/[^.[\]]+|\[\d+\]/g);
+  if (!parts || parts.length === 0) return { unpinned: true };
+  const root = parts[0]!;
+  if (root === 'trigger') {
+    return scope.hasPinnedTrigger ? { unpinned: false } : { unpinned: true, sourceId: flow.trigger.id };
+  }
+  if (root === 'steps' && parts.length >= 2) {
+    const stepId = parts[1]!;
+    return scope.pinnedStepIds.has(stepId) ? { unpinned: false } : { unpinned: true, sourceId: stepId };
+  }
+  if (root === 'vars') {
+    return { unpinned: false };
+  }
+  return { unpinned: true };
+}
+
+export function resolveCodePreviewInput(flow: StudioFlow, nodeId: string): CodePreviewInputState {
   const node = flow.nodes.find(entry => entry.id === nodeId);
-  const declared = node && node.input !== undefined ? node.input : { $expr: 'trigger' };
-  return resolveInputValue(declared, buildPreviewScope(flow, nodeId), 0);
+  if (!node || node.input === undefined) {
+    return { kind: 'omitted', value: null };
+  }
+  const scope = buildPreviewScope(flow, nodeId);
+  if (isCodeInputExpr(node.input)) {
+    const expr = node.input.$expr.trim();
+    const rootCheck = classifyUnpinnedRoot(expr, flow, scope);
+    if (rootCheck.unpinned) {
+      return {
+        kind: 'bound_unpinned',
+        expr,
+        value: null,
+        ...(rootCheck.sourceId ? { sourceId: rootCheck.sourceId } : {}),
+      };
+    }
+    const resolved = readPath(scope.data, expr);
+    return {
+      kind: 'bound_pinned',
+      expr,
+      value: resolved === undefined ? null : resolved,
+    };
+  }
+  return {
+    kind: 'literal',
+    value: resolveInputValue(node.input, scope.data, 0),
+  };
+}
+
+export function buildPreviewInput(flow: StudioFlow, nodeId: string): unknown {
+  return resolveCodePreviewInput(flow, nodeId).value;
 }
 
 export function formatReturnJson(json: string): string {
