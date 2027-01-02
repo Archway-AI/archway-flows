@@ -4,7 +4,7 @@ import type { FlowValidatorPort } from '@archwayai/flows-config';
 import type { AuthIdentity } from './auth.js';
 import type { CallbackDnsLookup } from './agent-callbacks.js';
 import type { QuotaExceededError } from './governance.js';
-import type { WorkflowStarter } from './index.js';
+import type { WorkflowStarter } from './starter-http.js';
 
 export type JsonObject = Record<string, unknown>;
 export type Wave4Env = { Variables: { identity: AuthIdentity } };
@@ -28,11 +28,21 @@ export const WAVE4_RESERVED_NAMESPACES: ReadonlySet<string> = new Set([
   GDPR_PENDING_BLOB_DELETES_NAMESPACE,
 ]);
 
+export const CHILD_SUBFLOW_RUN_NAMESPACE = '_child_subflow_run';
+export const SYNC_OUTPUT_VALIDATION_NAMESPACE = '_sync_output_validation';
 export const ACTIVE_RUN_STATUSES = ['pending', 'queued', 'running', 'waiting', 'waiting_approval'] as const;
+export const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
 export const SLUG_RE = /^[a-z][a-z0-9-]{1,62}$/;
 export const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+export const SAFE_RESOURCE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 export const replayWorkflowPrefix = (orgId: string, flowSlug: string, runRecordId: string): string => `${orgId}:${flowSlug}:replay:${runRecordId}:`;
+
+export function toIsoTimestamp(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const date = value instanceof Date ? value : typeof value === 'string' || typeof value === 'number' ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toISOString() : null;
+}
 
 export function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
