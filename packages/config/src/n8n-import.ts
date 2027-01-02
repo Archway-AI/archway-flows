@@ -1,5 +1,6 @@
 import { isValidKernelPath, parseKernelExpr } from './kernel-expr.js';
 import { canonicalizeJson } from './canonical-json.js';
+import { compileSchemaPattern } from './form-schema.js';
 import { isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import {
   isValidFiveFieldCron,
@@ -1526,12 +1527,7 @@ function isSupportedAgentPattern(pattern: string): boolean {
     }
   }
   if (unbounded > 1 || variable > AGENT_PATTERN_MAX_VARIABLE_QUANTIFIERS) return false;
-  try {
-    new RegExp(pattern, 'u');
-    return true;
-  } catch {
-    return false;
-  }
+  return compileSchemaPattern(pattern, { allowLegacyPatterns: true }) !== null;
 }
 
 function hasUnsafeSchemaPattern(value: unknown, depth = 0): boolean {
@@ -1598,7 +1594,11 @@ function matchesAgentSchema(value: unknown, schema: RecordValue, depth = 0): boo
   if (typeof value === 'string') {
     const length = [...value].length;
     if ((typeof schema.minLength === 'number' && length < schema.minLength) || (typeof schema.maxLength === 'number' && length > schema.maxLength)) return false;
-    if (typeof schema.pattern === 'string' && (length > 4096 || !isSupportedAgentPattern(schema.pattern) || !new RegExp(schema.pattern, 'u').test(value))) return false;
+    if (typeof schema.pattern === 'string') {
+      if (length > 4096 || !isSupportedAgentPattern(schema.pattern)) return false;
+      const compiled = compileSchemaPattern(schema.pattern, { allowLegacyPatterns: true });
+      if (compiled === null || !compiled.test(value)) return false;
+    }
     if (typeof schema.format === 'string' && !matchesAgentFormat(value, schema.format)) return false;
   }
   if (typeof value === 'number' && ((typeof schema.minimum === 'number' && value < schema.minimum) || (typeof schema.maximum === 'number' && value > schema.maximum))) return false;

@@ -1042,7 +1042,7 @@ test('shadow replay predicts blocked writes inside inline and external subflows 
 
   const agentChild = flowDef(
     'agent-child',
-    [{ id: 'worker', type: 'agent', allowedTools: ['slack_post'], maxSteps: 3, timeoutMs: 1000, outputSchema: { type: 'object' } }],
+    [{ id: 'worker', type: 'agent', instructions: 'Post update.', allowedTools: ['slack_post'], maxSteps: 3, timeoutMs: 1000, outputSchema: { type: 'object' } }],
     [{ from: 'start', port: 'out', to: 'worker' }],
   );
   const agent = (await (await post({ definition: subflowParent('order-router', { type: 'subflow', definition: agentChild }), runIds: ['run_1'] })).json()) as any;

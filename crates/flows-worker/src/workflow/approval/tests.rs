@@ -1031,3 +1031,54 @@ fn unified_binding_alias_null_and_conflict_policy_matches_validators() {
         Some(MISMATCH)
     );
 }
+
+#[test]
+fn unpatched_v26_binding_contract_preserves_legacy_replay_while_strict_rejects_and_matches_ecma_ws()
+{
+    assert_eq!(
+        APPROVAL_BINDING_CONTRACT_V2_PATCH,
+        "flows-approval-binding-contract-v2"
+    );
+
+    // Unpatched historical replay (c1246369) accepted governedArgs: null, governedArgs: [], governedTool: ""
+    let mut null_inp = json!({});
+    let null_extra: Config = serde_json::from_value(json!({"governedArgs": null})).unwrap();
+    let legacy_null =
+        Binding::resolve_with_contract(&mut null_inp, &null_extra, &Value::Null, "org_01", false)
+            .unwrap();
+    assert_eq!(legacy_null.args.as_deref(), Some("null"));
+
+    let mut arr_inp = json!({});
+    let arr_extra: Config = serde_json::from_value(json!({"governedArgs": []})).unwrap();
+    let legacy_arr =
+        Binding::resolve_with_contract(&mut arr_inp, &arr_extra, &Value::Null, "org_01", false)
+            .unwrap();
+    assert_eq!(legacy_arr.args.as_deref(), Some("[]"));
+
+    let mut empty_tool_inp = json!({});
+    let empty_tool_extra: Config = serde_json::from_value(json!({"governedTool": ""})).unwrap();
+    let legacy_tool = Binding::resolve_with_contract(
+        &mut empty_tool_inp,
+        &empty_tool_extra,
+        &Value::Null,
+        "org_01",
+        false,
+    )
+    .unwrap();
+    assert_eq!(legacy_tool.tool.as_deref(), Some(""));
+
+    // Strict patched mode rejects BOM (\u{FEFF}) and accepts NEL (\u{0085}) matching ECMAScript trim()
+    let mut bom_inp = json!({});
+    let bom_extra: Config = serde_json::from_value(json!({"governedTool": "\u{FEFF}"})).unwrap();
+    assert_eq!(
+        Binding::resolve_with_contract(&mut bom_inp, &bom_extra, &Value::Null, "org_01", true)
+            .err(),
+        Some(MISMATCH)
+    );
+    let mut nel_inp = json!({});
+    let nel_extra: Config = serde_json::from_value(json!({"governedTool": "\u{0085}"})).unwrap();
+    let nel_ok =
+        Binding::resolve_with_contract(&mut nel_inp, &nel_extra, &Value::Null, "org_01", true)
+            .unwrap();
+    assert_eq!(nel_ok.tool.as_deref(), Some("\u{0085}"));
+}

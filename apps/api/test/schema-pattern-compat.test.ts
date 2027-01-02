@@ -234,7 +234,7 @@ test('new agent, mcp_tool, and human-input schemas reject unanchored patterns wi
           title: 'Bad agent',
           tenant: { connectProfileSlug: 'store-primary' },
           trigger: { id: 'start', type: 'manual' },
-          nodes: [{ id: 'ai', type: 'agent', allowedTools: ['read'], maxSteps: 2, timeoutMs: 1000, outputSchema: badSchema }],
+          nodes: [{ id: 'ai', type: 'agent', instructions: 'Run agent.', allowedTools: ['read'], maxSteps: 2, timeoutMs: 1000, outputSchema: badSchema }],
           edges: [{ from: 'start', port: 'out', to: 'ai' }],
         },
       }),
@@ -550,6 +550,7 @@ test('stored flows with legacy patterns remain usable as subflows, schedule targ
             {
               id: 'ai',
               type: 'agent',
+              instructions: 'Run agent.',
               allowedTools: ['read'],
               maxSteps: 2,
               timeoutMs: 1000,

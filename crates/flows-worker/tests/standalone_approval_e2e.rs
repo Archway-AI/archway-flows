@@ -1302,3 +1302,119 @@ async fn guide_governed_agent_and_agent_loop_workflows_execute_end_to_end() -> R
     cp_handle.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v27_patched_approval_binding_contract_rejects_null_array_and_empty_tool_before_propose()
+-> Result<()> {
+    let (_temporal, temporal_address) = Temporal::start().await?;
+    let run_tag = uuid::Uuid::new_v4().simple().to_string();
+    let connect = Connect::start(ORG).await;
+    let (control_plane_url, records, cp_handle) = start_control_plane().await?;
+    let resolver = ConnectEndpointResolver::single_tenant_dev(ConnectEndpoint {
+        url: connect.url.clone(),
+        bearer: connect::BEARER.into(),
+    })
+    .with_loopback_endpoints(true);
+
+    let services = WorkerServices {
+        standalone_approval_secret: Some(derive_standalone_approval_secret(INTERNAL)),
+        ..WorkerServices::default()
+    };
+    let worker = start_worker_and_bridge(WorkerConfig {
+        services,
+        temporal_address,
+        namespace: "default".into(),
+        task_queue: format!("v27-approval-strict-{run_tag}"),
+        bind: "127.0.0.1:0".parse()?,
+        bridge_secret: BRIDGE.into(),
+        control_plane_url,
+        internal_secret: INTERNAL.into(),
+        connect_url: connect.url.clone(),
+        connect_token: connect::BEARER.into(),
+        connect_resolver: Some(resolver),
+        ledger_url: String::new(),
+        ledger_token: String::new(),
+        poll_interval_sec: Some(1),
+        activity_timeout_sec: Some(30),
+    })
+    .await?;
+
+    let http = reqwest::Client::new();
+    for (slug_suffix, extra) in [
+        ("args-null", json!({"governedArgs": null})),
+        ("args-array", json!({"governedArgs": []})),
+        ("tool-empty", json!({"governedTool": ""})),
+    ] {
+        records.lock().unwrap().clear();
+        let slug = format!("v27-strict-{slug_suffix}");
+        let mut approval = json!({
+            "id": "approve_step",
+            "type": "approval",
+            "ledgerAction": "orders.review",
+            "target": "ord_1",
+            "expiresInSec": 3600
+        });
+        approval
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let definition = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": slug,
+            "title": "V27 strict approval contract",
+            "tenant": { "connectProfileSlug": PROFILE },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [
+                approval,
+                { "id": "done", "type": "noop", "output": { "ok": true } }
+            ],
+            "edges": [
+                { "from": "start", "port": "out", "to": "approve_step" },
+                { "from": "approve_step", "port": "approved", "to": "done" }
+            ]
+        });
+        let wf_id = format!("wf-{slug}-{run_tag}");
+        post_bridge(
+            &http,
+            worker.addr,
+            "/workflows/start",
+            &json!({
+                "workflowId": wf_id,
+                "orgId": ORG,
+                "flowSlug": slug,
+                "flowVersionId": "v1",
+                "runRecordId": format!("run-{slug}"),
+                "definition": definition,
+                "event": { "event_id": format!("evt-{slug}") }
+            }),
+        )
+        .await?;
+
+        let handle = worker.client.get_workflow_handle::<FlowRun>(wf_id);
+        let outcome = timeout(DEADLINE, handle.get_result(Default::default())).await?;
+        let err = outcome.expect_err("strict patched run must fail with WARRANT_BINDING_MISMATCH");
+        assert!(
+            format!("{err:?}").contains("WARRANT_BINDING_MISMATCH"),
+            "{slug_suffix}: expected WARRANT_BINDING_MISMATCH, got {err:?}"
+        );
+        let events = handle
+            .fetch_history(Default::default())
+            .into_events()
+            .await?;
+        let scheduled_propose = events.iter().any(|e| {
+            matches!(
+                &e.attributes,
+                Some(Attributes::ActivityTaskScheduledEventAttributes(attr))
+                    if attr.activity_type.as_ref().map(|t| t.name.as_str()) == Some("ledger.propose_action")
+            )
+        });
+        assert!(
+            !scheduled_propose,
+            "{slug_suffix}: strict patched run must reject BEFORE scheduling ledger.propose_action"
+        );
+    }
+
+    worker.shutdown().await?;
+    cp_handle.abort();
+    Ok(())
+}

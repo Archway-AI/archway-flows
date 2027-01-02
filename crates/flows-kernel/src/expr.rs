@@ -66,6 +66,10 @@ impl Expr {
         self.references.trigger || self.references.in_loop || !self.references.steps.is_empty()
     }
 
+    pub(crate) fn is_purely_static(&self) -> bool {
+        !self.root.has_any_path()
+    }
+
     pub(crate) fn is_statically_non_string(&self) -> bool {
         self.root.is_statically_non_string()
     }
@@ -829,6 +833,19 @@ enum Term {
     Coalesce(Vec<Term>),
     Unary(Unary, Box<Term>),
     Call(Builtin, Vec<Term>),
+}
+
+impl Term {
+    fn has_any_path(&self) -> bool {
+        match self {
+            Term::Literal(_) => false,
+            Term::Path(_) => true,
+            Term::Concat(args) | Term::Coalesce(args) | Term::Call(_, args) => {
+                args.iter().any(Term::has_any_path)
+            }
+            Term::Unary(_, inner) => inner.has_any_path(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

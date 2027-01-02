@@ -227,7 +227,7 @@ fn llm_config_is_optional_and_backwards_compatible() {
     accepted(&with_node(plain));
     accepted(&with_node(agent_loop(llm())));
     accepted(&with_node(
-        json!({"id":"a","type":"agent","allowedTools":["t"],"maxSteps":3,
+        json!({"id":"a","type":"agent","instructions":"Run agent.","allowedTools":["t"],"maxSteps":3,
         "timeoutMs":1000,"outputSchema":{"type":"object"},"llm":{
         "provider":"gateway","model":"vendor/model:1","credentialRef":"connect:shop_a/gateway_key",
         "endpointUrl":"https://gateway.example.com/v1","systemPrompt":"Be brief.",
@@ -341,7 +341,7 @@ fn gateway(patch: Value) -> Value {
         .unwrap()
         .extend(patch.as_object().unwrap().clone());
     with_node(
-        json!({"id":"a","type":"agent","allowedTools":["t"],"maxSteps":3,
+        json!({"id":"a","type":"agent","instructions":"Run agent.","allowedTools":["t"],"maxSteps":3,
         "timeoutMs":1000,"outputSchema":{"type":"object"},"llm":config}),
     )
 }
@@ -962,6 +962,7 @@ fn legacy_patterns_option_preserves_stored_flows_and_strict_names_field_and_anch
     let agent_flow = with_node(json!({
         "id": "a",
         "type": "agent",
+        "instructions": "Run agent.",
         "allowedTools": ["t"],
         "maxSteps": 3,
         "timeoutMs": 1000,
@@ -1032,6 +1033,7 @@ fn agent_loop_llm_max_tokens_enforces_runtime_bounds() {
     accepted(&with_node(json!({
         "id": "a",
         "type": "agent",
+        "instructions": "Run agent.",
         "allowedTools": ["t"],
         "maxSteps": 2,
         "timeoutMs": 1000,

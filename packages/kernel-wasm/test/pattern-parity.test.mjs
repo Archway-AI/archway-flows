@@ -782,3 +782,245 @@ test("V26-P1-01 / V26-P1-02 / V26-P2-02 cross-runtime TS vs WASM parity for plai
     assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
   }
 });
+
+
+test("V27-P2-02 cross-runtime ECMAScript regex quantifier & assertion parity (form-schema + static tool args)", async () => {
+  const { validateFlowDefinition } = await loadTsConfigValidator();
+
+  const cases = [
+    ["stacked brace quantifiers ^a{1}{2}$", "^a{1}{2}$", false, "a"],
+    ["quantifier after optional ^a?{2}$", "^a?{2}$", false, "a"],
+    ["quantifier after lazy ^a??+$", "^a??+$", false, "a"],
+    ["quantified end anchor ^a$?", "^a$?", false, "a"],
+    ["quantified word boundary ^\\b?$", "^\\b?$", false, ""],
+    ["quantified non-word boundary ^\\B+$", "^\\B+$", false, ""],
+    ["quantified start anchor ^*$", "^*$", false, ""],
+    ["double lazy ^a{1,2}??$", "^a{1,2}??$", false, "a"],
+    ["valid lazy brace ^a{1,2}?$", "^a{1,2}?$", true, "a"],
+    ["valid lazy plus ^a+?$", "^a+?$", true, "aa"],
+    ["valid lazy star ^a*?$", "^a*?$", true, ""],
+    ["valid lazy optional ^a??$", "^a??$", true, "a"],
+  ];
+
+  for (const [label, pattern, expectedOk, sampleValue] of cases) {
+    // 1. Form schema validation
+    const formFlow = {
+      schema: "archway.flows.definition.v1",
+      slug: "v27-p2-02-form-parity",
+      title: "V27 P2-02 Form Parity",
+      tenant: { connectProfileSlug: "store-primary" },
+      trigger: {
+        id: "start",
+        type: "form",
+        inputSchema: {
+          type: "object",
+          properties: { code: { type: "string", pattern } },
+          required: ["code"],
+          additionalProperties: false,
+        },
+      },
+      nodes: [{ id: "done", type: "noop" }],
+      edges: [{ from: "start", port: "out", to: "done" }],
+    };
+    const tsForm = validateFlowDefinition(formFlow, { strict: true });
+    const wasmForm = kernel.validateFlow(formFlow);
+    assert.equal(tsForm.ok, expectedOk, `[TS form] ${label}: ${JSON.stringify(tsForm.findings)}`);
+    assert.equal(wasmForm.valid, expectedOk, `[WASM form] ${label}: ${JSON.stringify(wasmForm.errors)}`);
+    assert.equal(wasmForm.valid, tsForm.ok, `form TS/WASM divergence on ${label}`);
+
+    // 2. Static connect_tool argument validation
+    const desc = {
+      name: "v27_regex_tool",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["code"],
+        properties: { code: { type: "string", pattern } },
+      },
+    };
+    const hash = kernel.toolDigest(desc);
+    const toolFlow = {
+      schema: "archway.flows.definition.v1",
+      slug: "v27-p2-02-tool-parity",
+      title: "V27 P2-02 Tool Parity",
+      tenant: { connectProfileSlug: "store-primary" },
+      trigger: { id: "start", type: "manual" },
+      nodes: [
+        {
+          id: "q",
+          type: "query",
+          tool: "v27_regex_tool",
+          schemaHash: hash,
+          sideEffects: "none",
+          args: { code: sampleValue },
+        },
+      ],
+      edges: [{ from: "start", port: "out", to: "q" }],
+    };
+    const tsTool = validateFlowDefinition(toolFlow, {
+      strict: true,
+      toolSchemas: new Map([["v27_regex_tool", { name: "v27_regex_tool", schemaHash: hash, inputSchema: desc.inputSchema, readOnly: true }]]),
+    });
+    const wasmTool = kernel.validateFlowWithSchemas(toolFlow, { v27_regex_tool: desc }, { strictTools: true });
+    assert.equal(tsTool.ok, expectedOk, `[TS tool] ${label}: ${JSON.stringify(tsTool.findings)}`);
+    assert.equal(wasmTool.valid, expectedOk, `[WASM tool] ${label}: ${JSON.stringify(wasmTool.errors)}`);
+    assert.equal(wasmTool.valid, tsTool.ok, `tool TS/WASM divergence on ${label}`);
+  }
+});
+
+test("V27-P1-02 / V27-P1-03 / V27-P1-04 / V27-P2-03 cross-runtime TS vs WASM parity", async () => {
+  const { validateFlowDefinition } = await loadTsConfigValidator();
+  const pinA = `sha256:${"a".repeat(64)}`;
+  const pinB = `sha256:${"b".repeat(64)}`;
+
+  const plainFlow = approval => ({
+    schema: "archway.flows.definition.v1",
+    slug: "v27-plain-approval-parity",
+    title: "V27 Plain Approval Parity",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes: [approval],
+    edges: [{ from: "start", port: "out", to: "a" }],
+  });
+
+  for (const [label, approval, expectedOk] of [
+    ["input static $expr 1", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", input: { $expr: "1" } }, false],
+    ["input static $expr null", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", input: { $expr: "null" } }, false],
+    ["input static $expr array", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", input: { $expr: "split('a,b', ',')" } }, false],
+    ["governedArgs static $expr null", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", governedArgs: { $expr: "null" } }, false],
+    ["governedArgs static $expr int", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", governedArgs: { $expr: "1" } }, false],
+    ["target static $expr blank", { id: "a", type: "approval", ledgerAction: "orders.review", target: { $expr: "'  '" } }, false],
+    ["governedTool static $expr BOM", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", governedTool: { $expr: "'\uFEFF'" } }, false],
+    ["governedSchemaHash static $expr invalid", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", governedSchemaHash: { $expr: "'bad'" } }, false],
+    ["ledgerAction U+0085 NEL accepted", { id: "a", type: "approval", ledgerAction: "\u0085", target: "\u0085" }, true],
+    ["ledgerAction U+FEFF BOM rejected", { id: "a", type: "approval", ledgerAction: "\uFEFF", target: "order" }, false],
+    ["risk integer 12 rejected", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", risk: 12 }, false],
+    ["risk null rejected", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", risk: null }, false],
+    ["risk string high accepted", { id: "a", type: "approval", ledgerAction: "orders.review", target: "order", risk: "high" }, true],
+    ["dynamic $expr on approval fields accepted", { id: "a", type: "approval", ledgerAction: "orders.review", target: { $expr: "trigger.id" }, input: { $expr: "trigger.body" }, governedArgs: { $expr: "trigger.args" }, governedTool: { $expr: "trigger.tool" }, governedSchemaHash: { $expr: "trigger.hash" } }, true],
+  ]) {
+    const flow = plainFlow(approval);
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+
+  // V27-P1-03 & V27-P1-04 governed agent + bounds parity
+  const baseAgent = {
+    id: "triage",
+    type: "agent",
+    instructions: "Capture approved payment.",
+    allowedTools: ["shopify_get_order", "shopify_capture_payment"],
+    schemaHashes: { shopify_get_order: pinB, shopify_capture_payment: pinA },
+    allowGovernedWrites: true,
+    warrantRef: { $expr: "steps.approve.output.warrant" },
+    sideEffects: "non_idempotent",
+    idempotencyKey: { $expr: "trigger.id" },
+    maxSteps: 4,
+    timeoutMs: 30000,
+    outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, additionalProperties: false },
+  };
+  const agentFlow = (agent, edges) => ({
+    schema: "archway.flows.definition.v1",
+    slug: "v27-agent-parity",
+    title: "V27 Agent Parity",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes: [
+      {
+        id: "approve",
+        type: "approval",
+        ledgerAction: "shopify.order.capture_payment",
+        target: "ord_1",
+        governedTool: "shopify_capture_payment",
+        governedSchemaHash: pinA,
+        governedArgs: { order_id: "ord_1" },
+      },
+      agent,
+    ],
+    edges,
+  });
+  const okEdges = [
+    { from: "start", port: "out", to: "approve" },
+    { from: "approve", port: "approved", to: "triage" },
+  ];
+  const { schemaHashes: _noHashes, ...agentWithoutHashes } = baseAgent;
+  const { instructions: _noInstr, ...agentWithoutInstr } = baseAgent;
+
+  for (const [label, agent, edges, expectedOk] of [
+    ["valid governed agent", baseAgent, okEdges, true],
+    ["missing governed write schemaHash pin", { ...baseAgent, schemaHashes: { shopify_get_order: pinB } }, okEdges, false],
+    ["deleted schemaHashes object", agentWithoutHashes, okEdges, false],
+    ["rejected port edge to governed agent", baseAgent, [{ from: "start", port: "out", to: "approve" }, { from: "approve", port: "rejected", to: "triage" }], false],
+    ["expired port edge to governed agent", baseAgent, [{ from: "start", port: "out", to: "approve" }, { from: "approve", port: "expired", to: "triage" }], false],
+    ["bypass edge to governed agent", baseAgent, [...okEdges, { from: "start", port: "out", to: "triage" }], false],
+    ["maxSteps 26", { ...baseAgent, maxSteps: 26 }, okEdges, false],
+    ["timeoutMs 50", { ...baseAgent, timeoutMs: 50 }, okEdges, false],
+    ["missing instructions", agentWithoutInstr, okEdges, false],
+    ["allowGovernedWrites string", { ...baseAgent, allowGovernedWrites: "true" }, okEdges, false],
+    ["malformed read tool schemaHash", { ...baseAgent, schemaHashes: { shopify_get_order: "bad", shopify_capture_payment: pinA } }, okEdges, false],
+  ]) {
+    const flow = agentFlow(agent, edges);
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+
+  // V27-P1-03 warranted agent_loop approved-port dominance parity
+  const makeLoopFlow = edges => ({
+    schema: "archway.flows.definition.v1",
+    slug: "v27-loop-dominance-parity",
+    title: "V27 Loop Dominance Parity",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes: [
+      {
+        id: "approve",
+        type: "approval",
+        ledgerAction: "shopify.order.capture_payment",
+        target: "ord_1",
+        governedTool: "shopify_capture_payment",
+        governedSchemaHash: pinA,
+        governedArgs: { order_id: "ord_1" },
+      },
+      {
+        id: "triage",
+        type: "agent_loop",
+        instructions: "Capture approved payment.",
+        allowedTools: ["shopify_get_order", "shopify_capture_payment"],
+        mutationPolicy: "warrant_required",
+        sideEffects: "non_idempotent",
+        idempotencyKey: { $expr: "trigger.id" },
+        warrants: {
+          shopify_capture_payment: {
+            warrantRef: { $expr: "steps.approve.output.warrant" },
+            schemaHash: pinA,
+          },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, additionalProperties: false },
+      },
+    ],
+    edges,
+  });
+  for (const [label, edges, expectedOk] of [
+    ["approved port dominates agent_loop", okEdges, true],
+    ["rejected port to agent_loop", [{ from: "start", port: "out", to: "approve" }, { from: "approve", port: "rejected", to: "triage" }], false],
+    ["expired port to agent_loop", [{ from: "start", port: "out", to: "approve" }, { from: "approve", port: "expired", to: "triage" }], false],
+    ["bypass edge to agent_loop", [...okEdges, { from: "start", port: "out", to: "triage" }], false],
+  ]) {
+    const flow = makeLoopFlow(edges);
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+});

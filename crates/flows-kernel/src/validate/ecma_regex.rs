@@ -10,6 +10,27 @@ use std::collections::BTreeSet;
 const JS_WHITESPACE_CLASS: &str = r"[\t\n\x0B\x0C\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
 const JS_NON_WHITESPACE_CLASS: &str = r"[^\t\n\x0B\x0C\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
 
+/// Exact ECMAScript `String.prototype.trim()` whitespace predicate (25 code points:
+/// includes U+FEFF BOM, excludes U+0085 NEL).
+pub fn is_ecma_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+/// Trims leading and trailing ECMAScript WhiteSpace | LineTerminator code points.
+pub fn trim_ecma_whitespace(s: &str) -> &str {
+    s.trim_matches(is_ecma_whitespace)
+}
+
 fn is_ecma_general_category(name: &str) -> bool {
     matches!(
         name,
@@ -674,49 +695,65 @@ fn is_syntax_char(c: char) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeKind {
+    SingleChar,
+    ClassEscape,
+    Assertion,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternTokenState {
+    None,
+    QuantifiableAtom,
+    Assertion,
+    QuantifiedAtom,
+    LazyQuantifiedAtom,
+}
+
 fn push_ecma_escape(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     in_class: bool,
     out: &mut String,
-) -> Result<bool, ()> {
+) -> Result<EscapeKind, ()> {
     let Some(next) = chars.next() else {
         return Err(());
     };
     match next {
         'd' => {
             out.push_str("[0-9]");
-            Ok(true)
+            Ok(EscapeKind::ClassEscape)
         }
         'D' => {
             out.push_str("[^0-9]");
-            Ok(true)
+            Ok(EscapeKind::ClassEscape)
         }
         'w' => {
             out.push_str("[A-Za-z0-9_]");
-            Ok(true)
+            Ok(EscapeKind::ClassEscape)
         }
         'W' => {
             out.push_str("[^A-Za-z0-9_]");
-            Ok(true)
+            Ok(EscapeKind::ClassEscape)
         }
         's' => {
             out.push_str(JS_WHITESPACE_CLASS);
-            Ok(true)
+            Ok(EscapeKind::ClassEscape)
         }
         'S' => {
             out.push_str(JS_NON_WHITESPACE_CLASS);
-            Ok(true)
+            Ok(EscapeKind::ClassEscape)
         }
         'p' | 'P' => {
             push_ecma_unicode_property(next, chars, out)?;
-            Ok(true)
+            Ok(EscapeKind::ClassEscape)
         }
         '0' => {
             if chars.peek().is_some_and(char::is_ascii_digit) {
                 return Err(());
             }
             out.push_str(r"\x00");
-            Ok(false)
+            Ok(EscapeKind::SingleChar)
         }
         'c' => {
             let Some(ctrl) = chars.next() else {
@@ -727,45 +764,46 @@ fn push_ecma_escape(
             }
             let byte = (ctrl as u8) & 0x1F;
             out.push_str(&format!("\\x{byte:02X}"));
-            Ok(false)
+            Ok(EscapeKind::SingleChar)
         }
         'x' => {
             let byte = parse_fixed_hex(chars, 2)?;
             out.push_str(&format!("\\x{byte:02X}"));
-            Ok(false)
+            Ok(EscapeKind::SingleChar)
         }
         'u' => {
             push_unicode_escape(chars, out)?;
-            Ok(false)
+            Ok(EscapeKind::SingleChar)
         }
         'f' | 'n' | 'r' | 't' | 'v' => {
             out.push('\\');
             out.push(next);
-            Ok(false)
+            Ok(EscapeKind::SingleChar)
         }
         'b' => {
             if in_class {
                 out.push_str(r"\x08");
+                Ok(EscapeKind::SingleChar)
             } else {
                 out.push_str(r"(?-u:\b)");
+                Ok(EscapeKind::Assertion)
             }
-            Ok(false)
         }
         'B' => {
             if in_class {
                 return Err(());
             }
             out.push_str(r"(?-u:\B)");
-            Ok(false)
+            Ok(EscapeKind::Assertion)
         }
         '-' if in_class => {
             out.push_str(r"\-");
-            Ok(false)
+            Ok(EscapeKind::SingleChar)
         }
         c if is_syntax_char(c) => {
             out.push('\\');
             out.push(c);
-            Ok(false)
+            Ok(EscapeKind::SingleChar)
         }
         _ => Err(()),
     }
@@ -793,12 +831,15 @@ pub(super) fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> 
     let mut class_has_atom = false;
     let mut range_state = ClassRangeState::Start;
     let mut seen_group_names: BTreeSet<String> = BTreeSet::new();
+    let mut token_state = PatternTokenState::None;
+    let mut paren_depth: usize = 0;
 
     while let Some(c) = chars.next() {
         if in_class {
             if c == '\\' {
                 let mut esc_buf = String::new();
-                let is_class_esc = push_ecma_escape(&mut chars, true, &mut esc_buf)?;
+                let esc_kind = push_ecma_escape(&mut chars, true, &mut esc_buf)?;
+                let is_class_esc = esc_kind == EscapeKind::ClassEscape;
                 if range_state == ClassRangeState::RangeHyphen {
                     if is_class_esc {
                         return Err(());
@@ -826,6 +867,7 @@ pub(super) fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> 
                 class_has_atom = false;
                 range_state = ClassRangeState::Start;
                 out.push(']');
+                token_state = PatternTokenState::QuantifiableAtom;
                 continue;
             }
             if c == '^' && class_start && !saw_caret {
@@ -883,7 +925,12 @@ pub(super) fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> 
 
         match c {
             '\\' => {
-                push_ecma_escape(&mut chars, false, &mut out)?;
+                let kind = push_ecma_escape(&mut chars, false, &mut out)?;
+                token_state = if kind == EscapeKind::Assertion {
+                    PatternTokenState::Assertion
+                } else {
+                    PatternTokenState::QuantifiableAtom
+                };
             }
             '[' => {
                 in_class = true;
@@ -894,7 +941,38 @@ pub(super) fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> 
                 out.push('[');
             }
             ']' | '}' => return Err(()),
+            '^' | '$' => {
+                out.push(c);
+                token_state = PatternTokenState::Assertion;
+            }
+            '|' => {
+                out.push('|');
+                token_state = PatternTokenState::None;
+            }
+            '*' | '+' => {
+                if token_state != PatternTokenState::QuantifiableAtom {
+                    return Err(());
+                }
+                out.push(c);
+                token_state = PatternTokenState::QuantifiedAtom;
+            }
+            '?' => match token_state {
+                PatternTokenState::QuantifiableAtom => {
+                    out.push('?');
+                    token_state = PatternTokenState::QuantifiedAtom;
+                }
+                PatternTokenState::QuantifiedAtom => {
+                    out.push('?');
+                    token_state = PatternTokenState::LazyQuantifiedAtom;
+                }
+                PatternTokenState::None
+                | PatternTokenState::Assertion
+                | PatternTokenState::LazyQuantifiedAtom => return Err(()),
+            },
             '{' => {
+                if token_state != PatternTokenState::QuantifiableAtom {
+                    return Err(());
+                }
                 let mut inner = String::new();
                 let mut closed = false;
                 for ch in chars.by_ref() {
@@ -921,9 +999,14 @@ pub(super) fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> 
                 out.push('{');
                 out.push_str(&inner);
                 out.push('}');
+                token_state = PatternTokenState::QuantifiedAtom;
             }
-            '.' => out.push_str(r"[^\n\r\u{2028}\u{2029}]"),
+            '.' => {
+                out.push_str(r"[^\n\r\u{2028}\u{2029}]");
+                token_state = PatternTokenState::QuantifiableAtom;
+            }
             '(' => {
+                paren_depth += 1;
                 out.push('(');
                 if chars.peek() == Some(&'?') {
                     chars.next();
@@ -957,11 +1040,23 @@ pub(super) fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> 
                         _ => return Err(()),
                     }
                 }
+                token_state = PatternTokenState::None;
             }
-            _ => out.push(c),
+            ')' => {
+                if paren_depth == 0 {
+                    return Err(());
+                }
+                paren_depth -= 1;
+                out.push(')');
+                token_state = PatternTokenState::QuantifiableAtom;
+            }
+            _ => {
+                out.push(c);
+                token_state = PatternTokenState::QuantifiableAtom;
+            }
         }
     }
-    if in_class {
+    if in_class || paren_depth != 0 {
         return Err(());
     }
     Ok(out)

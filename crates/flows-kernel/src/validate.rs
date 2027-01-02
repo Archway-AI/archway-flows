@@ -3,6 +3,8 @@ mod graph;
 pub mod secrets;
 mod wave4;
 
+pub use ecma_regex::{is_ecma_whitespace, trim_ecma_whitespace};
+
 use crate::{canonical, expr, filter, ir::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -274,12 +276,13 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
         .and_then(Value::as_str)
         .unwrap_or("");
     let mut pending = vec![(
+        raw["trigger"]["id"].as_str(),
         nodes,
         String::from("nodes"),
         raw.get("edges").filter(|edges| !edges.is_null()),
     )];
     let mut count = 0;
-    while let Some((group, path, edges)) = pending.pop() {
+    while let Some((entry, group, path, edges)) = pending.pop() {
         let approvals = approval_nodes(group);
         let scopes = item_loop_scopes(group, edges);
         count += group.len();
@@ -350,19 +353,28 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                 }
                 Some("code") => check_code(node, &base, id, options, report),
                 Some("approval") => check_approval(node, &base, id, options, report),
-                Some("agent") => check_governed_agent(
-                    node,
-                    &base,
-                    id,
-                    &approvals_in_scope(&approvals, &scopes, id),
-                    options,
-                    report,
-                ),
+                Some("agent") => {
+                    check_agent_bounds(node, &base, id, options, report);
+                    check_governed_agent(
+                        node,
+                        &base,
+                        id,
+                        &approvals_in_scope(&approvals, &scopes, id),
+                        entry,
+                        group,
+                        edges,
+                        options,
+                        report,
+                    );
+                }
                 Some("agent_loop") => check_agent_loop(
                     node,
                     &base,
                     id,
                     &approvals_in_scope(&approvals, &scopes, id),
+                    entry,
+                    group,
+                    edges,
                     options,
                     report,
                 ),
@@ -380,20 +392,39 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                 }
                 Some("for_each") => {
                     if let Some(body) = node.get("body") {
-                        let (children, body_edges, body_path) = if body.is_array() {
-                            (array(body), None, format!("{base}.body"))
+                        let (body_entry, children, body_edges, body_path) = if body.is_array() {
+                            let children = array(body);
+                            let body_entry = children
+                                .first()
+                                .and_then(|child| child.get("id"))
+                                .and_then(Value::as_str);
+                            (body_entry, children, None, format!("{base}.body"))
                         } else {
                             check_edges(&body["edges"], &format!("{base}.body.edges"), report);
+                            let children = array(&body["nodes"]);
+                            let body_entry =
+                                body.get("entry").and_then(Value::as_str).or_else(|| {
+                                    children
+                                        .first()
+                                        .and_then(|child| child.get("id"))
+                                        .and_then(Value::as_str)
+                                });
                             (
-                                array(&body["nodes"]),
+                                body_entry,
+                                children,
                                 body.get("edges").filter(|edges| !edges.is_null()),
                                 format!("{base}.body.nodes"),
                             )
                         };
-                        let governs_agent_loop = children.iter().any(|child| {
-                            child.get("type").and_then(Value::as_str) == Some("agent_loop")
+                        let governs_agent = children.iter().any(|child| {
+                            matches!(
+                                child.get("type").and_then(Value::as_str),
+                                Some("agent_loop")
+                            ) || (child.get("type").and_then(Value::as_str) == Some("agent")
+                                && child.get("allowGovernedWrites").and_then(Value::as_bool)
+                                    == Some(true))
                         });
-                        if body_edges.is_none() && governs_agent_loop {
+                        if body_edges.is_none() && governs_agent {
                             for (j, child) in children.iter().enumerate() {
                                 if child.get("type").and_then(Value::as_str) == Some("approval") {
                                     report.error(
@@ -405,7 +436,7 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                                 }
                             }
                         }
-                        pending.push((children, body_path, body_edges));
+                        pending.push((body_entry, children, body_path, body_edges));
                     }
                 }
                 _ => {}
@@ -663,19 +694,69 @@ fn approvals_in_scope<'a>(
 }
 
 const APPROVAL_EXPIRY_RANGE: std::ops::RangeInclusive<i64> = 1..=604_800;
+const AGENT_MAX_TOOLS: usize = 64;
+const AGENT_STEPS: std::ops::RangeInclusive<i64> = 1..=25;
+const AGENT_TIMEOUT_MS: std::ops::RangeInclusive<i64> = 100..=300_000;
 
-fn valid_approval_expr(value: &Value) -> bool {
-    is_expression(value)
-        && value["$expr"]
-            .as_str()
-            .is_some_and(|source| expr::parse_expr(source).is_ok())
+enum StaticApprovalExpr {
+    Invalid,
+    Dynamic,
+    Static(Value),
+}
+
+fn inspect_approval_expr(value: &Value) -> StaticApprovalExpr {
+    if !is_expression(value) {
+        return StaticApprovalExpr::Invalid;
+    }
+    let Some(source) = value["$expr"].as_str() else {
+        return StaticApprovalExpr::Invalid;
+    };
+    let Ok(parsed) = expr::parse_expr(source) else {
+        return StaticApprovalExpr::Invalid;
+    };
+    if !parsed.is_purely_static() {
+        return StaticApprovalExpr::Dynamic;
+    }
+    match expr::eval_expr(&parsed, &serde_json::json!({})) {
+        Ok(evaluated) => StaticApprovalExpr::Static(evaluated),
+        Err(_) => StaticApprovalExpr::Invalid,
+    }
+}
+
+fn static_approval_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        _ => match inspect_approval_expr(value) {
+            StaticApprovalExpr::Static(Value::String(s)) => Some(s),
+            _ => None,
+        },
+    }
+}
+
+fn valid_non_empty_string_or_expr(value: &Value) -> bool {
+    match value {
+        Value::String(s) => !trim_ecma_whitespace(s).is_empty(),
+        _ => match inspect_approval_expr(value) {
+            StaticApprovalExpr::Dynamic => true,
+            StaticApprovalExpr::Static(Value::String(s)) => !trim_ecma_whitespace(&s).is_empty(),
+            _ => false,
+        },
+    }
+}
+
+fn valid_schema_hash_or_expr(value: &Value) -> bool {
+    match value {
+        Value::String(s) => valid_schema_hash(s),
+        _ => match inspect_approval_expr(value) {
+            StaticApprovalExpr::Dynamic => true,
+            StaticApprovalExpr::Static(Value::String(s)) => valid_schema_hash(&s),
+            _ => false,
+        },
+    }
 }
 
 fn valid_approval_target(value: &Value) -> bool {
-    match value {
-        Value::String(s) => !s.trim().is_empty(),
-        _ => valid_approval_expr(value),
-    }
+    valid_non_empty_string_or_expr(value)
 }
 
 fn valid_approval_expiry(value: &Value) -> bool {
@@ -683,9 +764,20 @@ fn valid_approval_expiry(value: &Value) -> bool {
 }
 
 fn valid_approval_input_object(value: &Value) -> bool {
-    value
-        .as_object()
-        .is_some_and(|map| !map.contains_key("$secretRef"))
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    if map.contains_key("$secretRef") {
+        return false;
+    }
+    if map.contains_key("$expr") {
+        return match inspect_approval_expr(value) {
+            StaticApprovalExpr::Dynamic => true,
+            StaticApprovalExpr::Static(evaluated) => evaluated.is_object(),
+            StaticApprovalExpr::Invalid => false,
+        };
+    }
+    true
 }
 
 fn approval_input_alias_object(approval: &Value) -> Option<&serde_json::Map<String, Value>> {
@@ -695,10 +787,77 @@ fn approval_input_alias_object(approval: &Value) -> Option<&serde_json::Map<Stri
         .filter(|map| !map.contains_key("$secretRef") && !map.contains_key("$expr"))
 }
 
+fn valid_agent_tool_name(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+fn is_dominated_by_approved_port(
+    entry: Option<&str>,
+    group: &[Value],
+    edges: Option<&Value>,
+    approval_id: &str,
+    target_id: &str,
+) -> bool {
+    let Some(entry_id) = entry else {
+        return false;
+    };
+    if approval_id == target_id {
+        return false;
+    }
+    let mut edge_list: Vec<(&str, &str, &str)> = Vec::new();
+    if let Some(raw_edges) = edges {
+        for edge in array(raw_edges) {
+            if let (Some(from), Some(port), Some(to)) = (
+                edge.get("from").and_then(Value::as_str),
+                edge.get("port").and_then(Value::as_str),
+                edge.get("to").and_then(Value::as_str),
+            ) {
+                edge_list.push((from, port, to));
+            }
+        }
+    } else {
+        let ids: Vec<&str> = group
+            .iter()
+            .filter_map(|n| n.get("id").and_then(Value::as_str))
+            .collect();
+        for pair in ids.windows(2) {
+            edge_list.push((pair[0], "out", pair[1]));
+        }
+    }
+    let reachable_from = |skip_approved_of: Option<&str>| -> BTreeSet<&str> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![entry_id];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for &(from, port, to) in &edge_list {
+                if from != cur {
+                    continue;
+                }
+                if skip_approved_of == Some(from) && port == "approved" {
+                    continue;
+                }
+                stack.push(to);
+            }
+        }
+        seen
+    };
+    let full = reachable_from(None);
+    if !full.contains(approval_id) || !full.contains(target_id) {
+        return false;
+    }
+    let without_approved = reachable_from(Some(approval_id));
+    !without_approved.contains(target_id)
+}
+
 #[derive(Clone, Copy)]
 enum ApprovalBindingKind {
-    StringOrExpr,
-    ObjectOrExpr,
+    String,
+    SchemaHash,
+    Object,
 }
 
 enum ApprovalBindingField<'a> {
@@ -710,7 +869,7 @@ enum ApprovalBindingField<'a> {
 /// Unified approval field alias, null, and conflict policy matching `packages/config`
 /// and `crates/flows-worker/src/workflow/approval.rs` (`Binding::resolve`):
 /// 1. Explicit `null` at top-level or in any `input` alias is ALWAYS rejected (never falls back).
-/// 2. Wrong value kind / empty string / invalid `$expr` is ALWAYS rejected.
+/// 2. Wrong value kind / empty string / invalid or statically-mistyped `$expr` is ALWAYS rejected.
 /// 3. Multiple present sources (top-level + `input` canonical/legacy aliases) must be structurally
 ///    equal under canonical JSON; any mismatch is rejected as a conflicting alias.
 /// 4. If one (or multiple structurally equal) valid value(s) is present, resolves it.
@@ -744,20 +903,18 @@ fn resolve_approval_binding_field<'a>(
             return ApprovalBindingField::Invalid;
         }
         match kind {
-            ApprovalBindingKind::StringOrExpr => {
-                let ok = candidate.as_str().is_some_and(|s| !s.trim().is_empty())
-                    || valid_approval_expr(candidate);
-                if !ok {
+            ApprovalBindingKind::String => {
+                if !valid_non_empty_string_or_expr(candidate) {
                     return ApprovalBindingField::Invalid;
                 }
             }
-            ApprovalBindingKind::ObjectOrExpr => {
-                let Some(map) = candidate.as_object() else {
+            ApprovalBindingKind::SchemaHash => {
+                if !valid_schema_hash_or_expr(candidate) {
                     return ApprovalBindingField::Invalid;
-                };
-                if map.contains_key("$secretRef")
-                    || (map.contains_key("$expr") && !valid_approval_expr(candidate))
-                {
+                }
+            }
+            ApprovalBindingKind::Object => {
+                if !valid_approval_input_object(candidate) {
                     return ApprovalBindingField::Invalid;
                 }
             }
@@ -795,7 +952,7 @@ fn approval_has_governed_args(approval: &Value) -> bool {
         approval,
         "governedArgs",
         &["_governed_args"],
-        ApprovalBindingKind::ObjectOrExpr,
+        ApprovalBindingKind::Object,
     ) else {
         return false;
     };
@@ -826,9 +983,22 @@ fn check_approval(
     }
     let input_obj = approval_input_alias_object(node);
 
+    if let Some(risk) = node.get("risk")
+        && !risk.is_string()
+    {
+        report.error(
+            "INVALID_APPROVAL",
+            &format!("{base}.risk"),
+            id,
+            "Approval risk must be a string when provided.",
+        );
+    }
+
     // Top-level ledgerAction is unconditionally required by approval.rs:decide.
     let valid_ledger_action = match node.get("ledgerAction") {
-        Some(Value::String(action)) if !action.trim().is_empty() => Some(action.as_str()),
+        Some(Value::String(action)) if !trim_ecma_whitespace(action).is_empty() => {
+            Some(action.as_str())
+        }
         Some(_) => {
             report.error(
                 "INVALID_APPROVAL",
@@ -849,7 +1019,9 @@ fn check_approval(
         }
     };
     if let Some(input_action) = input_obj.and_then(|m| m.get("ledgerAction")) {
-        let valid_input = input_action.as_str().is_some_and(|s| !s.trim().is_empty())
+        let valid_input = input_action
+            .as_str()
+            .is_some_and(|s| !trim_ecma_whitespace(s).is_empty())
             && valid_ledger_action.is_none_or(|top| input_action.as_str() == Some(top));
         if !valid_input {
             report.error(
@@ -947,7 +1119,7 @@ fn check_approval(
             node,
             "governedTool",
             &["tool", "_governed_tool"],
-            ApprovalBindingKind::StringOrExpr,
+            ApprovalBindingKind::String,
         ),
         ApprovalBindingField::Invalid
     ) {
@@ -963,7 +1135,7 @@ fn check_approval(
             node,
             "governedSchemaHash",
             &["schemaHash", "_governed_schema_hash"],
-            ApprovalBindingKind::StringOrExpr,
+            ApprovalBindingKind::SchemaHash,
         ),
         ApprovalBindingField::Invalid
     ) {
@@ -979,7 +1151,7 @@ fn check_approval(
             node,
             "governedArgs",
             &["_governed_args"],
-            ApprovalBindingKind::ObjectOrExpr,
+            ApprovalBindingKind::Object,
         ),
         ApprovalBindingField::Invalid
     ) {
@@ -992,11 +1164,135 @@ fn check_approval(
     }
 }
 
+fn check_agent_bounds(
+    node: &Value,
+    base: &str,
+    id: Option<&str>,
+    options: ValidateOptions,
+    report: &mut ValidationReport,
+) {
+    if options.allow_legacy_approvals {
+        return;
+    }
+    let allowed_tools: Option<BTreeSet<&str>> = node
+        .get("allowedTools")
+        .and_then(Value::as_array)
+        .and_then(|names| {
+            let unique: BTreeSet<&str> = names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| valid_agent_tool_name(name))
+                .collect();
+            ((1..=AGENT_MAX_TOOLS).contains(&names.len()) && unique.len() == names.len())
+                .then_some(unique)
+        });
+    if allowed_tools.is_none() {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.allowedTools"),
+            id,
+            "Agent allowedTools must contain 1 to 64 unique valid tool names.",
+        );
+    }
+    if !node
+        .get("maxSteps")
+        .and_then(safe_integer_value)
+        .is_some_and(|steps| AGENT_STEPS.contains(&steps))
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.maxSteps"),
+            id,
+            "Agent maxSteps must be an integer from 1 to 25.",
+        );
+    }
+    let timeout_fields = [
+        node.get("timeoutMs"),
+        node.get("timeoutSec"),
+        node.get("timeout"),
+    ];
+    let all_timeouts_well_typed = timeout_fields
+        .iter()
+        .all(|field| field.is_none_or(|value| safe_integer_value(value).is_some_and(|n| n >= 0)));
+    let normalized_timeout_ms = timeout_fields[0].and_then(safe_integer_value).or_else(|| {
+        timeout_fields[1]
+            .or(timeout_fields[2])
+            .and_then(safe_integer_value)
+            .and_then(|sec| sec.checked_mul(1000))
+    });
+    if !all_timeouts_well_typed
+        || !normalized_timeout_ms.is_some_and(|ms| AGENT_TIMEOUT_MS.contains(&ms))
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.timeoutMs"),
+            id,
+            "Agent timeout must normalize to an integer from 100 to 300000 milliseconds.",
+        );
+    }
+    if !node
+        .get("instructions")
+        .is_some_and(valid_non_empty_string_or_expr)
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.instructions"),
+            id,
+            "Agent requires non-empty instructions or a valid $expr.",
+        );
+    }
+    if let Some(allow_writes) = node.get("allowGovernedWrites")
+        && !allow_writes.is_boolean()
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.allowGovernedWrites"),
+            id,
+            "Agent allowGovernedWrites must be a boolean.",
+        );
+    }
+    if let Some(schema_hashes) = node.get("schemaHashes") {
+        let valid_hashes = schema_hashes.as_object().is_some_and(|map| {
+            map.iter().all(|(tool, hash)| {
+                valid_agent_tool_name(tool)
+                    && allowed_tools
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(tool.as_str()))
+                    && hash.as_str().is_some_and(valid_schema_hash)
+            })
+        });
+        if !valid_hashes {
+            report.error(
+                "INVALID_AGENT",
+                &format!("{base}.schemaHashes"),
+                id,
+                "Agent schemaHashes must map allowed tool names to valid sha256:<64-hex> digests.",
+            );
+        }
+    }
+    if !node
+        .get("outputSchema")
+        .and_then(Value::as_object)
+        .is_some_and(|schema| !schema.is_empty())
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.outputSchema"),
+            id,
+            "Agent requires a non-empty outputSchema object.",
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_governed_agent(
     node: &Value,
     base: &str,
     id: Option<&str>,
     approvals: &ApprovalNodes,
+    entry: Option<&str>,
+    group: &[Value],
+    edges: Option<&Value>,
     options: ValidateOptions,
     report: &mut ValidationReport,
 ) {
@@ -1006,10 +1302,11 @@ fn check_governed_agent(
     if node.get("allowGovernedWrites").and_then(Value::as_bool) != Some(true) {
         return;
     }
-    let Some(approval) = node
-        .get("warrantRef")
-        .and_then(|reference| warrant_ref_approval(reference, approvals))
-    else {
+    let Some((approval_id, approval)) = node.get("warrantRef").and_then(|reference| {
+        let step_id = approval_warrant_ref_id(reference)?;
+        let approval = approvals.get(step_id).copied()?;
+        Some((step_id, approval))
+    }) else {
         report.error(
             "INVALID_AGENT",
             &format!("{base}.warrantRef"),
@@ -1018,11 +1315,22 @@ fn check_governed_agent(
         );
         return;
     };
+    if let Some(target_id) = id
+        && !is_dominated_by_approved_port(entry, group, edges, approval_id, target_id)
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.warrantRef"),
+            id,
+            "Governed agent must be reached exclusively through the approved port of the approval node referenced by warrantRef.",
+        );
+        return;
+    }
     match resolve_approval_binding_field(
         approval,
         "governedTool",
         &["tool", "_governed_tool"],
-        ApprovalBindingKind::StringOrExpr,
+        ApprovalBindingKind::String,
     ) {
         ApprovalBindingField::Absent => {
             report.error(
@@ -1040,7 +1348,11 @@ fn check_governed_agent(
                 "Approval gating a governed agent has an invalid, null, or conflicting governedTool binding.",
             );
         }
-        ApprovalBindingField::Present(Value::String(tool)) => {
+        ApprovalBindingField::Present(tool_val) => {
+            let Some(tool) = static_approval_string(tool_val) else {
+                // Dynamic $expr governedTool validated for syntax; runtime consume_for_agent verifies membership.
+                return;
+            };
             let allowed = node
                 .get("allowedTools")
                 .and_then(Value::as_array)
@@ -1059,11 +1371,28 @@ fn check_governed_agent(
                 );
                 return;
             }
+            let agent_hash = node
+                .get("schemaHashes")
+                .and_then(Value::as_object)
+                .and_then(|hashes| hashes.get(tool.as_str()))
+                .and_then(Value::as_str)
+                .filter(|hash| valid_schema_hash(hash));
+            let Some(agent_hash) = agent_hash else {
+                report.error(
+                    "INVALID_AGENT",
+                    &format!("{base}.schemaHashes"),
+                    id,
+                    &format!(
+                        "Governed agent requires a valid sha256 pin in schemaHashes[\"{tool}\"]."
+                    ),
+                );
+                return;
+            };
             match resolve_approval_binding_field(
                 approval,
                 "governedSchemaHash",
                 &["schemaHash", "_governed_schema_hash"],
-                ApprovalBindingKind::StringOrExpr,
+                ApprovalBindingKind::SchemaHash,
             ) {
                 ApprovalBindingField::Invalid => {
                     report.error(
@@ -1073,12 +1402,8 @@ fn check_governed_agent(
                         "Approval gating a governed agent has an invalid, null, or conflicting governedSchemaHash binding.",
                     );
                 }
-                ApprovalBindingField::Present(Value::String(approval_hash)) => {
-                    if let Some(agent_hash) = node
-                        .get("schemaHashes")
-                        .and_then(Value::as_object)
-                        .and_then(|hashes| hashes.get(tool.as_str()))
-                        .and_then(Value::as_str)
+                ApprovalBindingField::Present(hash_val) => {
+                    if let Some(approval_hash) = static_approval_string(hash_val)
                         && agent_hash != approval_hash
                     {
                         report.error(
@@ -1091,11 +1416,8 @@ fn check_governed_agent(
                         );
                     }
                 }
-                _ => {}
+                ApprovalBindingField::Absent => {}
             }
-        }
-        ApprovalBindingField::Present(_) => {
-            // Dynamic $expr governedTool validated for syntax; runtime consume_for_agent verifies membership.
         }
     }
 }
@@ -1138,38 +1460,33 @@ fn warrant_binding_conflict(
                         approval,
                         "governedTool",
                         &["tool", "_governed_tool"],
-                        ApprovalBindingKind::StringOrExpr,
+                        ApprovalBindingKind::String,
                     );
                     let hash_res = resolve_approval_binding_field(
                         approval,
                         "governedSchemaHash",
                         &["schemaHash", "_governed_schema_hash"],
-                        ApprovalBindingKind::StringOrExpr,
+                        ApprovalBindingKind::SchemaHash,
                     );
                     let expected_hash = warrant.get("schemaHash").and_then(Value::as_str);
+                    let resolved_tool = match tool_res {
+                        ApprovalBindingField::Present(v) => static_approval_string(v),
+                        _ => None,
+                    };
+                    let resolved_hash = match hash_res {
+                        ApprovalBindingField::Present(v) => static_approval_string(v),
+                        _ => None,
+                    };
                     if allow_legacy_approvals {
-                        let tool_bad = matches!(
-                            tool_res,
-                            ApprovalBindingField::Present(Value::String(governed))
-                                if governed != tool
-                        );
-                        let hash_bad = matches!(
-                            hash_res,
-                            ApprovalBindingField::Present(Value::String(governed))
-                                if expected_hash != Some(governed.as_str())
-                        );
+                        let tool_bad = resolved_tool.as_deref().is_some_and(|g| g != tool);
+                        let hash_bad = resolved_hash
+                            .as_deref()
+                            .is_some_and(|g| expected_hash != Some(g));
                         tool_bad || hash_bad
                     } else {
-                        let tool_ok = matches!(
-                            tool_res,
-                            ApprovalBindingField::Present(Value::String(governed))
-                                if governed == tool
-                        );
-                        let hash_ok = matches!(
-                            hash_res,
-                            ApprovalBindingField::Present(Value::String(governed))
-                                if expected_hash == Some(governed.as_str())
-                        );
+                        let tool_ok = resolved_tool.as_deref() == Some(tool.as_str());
+                        let hash_ok =
+                            resolved_hash.is_some() && resolved_hash.as_deref() == expected_hash;
                         !tool_ok || !hash_ok
                     }
                 })
@@ -1188,11 +1505,37 @@ fn warrant_missing_governed_args(value: &Value, approvals: &ApprovalNodes) -> bo
     })
 }
 
+fn warrant_not_dominated_by_approved_port(
+    value: &Value,
+    entry: Option<&str>,
+    group: &[Value],
+    edges: Option<&Value>,
+    target_id: Option<&str>,
+) -> bool {
+    let Some(target_id) = target_id else {
+        return false;
+    };
+    value.as_object().is_some_and(|warrants| {
+        warrants.values().any(|warrant| {
+            warrant
+                .get("warrantRef")
+                .and_then(approval_warrant_ref_id)
+                .is_some_and(|approval_id| {
+                    !is_dominated_by_approved_port(entry, group, edges, approval_id, target_id)
+                })
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_agent_loop(
     node: &Value,
     base: &str,
     id: Option<&str>,
     approvals: &ApprovalNodes,
+    entry: Option<&str>,
+    group: &[Value],
+    edges: Option<&Value>,
     options: ValidateOptions,
     report: &mut ValidationReport,
 ) {
@@ -1322,6 +1665,15 @@ fn check_agent_loop(
                 reject(
                     "warrants",
                     "An approval gating a warrant_required agent_loop must declare a non-empty governedArgs object.",
+                );
+            } else if !options.allow_legacy_approvals
+                && node.get("warrants").is_some_and(|w| {
+                    warrant_not_dominated_by_approved_port(w, entry, group, edges, id)
+                })
+            {
+                reject(
+                    "warrants",
+                    "A warrant_required agent_loop must be reached exclusively through the approved port of each referenced approval node.",
                 );
             }
             if side_effects != Some("non_idempotent") {
