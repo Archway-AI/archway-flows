@@ -144,8 +144,8 @@ bearer_token_env_var = "COMMERCE_MCP_TOKEN"
 Archway Flows supports three distinct AI step types with strict capability boundaries:
 
 - **`llm`:** Single structured model call with `outputSchema` validation; cannot invoke mutating tools or declare `warrants`.
-- **`agent`:** Bounded multi-step tool-using agent (`instructions`, `allowedTools`, `maxSteps`, `timeoutMs`, closed `outputSchema`) executed by `packages/agent-worker` on the `flows-agent` Temporal queue. For governed writes, route an upstream `approval` node's `approved` port into the `agent` node and declare `allowGovernedWrites: true`, `warrantRef`, `schemaHashes`, `sideEffects: "non_idempotent"`, and a dynamic `$expr` `idempotencyKey`.
-- **`agent_loop`:** Bounded multi-turn agent loop (`instructions`, `allowedTools`, `maxTurns`, `maxTokens`, `timeoutMs`, closed `outputSchema`) with explicit `mutationPolicy` (`"read_only"` by default or `"warrant_required"`), per-tool `warrants[tool].{warrantRef, schemaHash}` bindings, and Langfuse-compatible OpenTelemetry GenAI spans.
+- **`agent`:** Bounded multi-step tool-using agent (`instructions`, `input`, `allowedTools`, `maxSteps`, `timeoutMs`, closed `outputSchema`). `packages/agent-worker` runs as the HTTP agent executor (`ARCHWAY_FLOWS_AGENT_WORKER_URL=http://127.0.0.1:4106`, enabled via `docker compose --profile agents up -d` in Compose) with built-in standalone HMAC-SHA256 warrant verification (`ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`, default) or optional external Action Ledger (`ACTION_LEDGER_URL` + `ACTION_LEDGER_API_KEY`), alongside optional Temporal activity-queue routing (`flows-agent`) when using a dedicated Temporal activity worker. For governed writes, route an upstream `approval` node's `approved` port into the `agent` node and declare `allowGovernedWrites: true`, `warrantRef`, `schemaHashes`, `sideEffects: "non_idempotent"`, and a dynamic `$expr` `idempotencyKey`.
+- **`agent_loop`:** Bounded multi-turn agent loop (`instructions`, `input`, `allowedTools`, `maxTurns`, `maxTokens`, `timeoutMs`, closed `outputSchema`) executed by the same `packages/agent-worker` HTTP executor (or optional `flows-agent` Temporal activity queue) with explicit `mutationPolicy` (`"read_only"` by default or `"warrant_required"`), per-tool `warrants[tool].{warrantRef, schemaHash}` bindings, and Langfuse-compatible OpenTelemetry GenAI spans.
 
 ### Warranted `agent` Flow (Approval Gate + `warrantRef` + `schemaHashes`)
 
@@ -179,6 +179,12 @@ Both `agent` and `agent_loop` nodes require non-empty `instructions`, a positive
       "id": "triage_and_capture",
       "type": "agent",
       "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+      "input": {
+        "orderId": { "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+        "orderName": { "$expr": "trigger.payload.name" },
+        "totalPrice": { "$expr": "trigger.payload.total_price" },
+        "currency": { "$expr": "trigger.payload.currency" }
+      },
       "allowedTools": ["shopify_get_order", "shopify_capture_payment"],
       "schemaHashes": {
         "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
@@ -240,6 +246,12 @@ By default, `agent_loop` nodes run with `mutationPolicy: "read_only"` and `sideE
       "id": "triage_and_capture",
       "type": "agent_loop",
       "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+      "input": {
+        "orderId": { "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))" },
+        "orderName": { "$expr": "trigger.payload.name" },
+        "totalPrice": { "$expr": "trigger.payload.total_price" },
+        "currency": { "$expr": "trigger.payload.currency" }
+      },
       "mutationPolicy": "warrant_required",
       "sideEffects": "non_idempotent",
       "idempotencyKey": { "$expr": "concat('capture:', trigger.payload.id)" },
@@ -277,7 +289,7 @@ Both the TypeScript validator and the Rust/WASM kernel reject any flow where `wa
 
 | Mode | Configuration | How Warrants Are Minted & Decided |
 | --- | --- | --- |
-| **Built-in Standalone HMAC Approvals** | `ARCHWAY_FLOWS_STANDALONE_APPROVALS=1` with `ACTION_LEDGER_URL` unset (default in `./deploy/single-host/up.sh`) | `flows-worker` mints and verifies HMAC-SHA256-signed warrants derived from `ARCHWAY_FLOWS_INTERNAL_SECRET`. Zero external services required. Humans approve/decline in Flows Studio or via `POST /v1/runs/:runId/human-input`. |
+| **Built-in Standalone HMAC Approvals** | `ARCHWAY_FLOWS_STANDALONE_APPROVALS=1` with `ACTION_LEDGER_URL` unset (default in `./deploy/single-host/up.sh`) | `flows-worker` and `agent-worker` mint and verify HMAC-SHA256-signed warrants derived from `ARCHWAY_FLOWS_INTERNAL_SECRET`. Zero external services required. Humans approve/decline in Flows Studio or via `POST /v1/runs/:runId/human-input`. |
 | **Centralized Archway Action Ledger** | `ACTION_LEDGER_URL` + `ACTION_LEDGER_API_KEY` set | Delegates warrant issuance, spend limits, separation of duties, kill switches, and cross-service audit receipts to Archway Action Ledger. |
 
 ### Staged Execution Modes (`draft`, `dry_run`, `shadow`, `manual`, `live`)
