@@ -175,9 +175,10 @@ export function createShipStationHandlers(cfg: ShipStationProviderConfig): Recor
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
 
+      const hasRows = rawOrders.length > 0 || shipments.length > 0;
       const rawPage = response.json.page;
       const rawPages = response.json.pages;
-      let totalPages = 0;
+      let totalPages: number;
       if (rawPages !== undefined) {
         if (typeof rawPages !== 'number' || !Number.isSafeInteger(rawPages) || rawPages < 0) {
           throw new CommerceMcpError(
@@ -187,6 +188,22 @@ export function createShipStationHandlers(cfg: ShipStationProviderConfig): Recor
           );
         }
         totalPages = rawPages;
+      } else if (hasRows || page > 1) {
+        throw new CommerceMcpError(
+          'UPSTREAM_ERROR',
+          `shipstation response omitted pages for requested page ${page}`,
+          { provider: 'shipstation', status: response.status },
+        );
+      } else {
+        totalPages = 0;
+      }
+
+      if ((hasRows || page > 1) && totalPages < page) {
+        throw new CommerceMcpError(
+          'UPSTREAM_ERROR',
+          `shipstation response pages (${totalPages}) is smaller than requested page ${page}`,
+          { provider: 'shipstation', status: response.status },
+        );
       }
 
       let currentPage: number;

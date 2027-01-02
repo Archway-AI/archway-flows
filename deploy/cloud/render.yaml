@@ -6,6 +6,8 @@
 #   2. Populate DATABASE_URL on flows-api with the flows_app connection string (never the admin user).
 #   3. Point TEMPORAL_ADDRESS on flows-worker at Temporal Cloud or a private Temporal server.
 #   4. Configure Archway Console OAuth (ARCHWAY_CONSOLE_*) on flows-api and flows-studio for public hosts.
+#   5. Set the same >=32-byte bearer token for COMMERCE_MCP_TOKEN, ARCHWAY_CONNECT_TOKEN, and
+#      ARCHWAY_CONNECT_TOKEN_DEMO so flows-worker authenticates to the private commerce-mcp sidecar.
 #
 # Credential boundary: Third-party OAuth/API tokens live ONLY on the private commerce-mcp service
 # (or paired Archway Connect / Console), never in Flows Postgres or flow definitions.
@@ -25,10 +27,9 @@ services:
       url: ghcr.io/archway-ai/flows-api:latest
     plan: starter
     healthCheckPath: /readyz
-    disk:
-      name: flows-blobs
-      mountPath: /var/lib/archway-flows/blobs
-      sizeGB: 10
+    # NOTE: Render Disks are single-service and cannot be shared between flows-api and flows-worker.
+    # Leave ARCHWAY_FLOWS_BLOB_DIR unset on flows-api (so /v1/blobs fails closed with 503 instead of
+    # writing to an unshared local disk) unless both services mount one shared POSIX filesystem.
     envVars:
       - key: NODE_ENV
         value: production
@@ -36,8 +37,6 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: "4101"
-      - key: ARCHWAY_FLOWS_BLOB_DIR
-        value: /var/lib/archway-flows/blobs
       # Must use the non-privileged flows_app role (NOSUPERUSER NOBYPASSRLS) created by sql/setup-app-role.sql.
       - key: DATABASE_URL
         sync: false
@@ -46,6 +45,9 @@ services:
       - key: ARCHWAY_FLOWS_INGRESS_ORG_SLUG
         value: demo
       - key: ARCHWAY_FLOWS_TOKEN
+        generateValue: true
+      # Required >=32-byte connection ingress secret (or replace with ARCHWAY_FLOWS_INGRESS_TARGETS_JSON for multi-org production).
+      - key: ARCHWAY_FLOWS_WEBHOOK_SECRET
         generateValue: true
       - key: ARCHWAY_FLOWS_INTERNAL_SECRET
         sync: false
@@ -122,7 +124,7 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: "4105"
-      # Shared internal bearer token matching ARCHWAY_CONNECT_TOKEN on flows-worker.
+      # Shared internal bearer token matching ARCHWAY_CONNECT_TOKEN and ARCHWAY_CONNECT_TOKEN_DEMO on flows-worker.
       - key: COMMERCE_MCP_TOKEN
         sync: false
       # Runs simulated fixtures until a real provider token or sealed AES-256-GCM vault is configured.
@@ -139,6 +141,12 @@ services:
     image:
       url: ghcr.io/archway-ai/flows-worker:latest
     plan: starter
+    # Durable per-service disk for worker >64 KiB payload externalization across restarts (single worker replica).
+    # For shared API<->Worker /v1/blobs or multi-replica workers, mount a shared POSIX filesystem across services.
+    disk:
+      name: flows-worker-blobs
+      mountPath: /var/lib/archway-flows/blobs
+      sizeGB: 10
     envVars:
       - key: RUST_LOG
         value: info
@@ -157,6 +165,9 @@ services:
         sync: false
       - key: ARCHWAY_FLOWS_BRIDGE_SECRET
         sync: false
+      # Required durable blob directory mounted on flows-worker-blobs above.
+      - key: ARCHWAY_FLOWS_BLOB_DIR
+        value: /var/lib/archway-flows/blobs
       # Built-in standalone HMAC approvals; set ACTION_LEDGER_URL + ACTION_LEDGER_API_KEY to pair with Action Ledger.
       - key: ARCHWAY_FLOWS_STANDALONE_APPROVALS
         value: "1"
@@ -164,7 +175,15 @@ services:
         sync: false
       - key: ACTION_LEDGER_API_KEY
         sync: false
-      # Swap to paired Archway Connect (mcp-server) URL/token when running inside Archway Estate.
+      # Static Connect binding so org_demo / store-primary resolves without ProfileUnconfigured.
+      # Note: flows-worker's outbound SSRF guard blocks RFC 1918 private IPs for Connect calls;
+      # swap this URL to an authenticated HTTPS Archway Connect / MCP endpoint in split-container production
+      # (or colocate worker + commerce-mcp on loopback as in compose.quickstart.yml).
+      - key: ARCHWAY_FLOWS_CONNECT_BINDINGS
+        value: '[{"orgId":"org_demo","profileSlug":"store-primary","url":"http://archway-flows-commerce-mcp:4105/api/mcp","tokenEnv":"ARCHWAY_CONNECT_TOKEN_DEMO"}]'
+      - key: ARCHWAY_CONNECT_TOKEN_DEMO
+        sync: false
+      # Credential broker bootstrap endpoint (matches ARCHWAY_CONNECT_TOKEN_DEMO / COMMERCE_MCP_TOKEN).
       - key: ARCHWAY_CONNECT_URL
         value: http://archway-flows-commerce-mcp:4105/api/mcp
       - key: ARCHWAY_CONNECT_TOKEN

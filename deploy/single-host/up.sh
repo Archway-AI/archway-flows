@@ -34,7 +34,9 @@ Options:
 
 Default behavior (no mode flag):
   Probes whether prebuilt GHCR images for the selected tag are pullable. When available,
-  pulls from GHCR via docker-compose.prebuilt.yml; otherwise falls back cleanly to local --build.
+  pulls from GHCR via docker-compose.prebuilt.yml; falls back to local --build only if
+  image inspection or image pull fails. Once images are pulled, any startup or migration
+  failure exits non-zero immediately with container log hints (never falling back to --build).
 EOF
 }
 
@@ -278,50 +280,78 @@ resolve_prebuilt_compose_file() {
   fi
 }
 
-start_from_prebuilt() {
-  local compose_file
-  if ! compose_file="$(resolve_prebuilt_compose_file)"; then
-    echo "Missing ${PREBUILT_COMPOSE_FILE}." >&2
-    return 1
-  fi
+pull_prebuilt_images() {
+  local compose_file="$1"
   echo "Pulling prebuilt GHCR images (tag: ${IMAGE_TAG}) via $(basename "${compose_file}")..."
-  if ! FLOWS_IMAGE_TAG="${IMAGE_TAG}" ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${compose_file}" pull; then
+  FLOWS_IMAGE_TAG="${IMAGE_TAG}" ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${compose_file}" pull
+}
+
+print_startup_failure_hints() {
+  local compose_file="$1"
+  local label="$2"
+  echo "Failed to start ${label} services via $(basename "${compose_file}"). Inspect container status and logs:" >&2
+  echo "  docker compose --env-file \"${ENV_FILE}\" -f \"${compose_file}\" ps -a" >&2
+  echo "  docker compose --env-file \"${ENV_FILE}\" -f \"${compose_file}\" logs --tail=100" >&2
+}
+
+up_from_prebuilt() {
+  local compose_file="$1"
+  echo "Starting Postgres 18, db-init, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio (prebuilt)..."
+  if ! FLOWS_IMAGE_TAG="${IMAGE_TAG}" ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${compose_file}" up -d --no-build --wait --wait-timeout "${WAIT_TIMEOUT}"; then
+    print_startup_failure_hints "${compose_file}" "prebuilt"
     return 1
   fi
-  echo "Starting Postgres 18, db-init, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio (prebuilt)..."
-  FLOWS_IMAGE_TAG="${IMAGE_TAG}" ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${compose_file}" up -d --no-build --wait --wait-timeout "${WAIT_TIMEOUT}"
 }
 
 start_from_build() {
   echo "Building and starting Postgres 18, db-init, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio (local source build)..."
-  docker compose --env-file "${ENV_FILE}" -f "${BUILD_COMPOSE_FILE}" up -d --build --wait --wait-timeout "${WAIT_TIMEOUT}"
+  if ! docker compose --env-file "${ENV_FILE}" -f "${BUILD_COMPOSE_FILE}" up -d --build --wait --wait-timeout "${WAIT_TIMEOUT}"; then
+    print_startup_failure_hints "${BUILD_COMPOSE_FILE}" "local-build"
+    return 1
+  fi
 }
 
 RESOLVED_MODE=""
 case "${MODE}" in
   prebuilt)
-    if ! start_from_prebuilt; then
-      echo "Failed to start from prebuilt GHCR images (tag: ${IMAGE_TAG}). Run ./deploy/single-host/up.sh --build to build locally from source." >&2
+    if ! PREBUILT_FILE="$(resolve_prebuilt_compose_file)"; then
+      echo "Missing ${PREBUILT_COMPOSE_FILE}." >&2
+      exit 1
+    fi
+    if ! pull_prebuilt_images "${PREBUILT_FILE}"; then
+      echo "Failed to pull prebuilt GHCR images (tag: ${IMAGE_TAG}). Check GHCR access/tag or run ./deploy/single-host/up.sh --build to build locally from source." >&2
+      exit 1
+    fi
+    if ! up_from_prebuilt "${PREBUILT_FILE}"; then
       exit 1
     fi
     RESOLVED_MODE="prebuilt (ghcr.io/archway-ai/flows-*:${IMAGE_TAG})"
     ;;
   build)
-    start_from_build
+    if ! start_from_build; then
+      exit 1
+    fi
     RESOLVED_MODE="local build (compose.quickstart.yml)"
     ;;
   auto)
-    if resolve_prebuilt_compose_file >/dev/null && probe_ghcr_prebuilt "${IMAGE_TAG}"; then
-      if start_from_prebuilt; then
+    if PREBUILT_FILE="$(resolve_prebuilt_compose_file)" && probe_ghcr_prebuilt "${IMAGE_TAG}"; then
+      if pull_prebuilt_images "${PREBUILT_FILE}"; then
+        if ! up_from_prebuilt "${PREBUILT_FILE}"; then
+          exit 1
+        fi
         RESOLVED_MODE="prebuilt (ghcr.io/archway-ai/flows-*:${IMAGE_TAG})"
       else
-        echo "Prebuilt GHCR pull failed for tag '${IMAGE_TAG}'; falling back to local source build (compose.quickstart.yml)." >&2
-        start_from_build
+        echo "Prebuilt GHCR image pull failed for tag '${IMAGE_TAG}'; falling back to local source build (compose.quickstart.yml)." >&2
+        if ! start_from_build; then
+          exit 1
+        fi
         RESOLVED_MODE="local build fallback (compose.quickstart.yml)"
       fi
     else
       echo "Prebuilt GHCR images for tag '${IMAGE_TAG}' are not publicly pullable; using local source build (compose.quickstart.yml)."
-      start_from_build
+      if ! start_from_build; then
+        exit 1
+      fi
       RESOLVED_MODE="local build (compose.quickstart.yml)"
     fi
     ;;

@@ -9,6 +9,8 @@
 #   2. Point TEMPORAL_ADDRESS on flows-worker at Temporal Cloud or a self-hosted Temporal cluster.
 #   3. Keep commerce-mcp (4105) and flows-worker (7234) on internal_ports only (never public ingress).
 #   4. Configure ARCHWAY_CONSOLE_* on flows-api and flows-studio for public Studio authentication.
+#   5. Set the same >=32-byte bearer token for COMMERCE_MCP_TOKEN, ARCHWAY_CONNECT_TOKEN, and
+#      ARCHWAY_CONNECT_TOKEN_DEMO.
 
 name: archway-flows
 region: nyc
@@ -34,6 +36,9 @@ services:
       initial_delay_seconds: 15
       period_seconds: 15
       timeout_seconds: 5
+    # NOTE: DigitalOcean App Platform containers have ephemeral filesystems only (no shared persistent disks).
+    # Leave ARCHWAY_FLOWS_BLOB_DIR unset on flows-api so /v1/blobs fails closed with 503 instead of writing to
+    # an unshared ephemeral container filesystem.
     envs:
       - key: NODE_ENV
         value: production
@@ -49,6 +54,10 @@ services:
       - key: ARCHWAY_FLOWS_INGRESS_ORG_SLUG
         value: demo
       - key: ARCHWAY_FLOWS_TOKEN
+        type: SECRET
+        value: ""
+      # Required >=32-byte connection ingress secret (or replace with ARCHWAY_FLOWS_INGRESS_TARGETS_JSON for multi-org production).
+      - key: ARCHWAY_FLOWS_WEBHOOK_SECRET
         type: SECRET
         value: ""
       - key: ARCHWAY_FLOWS_INTERNAL_SECRET
@@ -177,8 +186,22 @@ services:
       - key: ARCHWAY_FLOWS_BRIDGE_SECRET
         type: SECRET
         value: ""
+      # DigitalOcean App Platform containers are ephemeral (no persistent disks). Explicit in-memory blob
+      # opt-in allows flows-worker to boot cleanly; >64 KiB payloads are NOT persisted across restarts or
+      # shared with flows-api. For durable shared blobs, deploy on a DO Droplet (deploy/single-host/up.sh)
+      # or Kubernetes with a shared RWX POSIX volume mounted as ARCHWAY_FLOWS_BLOB_DIR on API and worker.
+      - key: ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS
+        value: "1"
       - key: ARCHWAY_FLOWS_STANDALONE_APPROVALS
         value: "1"
+      # Static Connect binding so org_demo / store-primary resolves without ProfileUnconfigured.
+      # Note: flows-worker's outbound SSRF guard blocks RFC 1918 private IPs for Connect calls;
+      # swap this URL to an authenticated HTTPS Archway Connect / MCP endpoint in split-container production.
+      - key: ARCHWAY_FLOWS_CONNECT_BINDINGS
+        value: '[{"orgId":"org_demo","profileSlug":"store-primary","url":"http://commerce-mcp:4105/api/mcp","tokenEnv":"ARCHWAY_CONNECT_TOKEN_DEMO"}]'
+      - key: ARCHWAY_CONNECT_TOKEN_DEMO
+        type: SECRET
+        value: ""
       - key: ARCHWAY_CONNECT_URL
         value: http://commerce-mcp:4105/api/mcp
       - key: ARCHWAY_CONNECT_TOKEN

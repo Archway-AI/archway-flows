@@ -5102,3 +5102,143 @@ test('V22-P2-05: Injecting ONLY wall-clock nowMs without monotonicNowMs never co
   await oauthHandlers.shopify_get_product!({ product_id: '42' }, makeToolCtx(fetch));
   assert.equal(oauthExchanges, 1);
 });
+
+// =============================================================================
+// Part 7: Astra v23 Regression Coverage (V23-P2-04)
+// =============================================================================
+
+test('V23-P2-04: ShipStation rejects contradictory/missing pages metadata and enforces canonical 1..1_000_000 schema & runtime parity with GitHub', async (t) => {
+  const ssSchema = top25ByName.get('shipstation_list_awaiting_shipments')!;
+  const ghSchema = top25ByName.get('github_list_pull_requests')!;
+
+  // 1. JSON Schema parity: 1..1_000_000 accepted; 1000001 rejected identically on input & output for both connectors
+  assert.equal(matchesJsonSchema({ cursor: '1000000' }, ssSchema.inputSchema), true);
+  assert.equal(matchesJsonSchema({ shipments: [], next_cursor: '1000000' }, ssSchema.outputSchema!), true);
+  assert.equal(matchesJsonSchema({ cursor: '1000001' }, ssSchema.inputSchema), false);
+  assert.equal(matchesJsonSchema({ shipments: [], next_cursor: '1000001' }, ssSchema.outputSchema!), false);
+  assert.equal(matchesJsonSchema({ repo: 'archway/storefront', cursor: '1000000' }, ghSchema.inputSchema), true);
+  assert.equal(matchesJsonSchema({ pull_requests: [], next_cursor: '1000000' }, ghSchema.outputSchema!), true);
+  assert.equal(matchesJsonSchema({ repo: 'archway/storefront', cursor: '1000001' }, ghSchema.inputSchema), false);
+  assert.equal(matchesJsonSchema({ pull_requests: [], next_cursor: '1000001' }, ghSchema.outputSchema!), false);
+
+  let ssFetches = 0;
+  let ghFetches = 0;
+  type ShipStationScenario =
+    | 'p2_pages_1_nonempty'
+    | 'p2_pages_1_empty'
+    | 'p2_missing_pages_nonempty'
+    | 'p2_missing_pages_empty'
+    | 'p1_missing_pages_nonempty'
+    | 'p1_pages_0_nonempty'
+    | 'p1_pages_0_empty'
+    | 'p2_pages_2_nonempty';
+  let scenario: ShipStationScenario = 'p2_pages_1_nonempty';
+
+  const stub = await startStubHttpServer(req => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    if (parsed.pathname.startsWith('/github/')) {
+      ghFetches += 1;
+      return { body: [] };
+    }
+    ssFetches += 1;
+    const row = { orderId: 201, orderNumber: 'ORD-V23', orderDate: '2026-06-01T00:00:00Z' };
+    switch (scenario) {
+      case 'p2_pages_1_nonempty':
+        return { body: { page: 2, pages: 1, orders: [row] } };
+      case 'p2_pages_1_empty':
+        return { body: { page: 2, pages: 1, orders: [] } };
+      case 'p2_missing_pages_nonempty':
+        return { body: { page: 2, orders: [row] } };
+      case 'p2_missing_pages_empty':
+        return { body: { page: 2, orders: [] } };
+      case 'p1_missing_pages_nonempty':
+        return { body: { page: 1, orders: [row] } };
+      case 'p1_pages_0_nonempty':
+        return { body: { page: 1, pages: 0, orders: [row] } };
+      case 'p1_pages_0_empty':
+        return { body: { page: 1, pages: 0, orders: [] } };
+      case 'p2_pages_2_nonempty':
+        return { body: { page: 2, pages: 2, orders: [row] } };
+    }
+  });
+  t.after(() => stub.close());
+
+  const token = 'v23-p204-shipstation-pages-0123456789';
+  const srv = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHIPSTATION_API_KEY: 'ss_k_v23',
+    SHIPSTATION_API_SECRET: 'ss_s_v23',
+    SHIPSTATION_API_BASE_URL: `${stub.url}/shipstation`,
+    GITHUB_TOKEN: 'ghp_v23_test_token',
+    GITHUB_API_BASE_URL: `${stub.url}/github`,
+  }));
+  t.after(() => srv.close());
+
+  // 2. Runtime rejects "1000001" for BOTH ShipStation and GitHub with INVALID_ARGUMENTS before any upstream fetch
+  const ssOverMax = await mcpRpc(srv.url, token, {
+    jsonrpc: '2.0',
+    id: 'v23-ss-1000001',
+    method: 'tools/call',
+    params: { name: 'shipstation_list_awaiting_shipments', arguments: { cursor: '1000001' } },
+  });
+  assert.equal(ssOverMax.json.result.isError, true);
+  assert.equal(JSON.parse(ssOverMax.json.result.content[0].text).code, 'INVALID_ARGUMENTS');
+
+  const ghOverMax = await mcpRpc(srv.url, token, {
+    jsonrpc: '2.0',
+    id: 'v23-gh-1000001',
+    method: 'tools/call',
+    params: { name: 'github_list_pull_requests', arguments: { repo: 'archway/storefront', cursor: '1000001' } },
+  });
+  assert.equal(ghOverMax.json.result.isError, true);
+  assert.equal(JSON.parse(ghOverMax.json.result.content[0].text).code, 'INVALID_ARGUMENTS');
+  assert.equal(ssFetches, 0);
+  assert.equal(ghFetches, 0);
+
+  // 3. Contradictory or missing ShipStation `pages` metadata throws UPSTREAM_ERROR instead of silently truncating
+  const failingScenarios: ReadonlyArray<readonly [ShipStationScenario, string]> = [
+    ['p2_pages_1_nonempty', '2'],
+    ['p2_pages_1_empty', '2'],
+    ['p2_missing_pages_nonempty', '2'],
+    ['p2_missing_pages_empty', '2'],
+    ['p1_missing_pages_nonempty', '1'],
+    ['p1_pages_0_nonempty', '1'],
+  ];
+  for (const [nextScenario, cursor] of failingScenarios) {
+    scenario = nextScenario;
+    const res = await mcpRpc(srv.url, token, {
+      jsonrpc: '2.0',
+      id: `v23-${nextScenario}`,
+      method: 'tools/call',
+      params: { name: 'shipstation_list_awaiting_shipments', arguments: { cursor } },
+    });
+    assert.equal(res.json.result.isError, true, nextScenario);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'UPSTREAM_ERROR', nextScenario);
+  }
+
+  // 4. Legitimate empty page 1 ({ page: 1, pages: 0, orders: [] }) succeeds with no next_cursor
+  scenario = 'p1_pages_0_empty';
+  const emptyPage1 = await mcpRpc(srv.url, token, {
+    jsonrpc: '2.0',
+    id: 'v23-p1-empty',
+    method: 'tools/call',
+    params: { name: 'shipstation_list_awaiting_shipments', arguments: { cursor: '1' } },
+  });
+  assert.equal(emptyPage1.json.result.isError, false, JSON.stringify(emptyPage1.json.result));
+  assert.deepEqual(emptyPage1.json.result.structuredContent, { shipments: [] });
+  assert.equal(emptyPage1.json.result.structuredContent.next_cursor, undefined);
+
+  // 5. Final nonempty page 2 ({ page: 2, pages: 2, orders: [row] }) succeeds cleanly without next_cursor
+  scenario = 'p2_pages_2_nonempty';
+  const finalPage2 = await mcpRpc(srv.url, token, {
+    jsonrpc: '2.0',
+    id: 'v23-p2-final',
+    method: 'tools/call',
+    params: { name: 'shipstation_list_awaiting_shipments', arguments: { cursor: '2' } },
+  });
+  assert.equal(finalPage2.json.result.isError, false, JSON.stringify(finalPage2.json.result));
+  assert.equal(finalPage2.json.result.structuredContent.shipments.length, 1);
+  assert.equal(finalPage2.json.result.structuredContent.next_cursor, undefined);
+});

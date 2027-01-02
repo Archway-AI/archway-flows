@@ -5,23 +5,51 @@
 #      sql/migrations.json, and create the non-privileged flows_app role (NOSUPERUSER NOBYPASSRLS).
 #   2. Deploy private sibling apps on the same Fly organization (no public services):
 #      - archway-flows-commerce-mcp (ghcr.io/archway-ai/flows-commerce-mcp:latest, port 4105, /healthz)
+#          secrets: COMMERCE_MCP_TOKEN="<shared-32B-token>"
 #      - archway-flows-worker       (ghcr.io/archway-ai/flows-worker:latest, bridge port 7234, /healthz)
+#          mount a dedicated Fly Volume `flows_worker_blobs` at `/var/lib/archway-flows/blobs` (single worker machine)
+#          or set ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS="1" for ephemeral evaluation.
+#          env:
+#            ARCHWAY_FLOWS_API_URL="http://archway-flows-api.internal:4101"
+#            ARCHWAY_FLOWS_BRIDGE_BIND="0.0.0.0:7234"
+#            ARCHWAY_FLOWS_BLOB_DIR="/var/lib/archway-flows/blobs"
+#            ARCHWAY_FLOWS_STANDALONE_APPROVALS="1"
+#            ARCHWAY_FLOWS_CONNECT_BINDINGS='[{"orgId":"org_demo","profileSlug":"store-primary","url":"http://archway-flows-commerce-mcp.internal:4105/api/mcp","tokenEnv":"ARCHWAY_CONNECT_TOKEN_DEMO"}]'
+#            ARCHWAY_CONNECT_URL="http://archway-flows-commerce-mcp.internal:4105/api/mcp"
+#          secrets:
+#            TEMPORAL_ADDRESS="<temporal-host>:7233"
+#            ARCHWAY_FLOWS_INTERNAL_SECRET="<same-as-api>"
+#            ARCHWAY_FLOWS_BRIDGE_SECRET="<same-as-api>"
+#            ARCHWAY_CONNECT_TOKEN_DEMO="<same-as-COMMERCE_MCP_TOKEN>"
+#            ARCHWAY_CONNECT_TOKEN="<same-as-COMMERCE_MCP_TOKEN>"
+#          (Note: flows-worker's outbound SSRF guard blocks RFC 1918 / ULA private IPs for Connect calls;
+#          in split-app production point the Connect binding URL at an authenticated HTTPS Archway Connect
+#          or TLS-fronted MCP endpoint, or colocate worker + commerce-mcp on loopback with
+#          ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1.)
 #   3. Deploy public flows-studio (ghcr.io/archway-ai/flows-studio:latest, port 4102, /api/health)
 #      with ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY=0 and Archway Console OAuth (ARCHWAY_CONSOLE_*).
-#   4. Set secrets via `fly secrets set` (never commit secrets in TOML):
+#   4. Set secrets on archway-flows-api via `fly secrets set` (never commit secrets in TOML):
 #        fly secrets set \
 #          DATABASE_URL="postgresql://flows_app:<password>@<pg-host>:5432/archway_flows" \
 #          ARCHWAY_FLOWS_INTERNAL_SECRET="$(openssl rand -hex 32)" \
 #          ARCHWAY_FLOWS_BRIDGE_SECRET="$(openssl rand -hex 32)" \
 #          ARCHWAY_FLOWS_FORWARDED_IP_SECRET="$(openssl rand -hex 32)" \
-#          ARCHWAY_FLOWS_TOKEN="$(openssl rand -hex 32)"
+#          ARCHWAY_FLOWS_TOKEN="$(openssl rand -hex 32)" \
+#          ARCHWAY_FLOWS_WEBHOOK_SECRET="$(openssl rand -hex 32)"
+#      For multi-org production, set ARCHWAY_FLOWS_INGRESS_TARGETS_JSON instead of (or alongside)
+#      ARCHWAY_FLOWS_WEBHOOK_SECRET.
+#
+# Blob storage note: Fly Volumes are attached per-Machine and cannot be shared across separate
+# `archway-flows-api` and `archway-flows-worker` apps. ARCHWAY_FLOWS_BLOB_DIR is intentionally
+# omitted from this split-app API template so /v1/blobs fails closed with 503 instead of writing
+# to an unshared volume. For API<->Worker shared blobs, colocate API and worker on one host/volume
+# (see deploy/single-host/up.sh) or mount a shared POSIX filesystem.
 #
 # Credential boundary: Third-party OAuth/API keys belong ONLY in the private
 # archway-flows-commerce-mcp app (or paired Archway Connect / Console), never here.
 #
 # Launch:
 #   fly launch --config deploy/cloud/fly.toml --no-deploy
-#   fly volumes create flows_blobs --size 10 --region iad
 #   fly deploy --config deploy/cloud/fly.toml
 
 app = "archway-flows-api"
@@ -37,7 +65,6 @@ primary_region = "iad"
   NODE_ENV = "production"
   HOST = "0.0.0.0"
   PORT = "4101"
-  ARCHWAY_FLOWS_BLOB_DIR = "/var/lib/archway-flows/blobs"
   ARCHWAY_FLOWS_ORG_ID = "org_demo"
   ARCHWAY_FLOWS_INGRESS_ORG_SLUG = "demo"
   # Point at the private Fly 6PN worker bridge app (internal only; never expose publicly).
@@ -47,10 +74,6 @@ primary_region = "iad"
   ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION = "on"
   ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY = "120"
   ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC = "20"
-
-[mounts]
-  source = "flows_blobs"
-  destination = "/var/lib/archway-flows/blobs"
 
 [http_service]
   internal_port = 4101

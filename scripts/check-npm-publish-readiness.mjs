@@ -8,12 +8,28 @@
  *
  * Checks required package.json metadata, Apache-2.0 licensing, clean files globs,
  * valid built main/types/bin/exports targets (including Node shebangs on bin files),
- * runtime dependency publishability, and packs each tarball into a temporary directory
+ * runtime dependency publishability, packs each tarball into a temporary directory
  * via `pnpm pack` to inspect the exact archive contents and rewritten package.json
- * (verifying zero workspace:* protocol leaks and zero test/secret/buildinfo leakage).
+ * (verifying zero workspace:* protocol leaks and zero test/secret/buildinfo leakage),
+ * unpacks all 4 tarballs into a clean consumer directory with real node_modules/.bin
+ * symlinks, and executes every published bin entrypoint (including booting the
+ * symlinked archway-commerce-mcp server on an ephemeral port and asserting /healthz).
  */
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,6 +63,15 @@ const FORBIDDEN_TARBALL_PATTERNS = [
   { id: 'ds-store', re: /(?:^|\/)\.DS_Store$/ },
   { id: 'tsconfig', re: /(?:^|\/)tsconfig(?:\.[^/]+)?\.json$/i },
 ];
+
+function isDirectExecution(argv1, moduleUrl) {
+  if (!argv1) return false;
+  try {
+    return realpathSync(path.resolve(argv1)) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
 
 function collectExportTargets(exportsField, out = new Set()) {
   if (typeof exportsField === 'string') {
@@ -179,23 +204,23 @@ function validateManifest(pkgSpec, pkgDir, pkgJson, errors) {
   return requiredTargets;
 }
 
-function inspectPackedTarball(pkgSpec, pkgDir, requiredTargets, errors) {
+function inspectPackedTarball(pkgSpec, pkgDir, requiredTargets, packDir, errors) {
   const prefix = `[${pkgSpec.name}]`;
-  const packDir = mkdtempSync(path.join(tmpdir(), 'flows-npm-pack-'));
   try {
-    execFileSync('pnpm', ['pack', '--pack-destination', packDir], {
+    const pkgPackDir = mkdtempSync(path.join(packDir, 'pkg-'));
+    execFileSync('pnpm', ['pack', '--pack-destination', pkgPackDir], {
       cwd: pkgDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const tarballs = readdirSync(packDir).filter(file => file.endsWith('.tgz'));
+    const tarballs = readdirSync(pkgPackDir).filter(file => file.endsWith('.tgz'));
     if (tarballs.length !== 1) {
       errors.push(`${prefix} Expected exactly 1 packed .tgz tarball, found ${tarballs.length}.`);
-      return { fileCount: 0, tarballBytes: 0 };
+      return { fileCount: 0, tarballBytes: 0, tgzPath: null, packedPkg: null };
     }
 
-    const tgzPath = path.join(packDir, tarballs[0]);
+    const tgzPath = path.join(pkgPackDir, tarballs[0]);
     const tarballBytes = statSync(tgzPath).size;
     const rawEntries = execFileSync('tar', ['-tzf', tgzPath], {
       encoding: 'utf8',
@@ -238,53 +263,274 @@ function inspectPackedTarball(pkgSpec, pkgDir, requiredTargets, errors) {
       }
     }
 
-    return { fileCount: entries.length, tarballBytes };
+    return { fileCount: entries.length, tarballBytes, tgzPath, packedPkg };
   } catch (err) {
     const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '').trim() : '';
     errors.push(
       `${prefix} pnpm pack verification failed: ${err instanceof Error ? err.message : String(err)}${stderr ? ` (${stderr})` : ''}`,
     );
-    return { fileCount: 0, tarballBytes: 0 };
-  } finally {
-    rmSync(packDir, { recursive: true, force: true });
+    return { fileCount: 0, tarballBytes: 0, tgzPath: null, packedPkg: null };
   }
 }
 
-export function checkNpmPublishReadiness(root = REPO_ROOT) {
+function runSymlinkedBinCommand(binPath, args, cwd, env = process.env) {
+  return execFileSync(binPath, args, {
+    cwd,
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+async function verifyCommerceMcpServerViaSymlink(binPath, consumerDir, errors) {
+  const token = 'npm-pack-symlink-smoke-0123456789';
+  const child = spawn(binPath, [], {
+    cwd: consumerDir,
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      COMMERCE_MCP_MODE: 'demo',
+      COMMERCE_MCP_TOKEN: token,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    stdout += chunk;
+  });
+
+  try {
+    const listenPort = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for symlinked archway-commerce-mcp startup log (stderr: ${stderr.trim() || '<empty>'})`));
+      }, 10_000);
+
+      const onData = chunk => {
+        stderr += chunk;
+        for (const line of stderr.split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('{')) continue;
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed.service === 'archway-commerce-mcp' && typeof parsed.listen === 'string') {
+              const portStr = parsed.listen.split(':').pop();
+              const port = Number(portStr);
+              if (Number.isInteger(port) && port > 0) {
+                clearTimeout(timer);
+                child.stderr.off('data', onData);
+                resolve(port);
+                return;
+              }
+            }
+          } catch {
+            // Keep reading until complete JSON line arrives.
+          }
+        }
+      };
+
+      child.stderr.on('data', onData);
+      child.once('error', err => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `Symlinked archway-commerce-mcp exited prematurely before listening (code=${code}, signal=${signal}, stdout=${JSON.stringify(stdout)}, stderr=${JSON.stringify(stderr)})`,
+          ),
+        );
+      });
+    });
+
+    const healthResp = await fetch(`http://127.0.0.1:${listenPort}/healthz`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (healthResp.status !== 200) {
+      errors.push(`[bin:archway-commerce-mcp] GET /healthz returned HTTP ${healthResp.status}, expected 200.`);
+      return;
+    }
+    const health = await healthResp.json();
+    if (health?.ok !== true || health?.availableToolCount !== 88) {
+      errors.push(
+        `[bin:archway-commerce-mcp] GET /healthz returned unexpected body: ${JSON.stringify(health)} (expected { ok: true, availableToolCount: 88 }).`,
+      );
+    }
+  } catch (err) {
+    errors.push(`[bin:archway-commerce-mcp] Symlinked server startup check failed: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => {
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore already-dead process.
+          }
+          resolve();
+        }, 5_000);
+        child.once('exit', () => {
+          clearTimeout(killTimer);
+          resolve();
+        });
+      });
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore already-dead process.
+      }
+      await exited;
+    }
+  }
+}
+
+async function verifyInstalledTarballBins(packedItems, errors) {
+  const consumerDir = mkdtempSync(path.join(tmpdir(), 'flows-npm-consumer-'));
+  const nodeModulesDir = path.join(consumerDir, 'node_modules');
+  const binDir = path.join(nodeModulesDir, '.bin');
+  mkdirSync(binDir, { recursive: true });
+
+  try {
+    const cliVersionByName = new Map();
+
+    // 1. Unpack all 4 tarballs into consumerDir/node_modules/<name>, wire real external deps & .bin symlinks
+    for (const item of packedItems) {
+      if (!item.tgzPath || !item.packedPkg) continue;
+      const destDir = path.join(nodeModulesDir, item.spec.name);
+      mkdirSync(destDir, { recursive: true });
+      execFileSync('tar', ['-xzf', item.tgzPath, '--strip-components=1', '-C', destDir], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      cliVersionByName.set(item.spec.name, item.packedPkg.version);
+
+      const pkgRequire = createRequire(path.join(item.pkgDir, 'package.json'));
+      for (const depName of Object.keys(item.packedPkg.dependencies ?? {})) {
+        if (PUBLISHABLE_NAME_SET.has(depName)) continue;
+        const depDest = path.join(nodeModulesDir, depName);
+        if (existsSync(depDest)) continue;
+        mkdirSync(path.dirname(depDest), { recursive: true });
+        const depPkgJsonPath = pkgRequire.resolve(`${depName}/package.json`);
+        symlinkSync(realpathSync(path.dirname(depPkgJsonPath)), depDest, 'dir');
+      }
+
+      const binEntries = typeof item.packedPkg.bin === 'string'
+        ? { [item.spec.name]: item.packedPkg.bin }
+        : (item.packedPkg.bin ?? {});
+      for (const [binName, binTarget] of Object.entries(binEntries)) {
+        const absTarget = path.join(destDir, normalizeRelativeTarget(binTarget));
+        chmodSync(absTarget, 0o755);
+        const linkPath = path.join(binDir, binName);
+        const relTarget = path.relative(binDir, absTarget);
+        symlinkSync(relTarget, linkPath);
+        if (!lstatSync(linkPath).isSymbolicLink()) {
+          errors.push(`[bin:${binName}] Expected ${linkPath} to be a real symlink.`);
+        }
+      }
+    }
+
+    // 2. Execute ALL THREE published symlinked executables
+    const flowsBin = path.join(binDir, 'archway-flows');
+    const sealBin = path.join(binDir, 'archway-commerce-mcp-seal');
+    const mcpBin = path.join(binDir, 'archway-commerce-mcp');
+
+    for (const [name, binPath] of [
+      ['archway-flows', flowsBin],
+      ['archway-commerce-mcp-seal', sealBin],
+      ['archway-commerce-mcp', mcpBin],
+    ]) {
+      if (!existsSync(binPath)) {
+        errors.push(`[bin:${name}] Missing installed .bin symlink at ${binPath}.`);
+      }
+    }
+    if (errors.length > 0) return;
+
+    try {
+      const versionOut = runSymlinkedBinCommand(flowsBin, ['--version'], consumerDir).trim();
+      const expectedVersion = cliVersionByName.get('@archwayai/flows-cli');
+      if (!versionOut || !/^\d+\.\d+\.\d+/.test(versionOut) || (expectedVersion && !versionOut.includes(expectedVersion))) {
+        errors.push(`[bin:archway-flows] Expected version output containing "${expectedVersion}", got ${JSON.stringify(versionOut)}.`);
+      }
+    } catch (err) {
+      errors.push(`[bin:archway-flows] Symlinked --version execution failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    try {
+      const sealHelp = runSymlinkedBinCommand(sealBin, ['--help'], consumerDir).trim();
+      if (!sealHelp || !sealHelp.includes('Usage:') || !sealHelp.includes('archway-commerce-mcp-seal')) {
+        errors.push(`[bin:archway-commerce-mcp-seal] Symlinked --help returned unexpected output: ${JSON.stringify(sealHelp)}.`);
+      }
+    } catch (err) {
+      errors.push(`[bin:archway-commerce-mcp-seal] Symlinked --help execution failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    try {
+      const mcpHelp = runSymlinkedBinCommand(mcpBin, ['--help'], consumerDir).trim();
+      if (!mcpHelp || !mcpHelp.includes('Usage:') || !mcpHelp.includes('archway-commerce-mcp')) {
+        errors.push(`[bin:archway-commerce-mcp] Symlinked --help returned unexpected output: ${JSON.stringify(mcpHelp)}.`);
+      }
+    } catch (err) {
+      errors.push(`[bin:archway-commerce-mcp] Symlinked --help execution failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // 3. Boot archway-commerce-mcp via its symlinked bin on an ephemeral port and verify /healthz
+    await verifyCommerceMcpServerViaSymlink(mcpBin, consumerDir, errors);
+  } finally {
+    rmSync(consumerDir, { recursive: true, force: true });
+  }
+}
+
+export async function checkNpmPublishReadiness(root = REPO_ROOT) {
   const errors = [];
   const summary = [];
+  const packRoot = mkdtempSync(path.join(tmpdir(), 'flows-npm-pack-'));
+  const packedItems = [];
 
-  for (const pkgSpec of PUBLISHABLE_PACKAGES) {
-    const pkgDir = path.join(root, pkgSpec.dir);
-    const pkgPath = path.join(pkgDir, 'package.json');
-    if (!existsSync(pkgPath)) {
-      errors.push(`[${pkgSpec.name}] Missing ${pkgSpec.dir}/package.json.`);
-      continue;
-    }
-    let pkgJson;
-    try {
-      pkgJson = JSON.parse(readFileSync(pkgPath, 'utf8'));
-    } catch (err) {
-      errors.push(`[${pkgSpec.name}] Failed to parse package.json: ${err instanceof Error ? err.message : String(err)}`);
-      continue;
+  try {
+    for (const pkgSpec of PUBLISHABLE_PACKAGES) {
+      const pkgDir = path.join(root, pkgSpec.dir);
+      const pkgPath = path.join(pkgDir, 'package.json');
+      if (!existsSync(pkgPath)) {
+        errors.push(`[${pkgSpec.name}] Missing ${pkgSpec.dir}/package.json.`);
+        continue;
+      }
+      let pkgJson;
+      try {
+        pkgJson = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      } catch (err) {
+        errors.push(`[${pkgSpec.name}] Failed to parse package.json: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+
+      const requiredTargets = validateManifest(pkgSpec, pkgDir, pkgJson, errors);
+      const packInfo = inspectPackedTarball(pkgSpec, pkgDir, requiredTargets, packRoot, errors);
+      packedItems.push({ spec: pkgSpec, pkgDir, tgzPath: packInfo.tgzPath, packedPkg: packInfo.packedPkg });
+      summary.push({
+        name: pkgSpec.name,
+        version: pkgJson.version,
+        files: packInfo.fileCount,
+        bytes: packInfo.tarballBytes,
+      });
     }
 
-    const requiredTargets = validateManifest(pkgSpec, pkgDir, pkgJson, errors);
-    const packInfo = inspectPackedTarball(pkgSpec, pkgDir, requiredTargets, errors);
-    summary.push({
-      name: pkgSpec.name,
-      version: pkgJson.version,
-      files: packInfo.fileCount,
-      bytes: packInfo.tarballBytes,
-    });
+    if (errors.length === 0) {
+      await verifyInstalledTarballBins(packedItems, errors);
+    }
+  } finally {
+    rmSync(packRoot, { recursive: true, force: true });
   }
 
   return { errors, summary };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
-if (isMain) {
-  const { errors, summary } = checkNpmPublishReadiness(REPO_ROOT);
+if (isDirectExecution(process.argv[1], import.meta.url)) {
+  const { errors, summary } = await checkNpmPublishReadiness(REPO_ROOT);
   if (errors.length > 0) {
     for (const msg of errors) console.error(msg);
     process.exit(1);
@@ -292,5 +538,7 @@ if (isMain) {
   const detail = summary
     .map(item => `${item.name}@${item.version} (${item.files} files, ${(item.bytes / 1024).toFixed(1)} KiB)`)
     .join(', ');
-  console.log(`npm publish readiness OK (${summary.length}/4 packages verified): ${detail}.`);
+  console.log(
+    `npm publish readiness OK (${summary.length}/4 packages verified + 3 symlinked bins + commerce-mcp /healthz 88 tools): ${detail}.`,
+  );
 }
