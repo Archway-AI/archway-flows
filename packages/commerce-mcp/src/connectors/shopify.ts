@@ -723,6 +723,14 @@ interface ShopifyTokenManager {
   getToken(ctx: ToolCallContext, options?: { readonly forceRefresh?: boolean; readonly failedToken?: string }): Promise<string>;
 }
 
+function getShopifyMonotonicNowMs(cfg: ShopifyProviderConfig): () => number {
+  return cfg.monotonicNowMs ?? cfg.nowMs ?? (() => performance.now());
+}
+
+function getShopifyWallClockNowMs(cfg: ShopifyProviderConfig): () => number {
+  return cfg.nowMs ?? (() => Date.now());
+}
+
 function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenManager {
   const hasClientCredentials = Boolean(cfg.clientId && cfg.clientSecret);
   if (!hasClientCredentials) {
@@ -740,7 +748,8 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
     };
   }
 
-  const nowMs = cfg.nowMs ?? (() => Date.now());
+  const monotonicNowMs = getShopifyMonotonicNowMs(cfg);
+  const wallClockNowMs = getShopifyWallClockNowMs(cfg);
   let cached: CachedShopifyToken | undefined;
   let inFlight: Promise<CachedShopifyToken> | undefined;
 
@@ -763,7 +772,7 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
           accept: 'application/json',
         },
         body,
-        retry: { safeToRetry: false, nowMs },
+        retry: { safeToRetry: false, monotonicNowMs, nowMs: wallClockNowMs },
       },
       ctx,
     );
@@ -791,7 +800,7 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
       expiresInSec,
       Math.max(OAUTH_MIN_REFRESH_SECONDS, expiresInSec - OAUTH_REFRESH_BUFFER_SECONDS),
     );
-    const issuedAtMs = nowMs();
+    const issuedAtMs = monotonicNowMs();
     const nextToken: CachedShopifyToken = {
       token: response.json.access_token.trim(),
       refreshAtMs: issuedAtMs + refreshDelaySec * 1000,
@@ -804,9 +813,9 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
   return {
     supportsRefresh: true,
     async getToken(ctx, options = {}) {
-      const deadlineCtx = withShopifyToolDeadline(ctx, nowMs);
+      const deadlineCtx = withShopifyToolDeadline(ctx, monotonicNowMs);
       while (true) {
-        const currentTime = nowMs();
+        const currentTime = monotonicNowMs();
         if (!options.forceRefresh && cached && currentTime < cached.refreshAtMs) {
           return cached.token;
         }
@@ -819,7 +828,7 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
         ) {
           return cached.token;
         }
-        const remainingWaitMs = getRemainingBudgetMs(deadlineCtx, nowMs);
+        const remainingWaitMs = getRemainingBudgetMs(deadlineCtx, monotonicNowMs);
         if (remainingWaitMs <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify oauth token acquisition timed out', {
             provider: 'shopify',
@@ -848,7 +857,7 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
             const onAbort = (): void => onTimeoutOrAbort('shopify oauth token acquisition aborted');
             const timer = setTimeout(
               () => onTimeoutOrAbort('shopify oauth token acquisition timed out'),
-              remainingWaitMs,
+              Math.max(1, Math.ceil(remainingWaitMs)),
             );
             if (typeof timer.unref === 'function') timer.unref();
             deadlineCtx.signal.addEventListener('abort', onAbort, { once: true });
@@ -857,7 +866,7 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
                 if (settled) return;
                 settled = true;
                 cleanup();
-                if (getRemainingBudgetMs(deadlineCtx, nowMs) <= 0 || deadlineCtx.signal.aborted) {
+                if (getRemainingBudgetMs(deadlineCtx, monotonicNowMs) <= 0 || deadlineCtx.signal.aborted) {
                   reject(
                     new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify oauth token acquisition timed out', {
                       provider: 'shopify',
@@ -882,7 +891,7 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
             err instanceof CommerceMcpError &&
             err.code === 'UPSTREAM_TIMEOUT' &&
             !deadlineCtx.signal.aborted &&
-            getRemainingBudgetMs(deadlineCtx, nowMs) > 0 &&
+            getRemainingBudgetMs(deadlineCtx, monotonicNowMs) > 0 &&
             inFlight !== pending
           ) {
             continue;
@@ -1009,6 +1018,51 @@ export function computeShopifyThrottleWaitMs(
   );
 }
 
+type ShopifyGraphqlOperationKind = 'read' | 'mutation';
+
+interface ShopifyPreExecutionThrottleCheck {
+  readonly isStrictPreExecutionThrottle: boolean;
+  readonly hasGraphqlErrors: boolean;
+  readonly firstErrorMessage?: string;
+  readonly costEvidence: ShopifyGraphqlCostEvidence;
+}
+
+function inspectShopifyGraphqlThrottlePayload(
+  payload: unknown,
+): ShopifyPreExecutionThrottleCheck {
+  if (!isObject(payload)) {
+    return {
+      isStrictPreExecutionThrottle: false,
+      hasGraphqlErrors: false,
+      costEvidence: { hasExecutionEvidence: false },
+    };
+  }
+  const gqlErrors = payload.errors;
+  if (!Array.isArray(gqlErrors) || gqlErrors.length === 0) {
+    return {
+      isStrictPreExecutionThrottle: false,
+      hasGraphqlErrors: false,
+      costEvidence: parseShopifyGraphqlCostEvidence(payload),
+    };
+  }
+  const costEvidence = parseShopifyGraphqlCostEvidence(payload);
+  const isStrictPreExecutionThrottle =
+    gqlErrors.every(isStrictPreExecutionThrottleError) &&
+    hasNoResolvedGraphqlData(payload.data) &&
+    !costEvidence.hasExecutionEvidence;
+  const first = gqlErrors[0];
+  const firstErrorMessage =
+    isObject(first) && typeof first.message === 'string' && first.message.trim()
+      ? first.message.trim()
+      : 'GraphQL error';
+  return {
+    isStrictPreExecutionThrottle,
+    hasGraphqlErrors: true,
+    firstErrorMessage,
+    costEvidence,
+  };
+}
+
 async function shopifyGraphql(
   cfg: ShopifyProviderConfig,
   tokenManager: ShopifyTokenManager,
@@ -1016,13 +1070,15 @@ async function shopifyGraphql(
   variables: Record<string, unknown>,
   ctx: ToolCallContext,
   action: string,
+  operationKind: ShopifyGraphqlOperationKind,
 ): Promise<Record<string, unknown>> {
   const base = cfg.baseUrl ?? `https://${cfg.shopDomain}`;
   const url = `${base}/admin/api/${encodeURIComponent(cfg.apiVersion)}/graphql.json`;
-  const nowMs = cfg.nowMs ?? (() => Date.now());
+  const monotonicNowMs = getShopifyMonotonicNowMs(cfg);
+  const wallClockNowMs = getShopifyWallClockNowMs(cfg);
   const sleep = cfg.sleepMs ?? ((ms: number, signal: AbortSignal) => sleepWithAbortSignal(ms, signal, 'shopify', 'GraphQL throttle backoff'));
   const maxAttempts = Math.max(1, Math.min(Math.trunc(cfg.maxThrottleAttempts ?? DEFAULT_SHOPIFY_THROTTLE_ATTEMPTS), 5));
-  const deadlineCtx = withShopifyToolDeadline(ctx, nowMs);
+  const deadlineCtx = withShopifyToolDeadline(ctx, monotonicNowMs);
   const deadlineMs = deadlineCtx.deadlineMs;
 
   const sendOnce = (accessToken: string, remainingTimeoutMs: number) =>
@@ -1037,19 +1093,19 @@ async function shopifyGraphql(
           'x-shopify-access-token': accessToken,
         },
         body: JSON.stringify({ query, variables }),
-        retry: { safeToRetry: false, nowMs },
+        retry: { safeToRetry: false, monotonicNowMs, nowMs: wallClockNowMs },
       },
       { ...deadlineCtx, timeoutMs: remainingTimeoutMs },
     );
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const remainingBeforeAuth = deadlineMs - nowMs();
+    const remainingBeforeAuth = deadlineMs - monotonicNowMs();
     if (remainingBeforeAuth <= 0 || deadlineCtx.signal.aborted) {
       throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
     }
 
     let token = await tokenManager.getToken({ ...deadlineCtx, timeoutMs: remainingBeforeAuth });
-    const remainingBeforeSend = deadlineMs - nowMs();
+    const remainingBeforeSend = deadlineMs - monotonicNowMs();
     if (remainingBeforeSend <= 0 || deadlineCtx.signal.aborted) {
       throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
     }
@@ -1058,7 +1114,7 @@ async function shopifyGraphql(
     try {
       response = await sendOnce(token, remainingBeforeSend);
       if (response.status === 401 && tokenManager.supportsRefresh) {
-        const remainingBeforeRefresh = deadlineMs - nowMs();
+        const remainingBeforeRefresh = deadlineMs - monotonicNowMs();
         if (remainingBeforeRefresh <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
         }
@@ -1066,29 +1122,51 @@ async function shopifyGraphql(
           { ...deadlineCtx, timeoutMs: remainingBeforeRefresh },
           { forceRefresh: true, failedToken: token },
         );
-        const remainingAfterRefresh = deadlineMs - nowMs();
+        const remainingAfterRefresh = deadlineMs - monotonicNowMs();
         if (remainingAfterRefresh <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
         }
         response = await sendOnce(token, remainingAfterRefresh);
       }
     } catch (error) {
-      // HTTP 429 from Shopify edge is a pre-execution rejection; retry within remaining budget if retryAfterMs fits.
-      if (
-        error instanceof CommerceMcpError &&
-        error.code === 'UPSTREAM_RATE_LIMITED' &&
-        attempt < maxAttempts
-      ) {
-        const waitMs = error.retryAfterMs ?? DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS * (2 ** (attempt - 1));
-        const budgetLeft = deadlineMs - nowMs();
+      if (error instanceof CommerceMcpError && error.code === 'UPSTREAM_RATE_LIMITED') {
+        const check = inspectShopifyGraphqlThrottlePayload(error.responseJson);
+        if (check.hasGraphqlErrors && !check.isStrictPreExecutionThrottle) {
+          throw new CommerceMcpError(
+            'UPSTREAM_GRAPHQL_ERROR',
+            `shopify ${action}: ${check.firstErrorMessage ?? 'GraphQL error'}`,
+            { provider: 'shopify', status: error.status ?? 429 },
+          );
+        }
+        const canRetryRateLimit = operationKind === 'read' || check.isStrictPreExecutionThrottle;
+        if (!canRetryRateLimit) {
+          throw error;
+        }
+        const costWaitMs = check.costEvidence.throttleCost
+          ? computeShopifyThrottleWaitMsFromEvidence(check.costEvidence)
+          : undefined;
+        const fallbackWaitMs = DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS * (2 ** (attempt - 1));
+        const waitMs =
+          error.retryAfterMs !== undefined && costWaitMs !== undefined
+            ? Math.max(error.retryAfterMs, costWaitMs)
+            : error.retryAfterMs ?? costWaitMs ?? fallbackWaitMs;
+        const budgetLeft = deadlineMs - monotonicNowMs();
         if (budgetLeft <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
         }
-        if (waitMs < budgetLeft) {
-          const waitSignal = AbortSignal.any([deadlineCtx.signal, AbortSignal.timeout(budgetLeft)]);
+        if (attempt < maxAttempts && waitMs < budgetLeft) {
+          const waitSignal = AbortSignal.any([
+            deadlineCtx.signal,
+            AbortSignal.timeout(Math.max(1, Math.ceil(budgetLeft))),
+          ]);
           await sleep(waitMs, waitSignal);
           continue;
         }
+        throw new CommerceMcpError(
+          'UPSTREAM_RATE_LIMITED',
+          `shopify ${action}: GraphQL request throttled`,
+          { provider: 'shopify', status: 429, retryAfterMs: waitMs },
+        );
       }
       throw error;
     }
@@ -1100,24 +1178,22 @@ async function shopifyGraphql(
         status: response.status,
       });
     }
-    const gqlErrors = response.json.errors;
-    if (Array.isArray(gqlErrors) && gqlErrors.length > 0) {
-      const costEvidence = parseShopifyGraphqlCostEvidence(response.json);
-      const isPreExecutionThrottle =
-        gqlErrors.every(isStrictPreExecutionThrottleError) &&
-        hasNoResolvedGraphqlData(response.json.data) &&
-        !costEvidence.hasExecutionEvidence;
-      if (isPreExecutionThrottle) {
+    const check = inspectShopifyGraphqlThrottlePayload(response.json);
+    if (check.hasGraphqlErrors) {
+      if (check.isStrictPreExecutionThrottle) {
         const waitMs = computeShopifyThrottleWaitMsFromEvidence(
-          costEvidence,
+          check.costEvidence,
           DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS * (2 ** (attempt - 1)),
         );
-        const budgetLeft = deadlineMs - nowMs();
+        const budgetLeft = deadlineMs - monotonicNowMs();
         if (budgetLeft <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
         }
         if (attempt < maxAttempts && waitMs < budgetLeft) {
-          const waitSignal = AbortSignal.any([deadlineCtx.signal, AbortSignal.timeout(budgetLeft)]);
+          const waitSignal = AbortSignal.any([
+            deadlineCtx.signal,
+            AbortSignal.timeout(Math.max(1, Math.ceil(budgetLeft))),
+          ]);
           await sleep(waitMs, waitSignal);
           continue;
         }
@@ -1127,9 +1203,11 @@ async function shopifyGraphql(
           { provider: 'shopify', status: 429, retryAfterMs: waitMs },
         );
       }
-      const first = gqlErrors[0];
-      const msg = isObject(first) && typeof first.message === 'string' ? first.message : 'GraphQL error';
-      throw new CommerceMcpError('UPSTREAM_GRAPHQL_ERROR', `shopify ${action}: ${msg}`, { provider: 'shopify' });
+      throw new CommerceMcpError(
+        'UPSTREAM_GRAPHQL_ERROR',
+        `shopify ${action}: ${check.firstErrorMessage ?? 'GraphQL error'}`,
+        { provider: 'shopify' },
+      );
     }
     return isObject(response.json.data) ? response.json.data : {};
   }
@@ -1141,14 +1219,15 @@ async function shopifyGraphql(
 }
 
 export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string, ToolHandler> {
-  const nowMs = cfg.nowMs ?? (() => Date.now());
+  const monotonicNowMs = getShopifyMonotonicNowMs(cfg);
   const tokenManager = createShopifyTokenManager(cfg);
   const runGraphql = (
     query: string,
     variables: Record<string, unknown>,
     ctx: ToolCallContext,
     action: string,
-  ) => shopifyGraphql(cfg, tokenManager, query, variables, ctx, action);
+    operationKind: ShopifyGraphqlOperationKind,
+  ) => shopifyGraphql(cfg, tokenManager, query, variables, ctx, action, operationKind);
 
   const handlers: Record<string, ToolHandler> = {
     async shopify_get_order(args, ctx) {
@@ -1192,6 +1271,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: gid },
         ctx,
         'shopify_get_order',
+        'read',
       );
       const order = data.order;
       if (!isObject(order)) {
@@ -1318,8 +1398,8 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           }));
         const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
         const hasNextPage = pageInfo.hasNextPage === true;
-        const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim()
-          ? pageInfo.endCursor.trim()
+        const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.length > 0
+          ? pageInfo.endCursor
           : undefined;
         return { items, hasNextPage, endCursor };
       };
@@ -1347,6 +1427,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           { id: gid, after: foCursor },
           ctx,
           'shopify_get_order_fulfillment_orders_page',
+          'read',
         );
         foPagesFetched += 1;
         const nextOrder = isObject(nextFoData.order) ? nextFoData.order : undefined;
@@ -1400,8 +1481,8 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
     async shopify_list_orders(args, ctx) {
       const first = parseBoundedIntArg(args.limit, 'limit', 25, 1, 250);
-      const after = typeof args.cursor === 'string' && args.cursor.trim()
-        ? assertOpaqueCursorInputLength('shopify', 'cursor', args.cursor.trim())
+      const after = typeof args.cursor === 'string' && args.cursor.length > 0
+        ? assertOpaqueCursorInputLength('shopify', 'cursor', args.cursor)
         : undefined;
       const filterParts: string[] = [];
       if (typeof args.query === 'string' && args.query.trim()) {
@@ -1441,6 +1522,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { first, ...(after ? { after } : {}), ...(queryFilter ? { query: queryFilter } : {}) },
         ctx,
         'shopify_list_orders',
+        'read',
       );
       const conn = isObject(data.orders) ? data.orders : {};
       const edges = Array.isArray(conn.edges) ? conn.edges : [];
@@ -1475,6 +1557,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: toShopifyGid('Order', orderId), tags: [tag] },
         ctx,
         'shopify_add_order_tag',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'tagsAdd', 'shopify_add_order_tag');
       checkUserErrors(payload.userErrors, 'shopify_add_order_tag');
@@ -1492,6 +1575,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: toShopifyGid('Order', orderId), tags },
         ctx,
         'shopify_remove_order_tags',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'tagsRemove', 'shopify_remove_order_tags');
       checkUserErrors(payload.userErrors, 'shopify_remove_order_tags');
@@ -1509,6 +1593,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { input: { id: toShopifyGid('Order', orderId), note } },
         ctx,
         'shopify_update_order_note',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'orderUpdate', 'shopify_update_order_note');
       checkUserErrors(payload.userErrors, 'shopify_update_order_note');
@@ -1534,6 +1619,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         },
         ctx,
         'shopify_hold_fulfillment_order',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'fulfillmentOrderHold', 'shopify_hold_fulfillment_order');
       checkUserErrors(payload.userErrors, 'shopify_hold_fulfillment_order');
@@ -1588,6 +1674,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
             { id: toShopifyGid('FulfillmentOrder', foId) },
             ctx,
             'shopify_release_fulfillment_order_hold',
+            'mutation',
           )
         : await runGraphql(
             `mutation FulfillmentOrderReleaseHold($id: ID!, $holdIds: [ID!]) {
@@ -1599,6 +1686,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
             { id: toShopifyGid('FulfillmentOrder', foId), holdIds: resolvedHoldIds },
             ctx,
             'shopify_release_fulfillment_order_hold',
+            'mutation',
           );
       const payload = requireMutationPayload(
         data,
@@ -1629,6 +1717,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { orderId: toShopifyGid('Order', orderId), reason, restock, notifyCustomer },
         ctx,
         'shopify_cancel_order',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'orderCancel', 'shopify_cancel_order');
       checkUserErrors(payload.orderCancelUserErrors, 'shopify_cancel_order');
@@ -1640,15 +1729,18 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         const pollDelayMs = cfg.jobPollDelayMs ?? 250;
         const sleepPoll = cfg.sleepMs ?? sleepWithSignal;
         for (let attempt = 0; attempt < 3 && !jobDone; attempt += 1) {
-          const remainingBeforeSleep = getRemainingBudgetMs(ctx, nowMs);
+          const remainingBeforeSleep = getRemainingBudgetMs(ctx, monotonicNowMs);
           if (remainingBeforeSleep <= 0 || ctx.signal.aborted || pollDelayMs >= remainingBeforeSleep) {
             throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify shopify_cancel_order timed out while polling job', {
               provider: 'shopify',
             });
           }
-          const sleepSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(remainingBeforeSleep)]);
+          const sleepSignal = AbortSignal.any([
+            ctx.signal,
+            AbortSignal.timeout(Math.max(1, Math.ceil(remainingBeforeSleep))),
+          ]);
           await sleepPoll(pollDelayMs, sleepSignal);
-          const remainingBeforePoll = getRemainingBudgetMs(ctx, nowMs);
+          const remainingBeforePoll = getRemainingBudgetMs(ctx, monotonicNowMs);
           if (remainingBeforePoll <= 0 || ctx.signal.aborted) {
             throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify shopify_cancel_order timed out while polling job', {
               provider: 'shopify',
@@ -1661,6 +1753,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
             { id: jobId },
             ctx,
             'shopify_cancel_order_job',
+            'read',
           );
           const polledJob = isObject(jobData.job) ? jobData.job : {};
           if (polledJob.done === true) {
@@ -1703,6 +1796,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { input },
         ctx,
         'shopify_create_draft_order',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'draftOrderCreate', 'shopify_create_draft_order');
       checkUserErrors(payload.userErrors, 'shopify_create_draft_order');
@@ -1731,6 +1825,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: toShopifyGid('Order', orderId), ...(Object.keys(email).length > 0 ? { email } : {}) },
         ctx,
         'shopify_send_order_invoice',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'orderInvoiceSend', 'shopify_send_order_invoice');
       checkUserErrors(payload.userErrors, 'shopify_send_order_invoice');
@@ -1751,6 +1846,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: gid },
         ctx,
         'shopify_get_customer',
+        'read',
       );
       const customer = data.customer;
       if (!isObject(customer)) {
@@ -1795,6 +1891,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: toShopifyGid('Customer', customerId), tags },
         ctx,
         'shopify_add_customer_tags',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'tagsAdd', 'shopify_add_customer_tags');
       checkUserErrors(payload.userErrors, 'shopify_add_customer_tags');
@@ -1812,6 +1909,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: toShopifyGid('Customer', customerId), tags },
         ctx,
         'shopify_remove_customer_tags',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'tagsRemove', 'shopify_remove_customer_tags');
       checkUserErrors(payload.userErrors, 'shopify_remove_customer_tags');
@@ -1828,6 +1926,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: gid },
         ctx,
         'shopify_get_product',
+        'read',
       );
       const product = data.product;
       if (!isObject(product)) {
@@ -1859,6 +1958,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: toShopifyGid('Product', productId), tags },
         ctx,
         'shopify_add_product_tags',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'tagsAdd', 'shopify_add_product_tags');
       checkUserErrors(payload.userErrors, 'shopify_add_product_tags');
@@ -1876,6 +1976,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: toShopifyGid('Product', productId), tags },
         ctx,
         'shopify_remove_product_tags',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'tagsRemove', 'shopify_remove_product_tags');
       checkUserErrors(payload.userErrors, 'shopify_remove_product_tags');
@@ -1899,6 +2000,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { metafields: [{ ownerId, namespace, key, type, value }] },
         ctx,
         'shopify_set_metafield',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'metafieldsSet', 'shopify_set_metafield');
       checkUserErrors(payload.userErrors, 'shopify_set_metafield');
@@ -1923,7 +2025,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     async shopify_graphql_request(args, ctx) {
       const query = String(args.query);
       const variables = isObject(args.variables) ? args.variables : {};
-      const data = await runGraphql(query, variables, ctx, 'shopify_graphql_request');
+      const data = await runGraphql(query, variables, ctx, 'shopify_graphql_request', 'mutation');
       const userErrors = collectShopifyUserErrors(data);
       if (userErrors.length > 0) {
         throw new CommerceMcpError(
@@ -1937,7 +2039,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
     async shopify_get_order_data(args, ctx) {
       const first = parseBoundedIntArg(args.max_items, 'max_items', 50, 1, 250);
-      const after = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
+      const after = typeof args.after === 'string' && args.after.length > 0
+        ? assertOpaqueCursorInputLength('shopify', 'after', args.after)
+        : undefined;
       const queryFilter = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
       const sortKey = typeof args.sort_by === 'string' && args.sort_by.trim() ? args.sort_by.trim().toUpperCase() : undefined;
       const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
@@ -1963,6 +2067,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         },
         ctx,
         'shopify_get_order_data',
+        'read',
       );
       const conn = isObject(data.orders) ? data.orders : {};
       const nodes = extractConnectionNodes(conn);
@@ -1989,9 +2094,10 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         });
       const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
       const hasNextPage = pageInfo.hasNextPage === true;
-      const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim()
-        ? pageInfo.endCursor.trim()
-        : null;
+      const rawEndCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.length > 0
+        ? pageInfo.endCursor
+        : undefined;
+      const endCursor = assertOpaqueCursorLength('shopify', 'end_cursor', rawEndCursor) ?? null;
       return {
         orders,
         count: orders.length,
@@ -2054,6 +2160,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: orderGid },
         ctx,
         'shopify_capture_payment_lookup',
+        'read',
       );
       const order = txData.order;
       if (!isObject(order)) {
@@ -2329,6 +2436,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         },
         ctx,
         'shopify_capture_payment',
+        'mutation',
       );
       const payload = requireMutationPayload(captureData, 'orderCapture', 'shopify_capture_payment');
       checkUserErrors(payload.userErrors, 'shopify_capture_payment');
@@ -2418,6 +2526,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { id: orderGid },
         ctx,
         'shopify_add_order_line_item_begin',
+        'mutation',
       );
       const beginPayload = requireMutationPayload(beginData, 'orderEditBegin', 'shopify_add_order_line_item');
       checkUserErrors(beginPayload.userErrors, 'shopify_add_order_line_item');
@@ -2440,6 +2549,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         },
         ctx,
         'shopify_add_order_line_item_add_variant',
+        'mutation',
       );
       const addPayload = requireMutationPayload(addData, 'orderEditAddVariant', 'shopify_add_order_line_item');
       checkUserErrors(addPayload.userErrors, 'shopify_add_order_line_item');
@@ -2459,6 +2569,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         },
         ctx,
         'shopify_add_order_line_item_commit',
+        'mutation',
       );
       const commitPayload = requireMutationPayload(commitData, 'orderEditCommit', 'shopify_add_order_line_item');
       checkUserErrors(commitPayload.userErrors, 'shopify_add_order_line_item');
@@ -2485,6 +2596,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { input: { id: orderGid } },
         ctx,
         'shopify_archive_order',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'orderClose', 'shopify_archive_order');
       checkUserErrors(payload.userErrors, 'shopify_archive_order');
@@ -2498,7 +2610,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
     async shopify_get_product_data(args, ctx) {
       const first = parseBoundedIntArg(args.max_items, 'max_items', 50, 1, 250);
-      const after = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
+      const after = typeof args.after === 'string' && args.after.length > 0
+        ? assertOpaqueCursorInputLength('shopify', 'after', args.after)
+        : undefined;
       const queryFilter = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
       const sortKey = typeof args.sort_by === 'string' && args.sort_by.trim() ? args.sort_by.trim().toUpperCase() : undefined;
       const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
@@ -2523,6 +2637,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         },
         ctx,
         'shopify_get_product_data',
+        'read',
       );
       const conn = isObject(data.products) ? data.products : {};
       const nodes = extractConnectionNodes(conn);
@@ -2542,9 +2657,10 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         }));
       const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
       const hasNextPage = pageInfo.hasNextPage === true;
-      const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim()
-        ? pageInfo.endCursor.trim()
-        : null;
+      const rawEndCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.length > 0
+        ? pageInfo.endCursor
+        : undefined;
+      const endCursor = assertOpaqueCursorLength('shopify', 'end_cursor', rawEndCursor) ?? null;
       return {
         products,
         count: products.length,
@@ -2557,7 +2673,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const INVENTORY_LEVELS_PAGE_SIZE = 100;
       const MAX_INVENTORY_LEVEL_PAGES = 20;
       const first = parseBoundedIntArg(args.max_items, 'max_items', 50, 1, 250);
-      const after = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
+      const after = typeof args.after === 'string' && args.after.length > 0
+        ? assertOpaqueCursorInputLength('shopify', 'after', args.after)
+        : undefined;
       const queryFilter = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
       const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
 
@@ -2608,6 +2726,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         },
         ctx,
         'shopify_get_inventory_data',
+        'read',
       );
       const conn = isObject(data.inventoryItems) ? data.inventoryItems : {};
       const nodes = extractConnectionNodes(conn).filter(
@@ -2625,8 +2744,8 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
             : {};
         let itemHasNextPage = initialLevelPageInfo.hasNextPage === true;
         let levelCursor =
-          typeof initialLevelPageInfo.endCursor === 'string' && initialLevelPageInfo.endCursor.trim()
-            ? initialLevelPageInfo.endCursor.trim()
+          typeof initialLevelPageInfo.endCursor === 'string' && initialLevelPageInfo.endCursor.length > 0
+            ? initialLevelPageInfo.endCursor
             : undefined;
         let pagesFetched = 1;
         let itemLocationsComplete = true;
@@ -2653,6 +2772,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
             { id: itemGid, after: levelCursor },
             ctx,
             'shopify_get_inventory_data_levels',
+            'read',
           );
           pagesFetched += 1;
           const nextItem = isObject(pageData.inventoryItem) ? pageData.inventoryItem : undefined;
@@ -2664,8 +2784,8 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           const nextPageInfo = isObject(nextItem.inventoryLevels.pageInfo) ? nextItem.inventoryLevels.pageInfo : {};
           itemHasNextPage = nextPageInfo.hasNextPage === true;
           const nextCursor =
-            typeof nextPageInfo.endCursor === 'string' && nextPageInfo.endCursor.trim()
-              ? nextPageInfo.endCursor.trim()
+            typeof nextPageInfo.endCursor === 'string' && nextPageInfo.endCursor.length > 0
+              ? nextPageInfo.endCursor
               : undefined;
           if (itemHasNextPage && (!nextCursor || nextCursor === levelCursor)) {
             itemLocationsComplete = false;
@@ -2689,9 +2809,10 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       }
       const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
       const hasNextPage = pageInfo.hasNextPage === true;
-      const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim()
-        ? pageInfo.endCursor.trim()
-        : null;
+      const rawEndCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.length > 0
+        ? pageInfo.endCursor
+        : undefined;
+      const endCursor = assertOpaqueCursorLength('shopify', 'end_cursor', rawEndCursor) ?? null;
       return {
         inventory_items: inventoryItems,
         count: inventoryItems.length,
@@ -2722,6 +2843,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           { id: productGid, input: [{ publicationId: publicationGid }] },
           ctx,
           'shopify_hide_product',
+          'mutation',
         );
         const payload = requireMutationPayload(data, 'publishableUnpublish', 'shopify_hide_product');
         checkUserErrors(payload.userErrors, 'shopify_hide_product');
@@ -2745,6 +2867,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { product: { id: productGid, status: 'DRAFT' } },
         ctx,
         'shopify_hide_product',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'productUpdate', 'shopify_hide_product');
       checkUserErrors(payload.userErrors, 'shopify_hide_product');
@@ -2776,6 +2899,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           { id: productGid, input: [{ publicationId: publicationGid }] },
           ctx,
           'shopify_publish_product',
+          'mutation',
         );
         const payload = requireMutationPayload(data, 'publishablePublish', 'shopify_publish_product');
         checkUserErrors(payload.userErrors, 'shopify_publish_product');
@@ -2799,6 +2923,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         { product: { id: productGid, status: 'ACTIVE' } },
         ctx,
         'shopify_publish_product',
+        'mutation',
       );
       const payload = requireMutationPayload(data, 'productUpdate', 'shopify_publish_product');
       checkUserErrors(payload.userErrors, 'shopify_publish_product');
@@ -2813,7 +2938,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
   const deadlineWrapped: Record<string, ToolHandler> = {};
   for (const [toolName, handler] of Object.entries(handlers)) {
-    deadlineWrapped[toolName] = (args, ctx) => handler(args, withShopifyToolDeadline(ctx, nowMs));
+    deadlineWrapped[toolName] = (args, ctx) => handler(args, withShopifyToolDeadline(ctx, monotonicNowMs));
   }
   return deadlineWrapped;
 }

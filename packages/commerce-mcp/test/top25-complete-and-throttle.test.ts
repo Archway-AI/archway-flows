@@ -3402,3 +3402,825 @@ test('V20-P2-09: salesforce_search_contacts preserves email-less contacts with e
     { contact_id: '003000000000003AAA', account_id: '001000000000001AAA', email: null, name: 'Blank Email Third' },
   ]);
 });
+
+// =============================================================================
+// Part 5: Astra v21 Regression Coverage (V21-P1-01, V21-P1-06, V21-P2-03..05)
+// =============================================================================
+
+test('V21-P1-01: Shopify never retries ambiguously executed or opaque HTTP 429 mutations, while pre-execution 429 THROTTLED and read queries retry cleanly', async (t) => {
+  // 0. boundedHttpFetch preserves bounded JSON body on HTTP 429 CommerceMcpError and enforces maxResponseBytes
+  const executedBody = {
+    errors: [
+      {
+        message: 'throttled',
+        extensions: { code: 'THROTTLED', cost: { actualQueryCost: 8 } },
+      },
+    ],
+  };
+  await assert.rejects(
+    () =>
+      boundedHttpFetch(
+        'shopify',
+        'https://shop.myshopify.com/admin/api/2026-10/graphql.json',
+        { method: 'POST', body: '{}', retry: { safeToRetry: false } },
+        makeToolCtx(async () => new Response(JSON.stringify(executedBody), { status: 429, headers: { 'retry-after': '0' } })),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof CommerceMcpError);
+      assert.equal(err.code, 'UPSTREAM_RATE_LIMITED');
+      assert.equal(err.status, 429);
+      assert.equal(err.retryAfterMs, 0);
+      assert.deepEqual(err.responseJson, executedBody);
+      return true;
+    },
+  );
+  await assert.rejects(
+    () =>
+      boundedHttpFetch(
+        'shopify',
+        'https://shop.myshopify.com/admin/api/2026-10/graphql.json',
+        { method: 'POST', body: '{}', retry: { safeToRetry: false } },
+        makeToolCtx(
+          async () => new Response('x'.repeat(2048), { status: 429 }),
+          { maxResponseBytes: 512 },
+        ),
+      ),
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'RESPONSE_TOO_LARGE',
+  );
+
+  const token = 'v21-p101-shopify-429-token-0123456789';
+
+  // 1. Astra exact counterexample on shopify_send_order_invoice: BOTH HTTP 200 AND HTTP 429 with actualQueryCost: 8 -> fetchCalls === 1
+  for (const status of [200, 429] as const) {
+    let fetchCalls = 0;
+    const stub = await startStubHttpServer(() => {
+      fetchCalls += 1;
+      return {
+        status,
+        headers: status === 429 ? { 'retry-after': '0' } : undefined,
+        body: executedBody,
+      };
+    });
+    t.after(() => stub.close());
+
+    const baseCfg = loadCommerceMcpConfigFromEnv({
+      HOST: '127.0.0.1',
+      PORT: '0',
+      COMMERCE_MCP_TOKEN: token,
+      SHOPIFY_SHOP_DOMAIN: `v21-p101-exec-${status}.myshopify.com`,
+      SHOPIFY_ACCESS_TOKEN: 'shpat_v21_p101',
+      SHOPIFY_API_BASE_URL: stub.url,
+    });
+    const started = await startCommerceMcpServer({
+      ...baseCfg,
+      providers: {
+        ...baseCfg.providers,
+        shopify: { ...baseCfg.providers.shopify!, sleepMs: async () => {} },
+      },
+    });
+    t.after(() => started.close());
+
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `v21-p101-invoice-${status}`,
+      method: 'tools/call',
+      params: { name: 'shopify_send_order_invoice', arguments: { order_id: '5001' } },
+    });
+    assert.equal(res.json.result.isError, true, `HTTP ${status} must fail`);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'UPSTREAM_GRAPHQL_ERROR', `HTTP ${status}`);
+    assert.equal(fetchCalls, 1, `HTTP ${status} with actualQueryCost: 8 MUST make exactly 1 submission`);
+  }
+
+  // 2. HTTP 429 with empty/opaque/non-JSON/ambiguous GraphQL body on non-idempotent mutation -> fetchCalls === 1
+  const opaqueOrAmbiguous429Cases: ReadonlyArray<{
+    readonly name: string;
+    readonly body: unknown;
+    readonly expectedCode: 'UPSTREAM_RATE_LIMITED' | 'UPSTREAM_GRAPHQL_ERROR';
+  }> = [
+    { name: 'empty-body', body: undefined, expectedCode: 'UPSTREAM_RATE_LIMITED' },
+    { name: 'plain-text-body', body: 'Too Many Requests', expectedCode: 'UPSTREAM_RATE_LIMITED' },
+    { name: 'non-graphql-json', body: { error: 'rate_limited' }, expectedCode: 'UPSTREAM_RATE_LIMITED' },
+    {
+      name: '429-with-path',
+      body: { errors: [{ message: 'Throttled', path: ['orderInvoiceSend'], extensions: { code: 'THROTTLED' } }] },
+      expectedCode: 'UPSTREAM_GRAPHQL_ERROR',
+    },
+    {
+      name: '429-with-non-empty-data',
+      body: {
+        data: { orderInvoiceSend: null },
+        errors: [{ message: 'Throttled', extensions: { code: 'THROTTLED', cost: { actualQueryCost: 0 } } }],
+      },
+      expectedCode: 'UPSTREAM_GRAPHQL_ERROR',
+    },
+    {
+      name: '429-with-mixed-errors',
+      body: {
+        errors: [
+          { message: 'Throttled', extensions: { code: 'THROTTLED' } },
+          { message: 'Order invoice already sent' },
+        ],
+      },
+      expectedCode: 'UPSTREAM_GRAPHQL_ERROR',
+    },
+  ];
+  for (const tc of opaqueOrAmbiguous429Cases) {
+    let fetchCalls = 0;
+    const stub = await startStubHttpServer(() => {
+      fetchCalls += 1;
+      return {
+        status: 429,
+        headers: { 'retry-after': '0' },
+        body: tc.body,
+      };
+    });
+    t.after(() => stub.close());
+
+    const baseCfg = loadCommerceMcpConfigFromEnv({
+      HOST: '127.0.0.1',
+      PORT: '0',
+      COMMERCE_MCP_TOKEN: token,
+      SHOPIFY_SHOP_DOMAIN: `v21-p101-${tc.name}.myshopify.com`,
+      SHOPIFY_ACCESS_TOKEN: 'shpat_v21_p101',
+      SHOPIFY_API_BASE_URL: stub.url,
+    });
+    const started = await startCommerceMcpServer({
+      ...baseCfg,
+      providers: {
+        ...baseCfg.providers,
+        shopify: { ...baseCfg.providers.shopify!, sleepMs: async () => {} },
+      },
+    });
+    t.after(() => started.close());
+
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `v21-p101-${tc.name}`,
+      method: 'tools/call',
+      params: { name: 'shopify_send_order_invoice', arguments: { order_id: '5001' } },
+    });
+    assert.equal(res.json.result.isError, true, tc.name);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, tc.expectedCode, tc.name);
+    assert.equal(fetchCalls, 1, `${tc.name}: non-idempotent mutation must NOT retry without strict pre-execution evidence`);
+  }
+
+  // 3. Positive control: HTTP 429 with strict pre-execution THROTTLED (actualQueryCost: 0, no path, no data) retries cleanly
+  let preExec429Calls = 0;
+  const preExec429Sleeps: number[] = [];
+  const preExec429Stub = await startStubHttpServer(() => {
+    preExec429Calls += 1;
+    if (preExec429Calls === 1) {
+      return {
+        status: 429,
+        headers: { 'retry-after': '0' },
+        body: {
+          data: null,
+          errors: [
+            {
+              message: 'Throttled',
+              extensions: {
+                code: 'THROTTLED',
+                cost: {
+                  actualQueryCost: 0,
+                  requestedQueryCost: 55,
+                  throttleStatus: { maximumAvailable: 2000, currentlyAvailable: 50, restoreRate: 100 },
+                },
+              },
+            },
+          ],
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        data: { orderInvoiceSend: { order: { id: 'gid://shopify/Order/5001' }, userErrors: [] } },
+      },
+    };
+  });
+  t.after(() => preExec429Stub.close());
+
+  const preExecCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'v21-p101-preexec-429.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_v21_p101',
+    SHOPIFY_API_BASE_URL: preExec429Stub.url,
+  });
+  const preExecServer = await startCommerceMcpServer({
+    ...preExecCfg,
+    providers: {
+      ...preExecCfg.providers,
+      shopify: {
+        ...preExecCfg.providers.shopify!,
+        sleepMs: async ms => {
+          preExec429Sleeps.push(ms);
+        },
+      },
+    },
+  });
+  t.after(() => preExecServer.close());
+
+  const preExecRes = await mcpRpc(preExecServer.url, token, {
+    jsonrpc: '2.0',
+    id: 'v21-p101-preexec-429-ok',
+    method: 'tools/call',
+    params: { name: 'shopify_send_order_invoice', arguments: { order_id: '5001' } },
+  });
+  assert.equal(preExecRes.json.result.isError, false, JSON.stringify(preExecRes.json.result));
+  assert.equal(preExec429Calls, 2);
+  assert.deepEqual(preExec429Sleeps, [50]);
+
+  // 4. Positive control: read-only query honors opaque HTTP 429 Retry-After cleanly
+  let read429Calls = 0;
+  const read429Sleeps: number[] = [];
+  const read429Stub = await startStubHttpServer(() => {
+    read429Calls += 1;
+    if (read429Calls === 1) {
+      return { status: 429, headers: { 'retry-after': '0.02' }, body: 'rate limited at edge' };
+    }
+    return {
+      status: 200,
+      body: {
+        data: {
+          product: { id: 'gid://shopify/Product/42', title: 'Widget', handle: 'widget', status: 'ACTIVE', tags: [] },
+        },
+      },
+    };
+  });
+  t.after(() => read429Stub.close());
+
+  const readCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'v21-p101-read-429.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_v21_p101',
+    SHOPIFY_API_BASE_URL: read429Stub.url,
+  });
+  const readServer = await startCommerceMcpServer({
+    ...readCfg,
+    providers: {
+      ...readCfg.providers,
+      shopify: {
+        ...readCfg.providers.shopify!,
+        sleepMs: async ms => {
+          read429Sleeps.push(ms);
+        },
+      },
+    },
+  });
+  t.after(() => readServer.close());
+
+  const readRes = await mcpRpc(readServer.url, token, {
+    jsonrpc: '2.0',
+    id: 'v21-p101-read-429-ok',
+    method: 'tools/call',
+    params: { name: 'shopify_get_product', arguments: { product_id: '42' } },
+  });
+  assert.equal(readRes.json.result.isError, false, JSON.stringify(readRes.json.result));
+  assert.equal(read429Calls, 2);
+  assert.deepEqual(read429Sleeps, [20]);
+});
+
+test('V21-P1-06: Shopify 257-char cursors round-trip across get_{order,product,inventory}_data and 4097-byte trailing-space cursors are rejected without trimming', async (t) => {
+  const cursor257 = `eyJsYXN0X2lkIjoxfQ_${'a'.repeat(238)}`;
+  assert.equal(cursor257.length, 257);
+  const spacedCursor = ` ${'k'.repeat(255)} `;
+  assert.equal(spacedCursor.length, 257);
+  const cursor4097WithTrailingSpace = `${'a'.repeat(4096)} `;
+  assert.equal(Buffer.byteLength(cursor4097WithTrailingSpace, 'utf8'), 4097);
+
+  const observedAfterVars: Record<string, string | undefined> = {};
+  const stub = await startStubHttpServer(req => {
+    const parsed = JSON.parse(req.body) as { query: string; variables?: Record<string, unknown> };
+    const after = typeof parsed.variables?.after === 'string' ? parsed.variables.after : undefined;
+    if (parsed.query.includes('GetOrderData')) {
+      observedAfterVars.shopify_get_order_data = after;
+      return {
+        body: {
+          data: {
+            orders: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/Order/5001',
+                  name: '#5001',
+                  email: 'a@b.test',
+                  tags: [],
+                  createdAt: '2026-01-01T00:00:00Z',
+                  displayFulfillmentStatus: 'UNFULFILLED',
+                  displayFinancialStatus: 'PAID',
+                  currentTotalPriceSet: { shopMoney: { amount: '12.34', currencyCode: 'USD' } },
+                },
+              }],
+              pageInfo: { hasNextPage: true, endCursor: cursor257 },
+            },
+          },
+        },
+      };
+    }
+    if (parsed.query.includes('GetProductData')) {
+      observedAfterVars.shopify_get_product_data = after;
+      return {
+        body: {
+          data: {
+            products: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/Product/6001',
+                  title: 'Espresso',
+                  handle: 'espresso',
+                  status: 'ACTIVE',
+                  totalInventory: 10,
+                  tags: [],
+                  vendor: 'Archway',
+                  productType: 'Coffee',
+                },
+              }],
+              pageInfo: { hasNextPage: true, endCursor: cursor257 },
+            },
+          },
+        },
+      };
+    }
+    if (parsed.query.includes('GetInventoryData')) {
+      observedAfterVars.shopify_get_inventory_data = after;
+      return {
+        body: {
+          data: {
+            inventoryItems: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/InventoryItem/7001',
+                  sku: 'SKU-7001',
+                  tracked: true,
+                  inventoryLevels: {
+                    edges: [{
+                      node: {
+                        id: 'gid://shopify/InventoryLevel/1',
+                        location: { id: 'gid://shopify/Location/101', name: 'PDX' },
+                        quantities: [{ name: 'available', quantity: 5 }],
+                      },
+                    }],
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                  },
+                },
+              }],
+              pageInfo: { hasNextPage: true, endCursor: cursor257 },
+            },
+          },
+        },
+      };
+    }
+    if (parsed.query.includes('ListOrders')) {
+      observedAfterVars.shopify_list_orders = after;
+      return {
+        body: {
+          data: {
+            orders: {
+              edges: [],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected Shopify query: ${parsed.query}`);
+  });
+  t.after(() => stub.close());
+
+  const token = 'v21-p106-shopify-cursor-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'v21-p106.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_v21_p106',
+    SHOPIFY_API_BASE_URL: stub.url,
+  }));
+  t.after(() => started.close());
+
+  // 1. 257-char cursor passes output schema validation AND next-page input schema validation on all 3 tools
+  for (const toolName of ['shopify_get_order_data', 'shopify_get_product_data', 'shopify_get_inventory_data'] as const) {
+    const schema = top25ByName.get(toolName)!;
+    const page1 = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `${toolName}-p1`,
+      method: 'tools/call',
+      params: { name: toolName, arguments: { max_items: 1 } },
+    });
+    assert.equal(page1.json.result.isError, false, JSON.stringify(page1.json.result));
+    const out1 = page1.json.result.structuredContent as { end_cursor: string | null };
+    assert.equal(out1.end_cursor, cursor257);
+    assert.equal(matchesJsonSchema(out1, schema.outputSchema!), true, `${toolName} outputSchema with 257-char end_cursor`);
+
+    const page2Args = { max_items: 1, after: out1.end_cursor };
+    assert.equal(matchesJsonSchema(page2Args, schema.inputSchema), true, `${toolName} inputSchema with 257-char after`);
+    const page2 = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `${toolName}-p2`,
+      method: 'tools/call',
+      params: { name: toolName, arguments: page2Args },
+    });
+    assert.equal(page2.json.result.isError, false, JSON.stringify(page2.json.result));
+    assert.equal(observedAfterVars[toolName], cursor257);
+  }
+
+  // 2. Direct handler invocation (bypassing MCP schema maxLength) MUST reject 4,097-byte trailing-space cursor BEFORE any trim
+  const shopifyHandlers = createShopifyHandlers({
+    shopDomain: 'v21-p106.myshopify.com',
+    accessToken: 'shpat_v21_p106',
+    apiVersion: '2026-10',
+    baseUrl: stub.url,
+  });
+  const reqCountBeforeReject = stub.requests.length;
+  await assert.rejects(
+    () => shopifyHandlers.shopify_list_orders!({ cursor: cursor4097WithTrailingSpace }, makeToolCtx(fetch)),
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'INVALID_ARGUMENTS',
+  );
+  for (const toolName of ['shopify_get_order_data', 'shopify_get_product_data', 'shopify_get_inventory_data'] as const) {
+    await assert.rejects(
+      () => shopifyHandlers[toolName]!({ after: cursor4097WithTrailingSpace }, makeToolCtx(fetch)),
+      (err: unknown) => err instanceof CommerceMcpError && err.code === 'INVALID_ARGUMENTS',
+    );
+  }
+  assert.equal(stub.requests.length, reqCountBeforeReject, '4097-byte trailing-space cursor must never hit upstream');
+
+  // 3. Opaque cursor with leading/trailing spaces (<= 4096 bytes) is forwarded verbatim without trimming
+  await shopifyHandlers.shopify_list_orders!({ cursor: spacedCursor }, makeToolCtx(fetch));
+  assert.equal(observedAfterVars.shopify_list_orders, spacedCursor, 'opaque cursor must never be trimmed');
+
+  // 4. Upstream >4096-byte endCursor on shopify_get_order_data rejects with UPSTREAM_ERROR
+  const hugeEndCursorStub = await startStubHttpServer(() => ({
+    body: {
+      data: {
+        orders: {
+          edges: [],
+          pageInfo: { hasNextPage: true, endCursor: '€'.repeat(1366) },
+        },
+      },
+    },
+  }));
+  t.after(() => hugeEndCursorStub.close());
+  const hugeHandlers = createShopifyHandlers({
+    shopDomain: 'v21-p106-huge.myshopify.com',
+    accessToken: 'shpat_v21_p106',
+    apiVersion: '2026-10',
+    baseUrl: hugeEndCursorStub.url,
+  });
+  await assert.rejects(
+    () => hugeHandlers.shopify_get_order_data!({ max_items: 1 }, makeToolCtx(fetch)),
+    (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_ERROR',
+  );
+
+  // 5. HubSpot also rejects 4097-byte trailing-space cursor BEFORE any trimming (zero upstream requests)
+  let hubspotFetchCalls = 0;
+  const hubspotRegistry = buildCommerceToolRegistry(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    HUBSPOT_ACCESS_TOKEN: 'hs_v21_tok',
+    HUBSPOT_API_BASE_URL: 'https://api.hubapi.com',
+  }));
+  const hsCtx = makeToolCtx(async () => {
+    hubspotFetchCalls += 1;
+    return new Response(JSON.stringify({ results: [] }), { status: 200 });
+  });
+  for (const hsTool of ['hubspot_search_contacts', 'hubspot_list_deals'] as const) {
+    await assert.rejects(
+      () => hubspotRegistry.tools.get(hsTool)!.execute({ cursor: cursor4097WithTrailingSpace }, hsCtx),
+      (err: unknown) => err instanceof CommerceMcpError && err.code === 'INVALID_ARGUMENTS',
+    );
+  }
+  assert.equal(hubspotFetchCalls, 0);
+});
+
+test('V21-P2-03: Postgres cancellation rejects promptly (<100ms) with UPSTREAM_TIMEOUT and release(true) when ROLLBACK stalls', async () => {
+  // 1. Controlled stalled-ROLLBACK fixture + abort signal on executeReadOnlySql AND postgres_query_readonly
+  for (const mode of ['executeReadOnlySql', 'postgres_query_readonly'] as const) {
+    let rollbackStarted!: () => void;
+    const rollbackStartedPromise = new Promise<void>(resolve => {
+      rollbackStarted = resolve;
+    });
+    let releaseStalledRollback!: () => void;
+    const releaseArgs: Array<boolean | Error | undefined> = [];
+    const stalledRollbackPool = {
+      async connect() {
+        return {
+          query(sql: string) {
+            if (sql.startsWith('BEGIN') || sql.startsWith('SET LOCAL')) {
+              return Promise.resolve({ rows: [] });
+            }
+            if (sql === 'ROLLBACK') {
+              rollbackStarted();
+              return new Promise<pg.QueryResult>(() => {
+                // Intentionally hangs until manually released
+              }).finally(() => {});
+            }
+            return Promise.resolve({ rows: [{ id: 'row_1', __archway_cursor_id: 'row_1' }] });
+          },
+          release(destroy?: boolean | Error) {
+            releaseArgs.push(destroy);
+            releaseStalledRollback?.();
+          },
+        };
+      },
+    } as unknown as pg.Pool;
+
+    let releaseCount = 0;
+    releaseStalledRollback = () => {
+      releaseCount += 1;
+    };
+
+    const ac = new AbortController();
+    const pgHandlers = createPostgresHandlers({ connectionString: 'postgres://mock/ro' }, stalledRollbackPool);
+    const callPromise = mode === 'executeReadOnlySql'
+      ? executeReadOnlySql(stalledRollbackPool, 'SELECT 1 AS id', [], {
+          signal: ac.signal,
+          timeoutMs: 5_000,
+          maxResponseBytes: 65_536,
+        })
+      : pgHandlers.postgres_query_readonly!(
+          { view_name: 'orders_ro', limit: 10 },
+          makeToolCtx(fetch, { signal: ac.signal, timeoutMs: 5_000 }),
+        );
+
+    await rollbackStartedPromise;
+    const abortStartedAt = performance.now();
+    ac.abort();
+
+    await assert.rejects(
+      () => callPromise,
+      (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_TIMEOUT',
+    );
+    const abortElapsedMs = performance.now() - abortStartedAt;
+    assert.ok(abortElapsedMs < 100, `${mode}: stalled ROLLBACK abort must reject in <100ms (elapsed=${abortElapsedMs.toFixed(1)}ms)`);
+    assert.deepEqual(releaseArgs, [true], `${mode}: must destroy client via release(true) exactly once`);
+    assert.equal(releaseCount, 1);
+  }
+
+  // 2. Stalled ROLLBACK without abort signal bounds cleanup timeout (<=250ms) and destroys client
+  let resolveNeverRollback!: (val: { rows: unknown[] }) => void;
+  const timeoutReleaseArgs: Array<boolean | Error | undefined> = [];
+  const hangingRollbackPool = {
+    async connect() {
+      return {
+        query(sql: string) {
+          if (sql === 'ROLLBACK') {
+            return new Promise<{ rows: unknown[] }>(resolve => {
+              resolveNeverRollback = resolve;
+            });
+          }
+          if (sql.startsWith('BEGIN') || sql.startsWith('SET LOCAL')) {
+            return Promise.resolve({ rows: [] });
+          }
+          return Promise.resolve({ rows: [{ id: 'row_ok' }] });
+        },
+        release(destroy?: boolean | Error) {
+          timeoutReleaseArgs.push(destroy);
+        },
+      };
+    },
+  } as unknown as pg.Pool;
+
+  const startedAt = performance.now();
+  const rows = await executeReadOnlySql(hangingRollbackPool, 'SELECT 1 AS id', [], {
+    signal: new AbortController().signal,
+    timeoutMs: 5_000,
+    maxResponseBytes: 65_536,
+  });
+  const elapsedMs = performance.now() - startedAt;
+  assert.deepEqual(rows, [{ id: 'row_ok' }]);
+  assert.deepEqual(timeoutReleaseArgs, [true]);
+  assert.ok(elapsedMs >= 200 && elapsedMs < 1_000, `bounded rollback cleanup expected ~250ms (elapsed=${elapsedMs.toFixed(1)}ms)`);
+  // Manually resolve stalled promise afterward to verify no double-release or unhandled rejection
+  resolveNeverRollback({ rows: [] });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(timeoutReleaseArgs, [true]);
+});
+
+test('V21-P2-04: Shopify deadlines and OAuth TTL use monotonic performance.now() unaffected by backward Date.now() jumps, while Retry-After HTTP-date uses wall clock', async (t) => {
+  // 1. Astra exact counterexample with real default monotonic performance.now():
+  //    100ms budget, 80ms elapsed, 50ms poll delay, while Date.now() jumps backward by 5,000ms -> STILL UPSTREAM_TIMEOUT
+  const originalDateNow = Date.now;
+  let wallClockOffsetMs = 0;
+  let pollQueries = 0;
+  const wallJumpStub = await startStubHttpServer(async req => {
+    const parsed = JSON.parse(req.body) as { query: string };
+    if (parsed.query.includes('orderCancel')) {
+      await new Promise(resolve => setTimeout(resolve, 80));
+      wallClockOffsetMs = -5_000;
+      return {
+        body: {
+          data: { orderCancel: { job: { id: 'gid://shopify/Job/999', done: false }, orderCancelUserErrors: [] } },
+        },
+      };
+    }
+    pollQueries += 1;
+    return { body: { data: { job: { id: 'gid://shopify/Job/999', done: true } } } };
+  });
+  t.after(() => wallJumpStub.close());
+
+  Date.now = () => originalDateNow() + wallClockOffsetMs;
+  try {
+    const handlers = createShopifyHandlers({
+      shopDomain: 'v21-p204-wall-jump.myshopify.com',
+      accessToken: 'shpat_v21_p204',
+      apiVersion: '2026-10',
+      baseUrl: wallJumpStub.url,
+      jobPollDelayMs: 50,
+    });
+    await assert.rejects(
+      () =>
+        handlers.shopify_cancel_order!(
+          { order_id: '5001', reason: 'CUSTOMER' },
+          makeToolCtx(fetch, { timeoutMs: 100 }),
+        ),
+      (err: unknown) => err instanceof CommerceMcpError && err.code === 'UPSTREAM_TIMEOUT',
+    );
+    assert.equal(pollQueries, 0, 'backward Date.now() jump must NOT grant extra poll budget');
+  } finally {
+    Date.now = originalDateNow;
+  }
+
+  // 2. Deterministic clock separation: monotonicNowMs (small uptime ms) governs deadline while wall-clock nowMs parses RFC 9110 HTTP-date Retry-After
+  let monoMs = 100;
+  const wallMs = Date.UTC(2026, 6, 1, 12, 0, 0);
+  let date429Calls = 0;
+  const recordedSleeps: number[] = [];
+  const httpDateStub = await startStubHttpServer(() => {
+    date429Calls += 1;
+    if (date429Calls === 1) {
+      return {
+        status: 429,
+        headers: { 'retry-after': 'Wed, 01 Jul 2026 12:00:01 GMT' },
+        body: 'rate limited',
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        data: { product: { id: 'gid://shopify/Product/42', title: 'Widget', handle: 'widget', status: 'ACTIVE', tags: [] } },
+      },
+    };
+  });
+  t.after(() => httpDateStub.close());
+
+  const sepHandlers = createShopifyHandlers({
+    shopDomain: 'v21-p204-http-date.myshopify.com',
+    accessToken: 'shpat_v21_p204_date',
+    apiVersion: '2026-10',
+    baseUrl: httpDateStub.url,
+    monotonicNowMs: () => monoMs,
+    nowMs: () => wallMs,
+    sleepMs: async ms => {
+      recordedSleeps.push(ms);
+      monoMs += ms;
+    },
+  });
+  const productRes = await sepHandlers.shopify_get_product!(
+    { product_id: '42' },
+    makeToolCtx(fetch, { timeoutMs: 5_000 }),
+  );
+  assert.equal(productRes.product_id, '42');
+  assert.equal(date429Calls, 2);
+  assert.deepEqual(recordedSleeps, [1_000], 'Retry-After HTTP-date must compute delta against wall clock, not monotonic uptime');
+
+  // 3. OAuth token expiry uses monotonic clock, unaffected by backward wall-clock Date.now() / nowMs() jumps
+  let oauthMonoMs = 1_000;
+  let oauthWallMs = Date.UTC(2026, 6, 1, 12, 0, 0);
+  let oauthExchanges = 0;
+  const oauthClockStub = await startStubHttpServer(req => {
+    if (req.url === '/admin/oauth/access_token') {
+      oauthExchanges += 1;
+      return { body: { access_token: `shpat_mono_${oauthExchanges}`, expires_in: 60 } };
+    }
+    return {
+      body: {
+        data: { product: { id: 'gid://shopify/Product/42', title: 'Widget', handle: 'widget', status: 'ACTIVE', tags: [] } },
+      },
+    };
+  });
+  t.after(() => oauthClockStub.close());
+
+  const oauthHandlers = createShopifyHandlers({
+    shopDomain: 'v21-p204-oauth.myshopify.com',
+    clientId: 'cid_mono',
+    clientSecret: 'csec_mono',
+    apiVersion: '2026-10',
+    baseUrl: oauthClockStub.url,
+    monotonicNowMs: () => oauthMonoMs,
+    nowMs: () => oauthWallMs,
+  });
+  await oauthHandlers.shopify_get_product!({ product_id: '42' }, makeToolCtx(fetch));
+  assert.equal(oauthExchanges, 1);
+
+  // Advance monotonic clock past 60s expiry while wall clock jumps backward by 1 hour -> MUST refresh token!
+  oauthMonoMs += 61_000;
+  oauthWallMs -= 3_600_000;
+  await oauthHandlers.shopify_get_product!({ product_id: '42' }, makeToolCtx(fetch));
+  assert.equal(oauthExchanges, 2, 'backward wall-clock jump must NOT prevent monotonic OAuth token refresh');
+});
+
+test('V21-P2-05: ShipStation strictly validates canonical positive safe-integer page cursors (1..1_000_000) without precision loss or Infinity', async (t) => {
+  let fetchCalls = 0;
+  const ssStub = await startStubHttpServer(req => {
+    fetchCalls += 1;
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const page = parsed.searchParams.get('page') ?? '1';
+    if (page === '1000000') {
+      return {
+        body: {
+          page: 1_000_000,
+          pages: 1_000_000,
+          orders: [{ orderId: 901, orderNumber: 'ORD-MAX', orderDate: '2026-06-01T00:00:00Z' }],
+        },
+      };
+    }
+    if (page === '999999') {
+      // Upstream claims out-of-range next page > 1_000_000 -> must reject with UPSTREAM_ERROR
+      return {
+        body: {
+          page: 1_000_000,
+          pages: 1_000_001,
+          orders: [{ orderId: 902, orderNumber: 'ORD-OVER', orderDate: '2026-06-01T00:00:00Z' }],
+        },
+      };
+    }
+    return {
+      body: {
+        page: Number(page),
+        pages: Number(page) + 1,
+        orders: [{ orderId: 101, orderNumber: `ORD-P${page}`, orderDate: '2026-06-01T00:00:00Z' }],
+      },
+    };
+  });
+  t.after(() => ssStub.close());
+
+  const token = 'v21-p205-shipstation-cursor-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHIPSTATION_API_KEY: 'ss_key_v21',
+    SHIPSTATION_API_SECRET: 'ss_secret_v21',
+    SHIPSTATION_API_BASE_URL: ssStub.url,
+  }));
+  t.after(() => started.close());
+
+  const digits309 = `1${'0'.repeat(308)}`;
+  assert.equal(digits309.length, 309);
+  const badCursors = [
+    '9007199254740993',
+    digits309,
+    '1000001',
+    '0',
+    '-1',
+    '01',
+    '0002',
+    ' 2 ',
+    '1e2',
+    'abc',
+  ];
+  for (const badCursor of badCursors) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `ss-bad-${badCursor.slice(0, 12)}`,
+      method: 'tools/call',
+      params: { name: 'shipstation_list_awaiting_shipments', arguments: { cursor: badCursor } },
+    });
+    assert.equal(res.json.result.isError, true, `expected INVALID_ARGUMENTS for "${badCursor.slice(0, 24)}"`);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'INVALID_ARGUMENTS', `cursor "${badCursor.slice(0, 24)}"`);
+  }
+  assert.equal(fetchCalls, 0, 'invalid ShipStation cursors MUST be rejected before any upstream fetch');
+
+  // Valid canonical positive integer page cursors succeed
+  const okPage1 = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'ss-ok-1',
+    method: 'tools/call',
+    params: { name: 'shipstation_list_awaiting_shipments', arguments: { cursor: '1' } },
+  });
+  assert.equal(okPage1.json.result.isError, false, JSON.stringify(okPage1.json.result));
+  assert.equal(okPage1.json.result.structuredContent.next_cursor, '2');
+
+  const okMax = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'ss-ok-max',
+    method: 'tools/call',
+    params: { name: 'shipstation_list_awaiting_shipments', arguments: { cursor: '1000000' } },
+  });
+  assert.equal(okMax.json.result.isError, false, JSON.stringify(okMax.json.result));
+  assert.equal(okMax.json.result.structuredContent.next_cursor, undefined);
+
+  // Upstream out-of-range next page (> 1_000_000) is rejected with UPSTREAM_ERROR
+  const overNext = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'ss-over-next',
+    method: 'tools/call',
+    params: { name: 'shipstation_list_awaiting_shipments', arguments: { cursor: '999999' } },
+  });
+  assert.equal(overNext.json.result.isError, true);
+  assert.equal(JSON.parse(overNext.json.result.content[0].text).code, 'UPSTREAM_ERROR');
+});

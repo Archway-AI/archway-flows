@@ -10,6 +10,41 @@ import {
 import { CommerceMcpError, type ShipStationProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
+const MAX_SHIPSTATION_PAGE = 1_000_000;
+const MAX_SHIPSTATION_PAGE_BIGINT = BigInt(MAX_SHIPSTATION_PAGE);
+const CANONICAL_POSITIVE_INT_RE = /^[1-9]\d*$/;
+
+function parseShipStationPageCursor(
+  raw: string,
+  errorCode: 'INVALID_ARGUMENTS' | 'UPSTREAM_ERROR',
+  status?: number,
+): number {
+  if (!CANONICAL_POSITIVE_INT_RE.test(raw) || raw.length > 16) {
+    throw new CommerceMcpError(
+      errorCode,
+      `shipstation cursor must be a canonical positive integer page number between 1 and ${MAX_SHIPSTATION_PAGE}`,
+      { provider: 'shipstation', ...(status !== undefined ? { status } : {}) },
+    );
+  }
+  const big = BigInt(raw);
+  if (big < 1n || big > MAX_SHIPSTATION_PAGE_BIGINT) {
+    throw new CommerceMcpError(
+      errorCode,
+      `shipstation cursor must be a canonical positive integer page number between 1 and ${MAX_SHIPSTATION_PAGE}`,
+      { provider: 'shipstation', ...(status !== undefined ? { status } : {}) },
+    );
+  }
+  const page = Number(big);
+  if (!Number.isSafeInteger(page) || page < 1 || page > MAX_SHIPSTATION_PAGE) {
+    throw new CommerceMcpError(
+      errorCode,
+      `shipstation cursor must be a canonical positive integer page number between 1 and ${MAX_SHIPSTATION_PAGE}`,
+      { provider: 'shipstation', ...(status !== undefined ? { status } : {}) },
+    );
+  }
+  return page;
+}
+
 function nonEmptyStr(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -82,15 +117,16 @@ export function createShipStationHandlers(cfg: ShipStationProviderConfig): Recor
 
     async shipstation_list_awaiting_shipments(args, ctx) {
       let page = 1;
-      if (typeof args.cursor === 'string' && args.cursor.trim()) {
-        assertOpaqueCursorInputLength('shipstation', 'cursor', args.cursor);
-        const trimmed = args.cursor.trim();
-        if (!/^\d+$/.test(trimmed) || Number(trimmed) < 1) {
-          throw new CommerceMcpError('INVALID_ARGUMENTS', 'ShipStation cursor must be a positive integer page number', {
-            provider: 'shipstation',
-          });
+      if (args.cursor !== undefined) {
+        if (typeof args.cursor !== 'string') {
+          throw new CommerceMcpError(
+            'INVALID_ARGUMENTS',
+            `shipstation cursor must be a canonical positive integer page number between 1 and ${MAX_SHIPSTATION_PAGE}`,
+            { provider: 'shipstation' },
+          );
         }
-        page = Number(trimmed);
+        assertOpaqueCursorInputLength('shipstation', 'cursor', args.cursor);
+        page = parseShipStationPageCursor(args.cursor, 'INVALID_ARGUMENTS');
       }
       const pageSize = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
@@ -139,13 +175,21 @@ export function createShipStationHandlers(cfg: ShipStationProviderConfig): Recor
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
 
-      const currentPage = typeof response.json.page === 'number' && Number.isSafeInteger(response.json.page)
-        ? response.json.page
-        : page;
-      const totalPages = typeof response.json.pages === 'number' && Number.isSafeInteger(response.json.pages)
-        ? response.json.pages
-        : currentPage;
-      const rawNextCursor = currentPage < totalPages ? String(currentPage + 1) : undefined;
+      const currentPage =
+        typeof response.json.page === 'number' &&
+        Number.isSafeInteger(response.json.page) &&
+        response.json.page >= 1
+          ? response.json.page
+          : page;
+      const totalPages =
+        typeof response.json.pages === 'number' &&
+        Number.isSafeInteger(response.json.pages) &&
+        response.json.pages >= 1
+          ? response.json.pages
+          : currentPage;
+      const rawNextCursor = currentPage < totalPages
+        ? String(parseShipStationPageCursor(String(currentPage + 1), 'UPSTREAM_ERROR', response.status))
+        : undefined;
       const nextCursor = assertOpaqueCursorLength('shipstation', 'next_cursor', rawNextCursor, response.status);
       return { shipments, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },

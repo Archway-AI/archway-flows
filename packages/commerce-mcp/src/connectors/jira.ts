@@ -44,7 +44,7 @@ export function createJiraHandlers(cfg: JiraProviderConfig): Record<string, Tool
     async jira_search_issues(args, ctx) {
       const projectKey = validateProjectKey(args.project_key);
       const nextPageToken =
-        typeof args.next_page_token === 'string' && args.next_page_token.trim().length > 0
+        typeof args.next_page_token === 'string' && args.next_page_token.length > 0
           ? assertOpaqueCursorInputLength('jira', 'next_page_token', args.next_page_token)
           : undefined;
 
