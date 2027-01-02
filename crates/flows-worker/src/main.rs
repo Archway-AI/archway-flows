@@ -8,6 +8,7 @@ use flows_worker::{
     ledger::derive_standalone_approval_secret,
     secrets::{BoundSecret, BoundSecretSource, CompositeSecretResolver, normalize_allowed_hosts},
     shadow::ShadowSink,
+    workflow::FlowRun,
 };
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
@@ -319,6 +320,20 @@ fn configure_standalone_approvals(
     Ok(())
 }
 
+fn parse_drain_unpatched_0b082ad0_live_attested(raw: Option<&str>) -> Result<bool, Error> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Ok(true),
+            "0" | "false" | "no" => Ok(false),
+            _ => Err(
+                "ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED must be 1/true/yes or 0/false/no"
+                    .into(),
+            ),
+        },
+        None => Ok(false),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Error> {
     flows_worker::init_crypto_provider();
@@ -453,6 +468,17 @@ async fn main() -> Result<(), Error> {
     } else if ledger_url.trim().is_empty() && ledger_token.trim().is_empty() {
         tracing::info!(
             "ACTION_LEDGER_URL not set; running without Action Ledger (non-warranted flows only)"
+        );
+    }
+    let drain_unpatched_0b082ad0 = parse_drain_unpatched_0b082ad0_live_attested(
+        env::var("ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED")
+            .as_deref()
+            .ok(),
+    )?;
+    FlowRun::set_drain_unpatched_0b082ad0_live_attested(drain_unpatched_0b082ad0);
+    if drain_unpatched_0b082ad0 {
+        tracing::warn!(
+            "ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED enabled: replaying markerless histories with live_attested=true; run ONLY on a dedicated drain task queue or Temporal Build ID for unreleased commit 0b082ad0"
         );
     }
     let config = WorkerConfig {
@@ -819,6 +845,30 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("ARCHWAY_FLOWS_TEMPORAL_CONNECT_TIMEOUT_SEC")
+        );
+    }
+
+    #[test]
+    fn drain_unpatched_0b082ad0_live_attested_defaults_false_and_fails_closed() {
+        assert!(!parse_drain_unpatched_0b082ad0_live_attested(None).unwrap());
+        assert!(!parse_drain_unpatched_0b082ad0_live_attested(Some("")).unwrap());
+        assert!(!parse_drain_unpatched_0b082ad0_live_attested(Some("   ")).unwrap());
+        for off in ["0", "false", "no", " FALSE "] {
+            assert!(
+                !parse_drain_unpatched_0b082ad0_live_attested(Some(off)).unwrap(),
+                "{off}"
+            );
+        }
+        for on in ["1", "true", "yes", " YES "] {
+            assert!(
+                parse_drain_unpatched_0b082ad0_live_attested(Some(on)).unwrap(),
+                "{on}"
+            );
+        }
+        let err = parse_drain_unpatched_0b082ad0_live_attested(Some("maybe")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ARCHWAY_FLOWS_DRAIN_UNPATCHED_0B082AD0_LIVE_ATTESTED")
         );
     }
 }

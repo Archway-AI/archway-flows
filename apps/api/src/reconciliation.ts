@@ -106,6 +106,10 @@ export function isLiveStepOutput(value: unknown): boolean {
   return false;
 }
 
+// Exact ECMAScript String.prototype.trim() WhiteSpace + LineTerminator code points (25 chars).
+const ECMASCRIPT_WHITESPACE_SQL =
+  "U&' \\0009\\000A\\000B\\000C\\000D\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'";
+
 function runtimeModeFieldChecksSql(column: string, predicateSql: string): string {
   const fields: ReadonlyArray<{ readonly objCheck: string | null; readonly jsonExpr: string; readonly textExpr: string }> = [
     { objCheck: null, jsonExpr: `${column}->'runtimeMode'`, textExpr: `${column}->>'runtimeMode'` },
@@ -134,7 +138,7 @@ function runtimeModeFieldChecksSql(column: string, predicateSql: string): string
   return fields
     .map(
       ({ objCheck, jsonExpr, textExpr }) =>
-        `(${objCheck ? `${objCheck} AND ` : ''}jsonb_typeof(${jsonExpr}) = 'string' AND lower(btrim(${textExpr}, E' \\t\\r\\n\\f')) ${predicateSql})`,
+        `(${objCheck ? `${objCheck} AND ` : ''}jsonb_typeof(${jsonExpr}) = 'string' AND lower(btrim(${textExpr}, ${ECMASCRIPT_WHITESPACE_SQL})) ${predicateSql})`,
     )
     .join('\n    OR ');
 }

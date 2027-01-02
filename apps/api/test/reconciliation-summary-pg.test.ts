@@ -13,6 +13,12 @@ import {
   signInternalRequest,
   summarizeRunReconciliation,
 } from '../dist/index.js';
+import {
+  isLiveStepOutput,
+  isSimulatedStepOutput,
+  liveStepOutputSql,
+  simulatedStepOutputSql,
+} from '../dist/reconciliation.js';
 
 type Json = Record<string, unknown>;
 
@@ -3714,6 +3720,255 @@ test('V21-P1-04 + V21-P1-05 + V21-P2-01 + V21-P2-02: authoritative direct-step p
       const mcpUnmatchedLive = await callMcpGetRun('run_v22_unmatched_child_live', includeSteps);
       assert.equal((mcpUnmatchedLive.run as Json).has_simulated_steps, false);
     }
+  } finally {
+    await close();
+  }
+});
+
+test('V23-P2-02: PostgreSQL SQL and JS runtimeMode Unicode whitespace trimming agree 100% including truncated >64 KiB outputs on Postgres 18 FORCE RLS', async t => {
+  const pools = await openIsolatedPools(t);
+  if (!pools) return;
+  const { pool, close } = pools;
+
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12);
+  const orgA = `org_v23_ws_${suffix}`;
+  const flowId = `flow_v23_ws_${suffix}`;
+  const verId = `ver_v23_ws_${suffix}`;
+
+  const flowDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: `v23-ws-parity-${suffix}`,
+    title: 'V23 Unicode whitespace parity flow',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'write_ext', type: 'http_request', method: 'POST', url: 'https://erp.example.test/orders', idempotencyKey: 'k-1' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'write_ext' },
+    ],
+  };
+
+  try {
+    // 1. Direct SQL vs JS parity matrix across every ECMAScript WhiteSpace/LineTerminator code point + non-trimmed control.
+    const samples: ReadonlyArray<{ readonly label: string; readonly payload: Json }> = [
+      { label: 'nbsp_demo', payload: { runtimeMode: ' DEMO ' } },
+      { label: 'vt_demo', payload: { runtime_mode: 'demo' } },
+      { label: 'em_space_simulated', payload: { _meta: { runtimeMode: ' SIMULATED ' } } },
+      { label: 'ideographic_dry_run', payload: { _meta: { runtime_mode: '　dry_run　' } } },
+      { label: 'bom_shadow', payload: { meta: { runtimeMode: '﻿shadow﻿' } } },
+      { label: 'ogham_ls_ps_nnbsp_mmsp_demo', payload: { meta: { runtime_mode: '     demo          ' } } },
+      { label: 'nbsp_live', payload: { runtimeMode: ' LIVE ' } },
+      { label: 'bom_ideographic_live', payload: { _meta: { runtime_mode: '﻿　live' } } },
+      { label: 'zwsp_not_trimmed_demo', payload: { runtimeMode: '​DEMO​' } },
+      { label: 'zwsp_not_trimmed_live', payload: { runtimeMode: '​LIVE​' } },
+      { label: 'competing_nbsp_live_and_demo', payload: { runtime_mode: ' LIVE ', runtimeMode: ' DEMO ' } },
+    ];
+
+    await withOrgTx(pool, orgA, async client => {
+      for (const sample of samples) {
+        const res = await client.query<{ is_sim: boolean; is_live: boolean }>(
+          `SELECT COALESCE(${simulatedStepOutputSql('$1::jsonb')}, false) AS is_sim,
+                  COALESCE(${liveStepOutputSql('$1::jsonb')}, false) AS is_live`,
+          [JSON.stringify(sample.payload)],
+        );
+        const row = res.rows[0]!;
+        assert.equal(
+          row.is_sim,
+          isSimulatedStepOutput(sample.payload),
+          `V23-P2-02 SQL vs JS simulated mismatch for ${sample.label}`,
+        );
+        assert.equal(
+          row.is_live,
+          isLiveStepOutput(sample.payload),
+          `V23-P2-02 SQL vs JS live mismatch for ${sample.label}`,
+        );
+      }
+
+      await client.query(
+        `INSERT INTO fl_flows (id, org_id, slug, title, status)
+         VALUES ($1, $2, $3, 'V23 WS Parity', 'active')`,
+        [flowId, orgA, flowDef.slug],
+      );
+      await client.query(
+        `INSERT INTO fl_flow_versions (id, org_id, flow_id, version_num, definition_json, content_sha256, published_by)
+         VALUES ($1, $2, $3, 1, $4::jsonb, $5, 'ops_v23')`,
+        [verId, orgA, flowId, JSON.stringify(flowDef), 'a'.repeat(64)],
+      );
+      const runIds = [
+        'run_v23_nbsp_demo',
+        'run_v23_vt_em_demo',
+        'run_v23_ideographic_bom_shadow',
+        'run_v23_trunc_nbsp_demo',
+        'run_v23_trunc_nbsp_competing',
+        'run_v23_trunc_nbsp_live',
+      ];
+      for (let i = 0; i < runIds.length; i += 1) {
+        const id = runIds[i]!;
+        await client.query(
+          `INSERT INTO fl_runs (id, org_id, flow_id, flow_version_id, workflow_id, run_id, status, started_at, finished_at)
+           VALUES ($1, $2, $3, $4, $5, $6, 'running', now() - ($7::int * interval '1 second'), NULL)`,
+          [id, orgA, flowId, verId, `wf_${id}_${suffix}`, `tr_${id}_${suffix}`, 20 - i],
+        );
+      }
+    });
+
+    const internalSecret = 'v23-ws-internal-secret';
+    const NOW = Math.floor(Date.now() / 1000);
+    const app = createApp({
+      pool,
+      authResolver: createStaticTokenAuthResolver({
+        orgA: {
+          orgId: orgA,
+          actorId: 'ops_v23',
+          orgRole: 'admin',
+          scopes: ['flows:read', 'flows:write', 'flows:admin'],
+        },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: internalSecret,
+      ssePollIntervalMs: 25,
+      sseHeartbeatMs: 500,
+      sseMaxDurationMs: 5000,
+      nowSec: () => NOW,
+      workflowStarter: {
+        async startWorkflow() {
+          throw new Error('unused');
+        },
+      },
+    });
+
+    const postStep = async (runId: string, body: Json): Promise<Json> => {
+      const path = `/internal/runs/${runId}/steps`;
+      const raw = JSON.stringify({ org_id: orgA, run_id: runId, ...body });
+      const sig = signInternalRequest('POST', path, raw, internalSecret, NOW);
+      const res = await app.request(path, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-archway-internal-signature': sig,
+          'x-archway-org-id': orgA,
+        },
+        body: raw,
+      });
+      assert.equal(res.status, 200, `step callback failed for ${runId}: ${await res.clone().text()}`);
+      return (await res.json()) as Json;
+    };
+
+    const parseSseEvents = (raw: string): Array<{ event: string; data: Json }> => {
+      const out: Array<{ event: string; data: Json }> = [];
+      for (const block of raw.split('\n\n')) {
+        const lines = block.split('\n').filter(Boolean);
+        let event = '';
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (event && dataLines.length) {
+          out.push({ event, data: JSON.parse(dataLines.join('\n')) as Json });
+        }
+      }
+      return out;
+    };
+
+    // 2. End-to-end PG18 FORCE RLS tests (including >64 KiB truncated outputs relying purely on SQL projection).
+    const pad = 'x'.repeat(70_000);
+    await postStep('run_v23_nbsp_demo', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { runtimeMode: ' DEMO ' },
+    });
+    await postStep('run_v23_vt_em_demo', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { _meta: { runtime_mode: 'demo ' } },
+    });
+    await postStep('run_v23_ideographic_bom_shadow', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { meta: { runtimeMode: '　SHADOW﻿' } },
+    });
+    await postStep('run_v23_trunc_nbsp_demo', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { runtimeMode: ' DEMO ', pad },
+    });
+    await postStep('run_v23_trunc_nbsp_competing', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { runtime_mode: ' LIVE ', runtimeMode: ' DEMO ', pad },
+    });
+    await postStep('run_v23_trunc_nbsp_live', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { runtimeMode: ' LIVE　﻿', pad },
+    });
+
+    // All unattested simulated-marker / competing-marker runs must classify identically as unknown/unattested (never live!).
+    for (const runId of [
+      'run_v23_nbsp_demo',
+      'run_v23_vt_em_demo',
+      'run_v23_ideographic_bom_shadow',
+      'run_v23_trunc_nbsp_demo',
+      'run_v23_trunc_nbsp_competing',
+    ]) {
+      const summaryRun = (await (await app.request(`/v1/runs/${runId}`, {
+        headers: { authorization: 'Bearer orgA' },
+      })).json()) as Json;
+      assert.equal(
+        summaryRun.provenance_mode,
+        'unknown',
+        `V23-P2-02 SQL summary must classify ${runId} as unknown (never live)`,
+      );
+      assert.equal((summaryRun.reconciliation_summary as Json).unattested_external_step_count, 1);
+      assert.equal((summaryRun.reconciliation_summary as Json).live_step_count, 0);
+
+      const restSteps = ((await (await app.request(`/v1/runs/${runId}/steps`, {
+        headers: { authorization: 'Bearer orgA' },
+      })).json()) as { steps: Json[] }).steps;
+      assert.equal(
+        restSteps[0]?.provenance,
+        'unattested',
+        `V23-P2-02 REST step must agree with SQL summary for ${runId}`,
+      );
+
+      const sseEvents = parseSseEvents(
+        await (await app.request(`/v1/runs/${runId}/stream`, {
+          headers: { authorization: 'Bearer orgA' },
+        })).text(),
+      );
+      const sseStep = ((sseEvents.find(ev => ev.event === 'snapshot')!.data as { steps: Json[] }).steps)[0]!;
+      assert.equal(
+        sseStep.provenance,
+        'unattested',
+        `V23-P2-02 SSE step must agree with REST/SQL for ${runId}`,
+      );
+    }
+
+    // Truncated >64 KiB output with Unicode-whitespace-wrapped LIVE (no simulated marker) classifies as live everywhere.
+    const liveSummary = (await (await app.request('/v1/runs/run_v23_trunc_nbsp_live', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(liveSummary.provenance_mode, 'fully_live');
+    assert.equal((liveSummary.reconciliation_summary as Json).live_step_count, 1);
+    const liveRestSteps = ((await (await app.request('/v1/runs/run_v23_trunc_nbsp_live/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    assert.equal(liveRestSteps[0]?.provenance, 'live');
+    const liveSseEvents = parseSseEvents(
+      await (await app.request('/v1/runs/run_v23_trunc_nbsp_live/stream', {
+        headers: { authorization: 'Bearer orgA' },
+      })).text(),
+    );
+    const liveSseStep = ((liveSseEvents.find(ev => ev.event === 'snapshot')!.data as { steps: Json[] }).steps)[0]!;
+    assert.equal(liveSseStep.provenance, 'live');
   } finally {
     await close();
   }

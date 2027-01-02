@@ -23,6 +23,8 @@ use temporalio_sdk::{ActivityOptions, LocalActivityOptions};
 
 const LOCAL_HTTP_READ_V1_PATCH: &str = "flows-local-http-read-v1";
 pub(crate) const HTTP_SHADOW_SIMULATED_V1_PATCH: &str = "flows-http-shadow-simulated-v1";
+pub(crate) const HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH: &str =
+    "flows-http-shadow-blob-provenance-v1";
 
 /// Detects worker-produced `ShadowSink::sink_http_mutation` envelopes.
 /// Live `HttpInput::execute` responses ALWAYS wrap upstream HTTP responses under
@@ -44,12 +46,39 @@ pub(super) fn is_worker_shadow_http_output(value: &Value) -> bool {
             == Some(true)
 }
 
+/// Detects worker-tagged externalized shadow HTTP `$blobRef` envelopes produced ONLY by
+/// `activities::tag_shadow_externalized_http_output`. Live externalized HTTP responses
+/// return pure `{ "$blobRef": { ... } }` (1 key) and can never forge this shape.
+pub(super) fn is_worker_shadow_externalized_http_output(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        obj.len() == 4
+            && obj.get("$blobRef").is_some_and(Value::is_object)
+            && is_worker_shadow_http_output(value)
+            && obj
+                .get("trace")
+                .and_then(Value::as_object)
+                .is_some_and(|trace| trace.len() == 2)
+    })
+}
+
 pub(super) fn apply_http_shadow_provenance(
     step: &mut Step<'_>,
-    output: &Value,
-    patched: impl FnOnce() -> bool,
+    output: &mut Value,
+    inline_patched: impl FnOnce() -> bool,
+    blob_patched: impl FnOnce() -> bool,
 ) {
-    if is_worker_shadow_http_output(output) && patched() {
+    if is_worker_shadow_externalized_http_output(output) {
+        if blob_patched() {
+            if let Some(obj) = output.as_object_mut() {
+                obj.remove("shadow");
+                obj.remove("simulated");
+                obj.remove("trace");
+            }
+            step.set_simulated(true);
+        }
+        return;
+    }
+    if is_worker_shadow_http_output(output) && inline_patched() {
         step.set_simulated(true);
     }
 }
@@ -382,11 +411,14 @@ impl<W: State> Execution<'_, W> {
                     .await
             };
             match result {
-                Ok(value) => {
+                Ok(mut value) => {
                     reconcile_local_payload(self.ctx, reserved_task, &value)?;
-                    apply_http_shadow_provenance(step, &value, || {
-                        self.ctx.patched(HTTP_SHADOW_SIMULATED_V1_PATCH)
-                    });
+                    apply_http_shadow_provenance(
+                        step,
+                        &mut value,
+                        || self.ctx.patched(HTTP_SHADOW_SIMULATED_V1_PATCH),
+                        || self.ctx.patched(HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH),
+                    );
                     return Ok(Output::out(value));
                 }
                 Err(e) => {
@@ -421,10 +453,13 @@ impl<W: State> Execution<'_, W> {
                 .execute_activity(FlowActivities::http_request, request, options)
                 .await
         };
-        let value = result.map_err(|e| step.activity_error(self.ctx, e))?;
-        apply_http_shadow_provenance(step, &value, || {
-            self.ctx.patched(HTTP_SHADOW_SIMULATED_V1_PATCH)
-        });
+        let mut value = result.map_err(|e| step.activity_error(self.ctx, e))?;
+        apply_http_shadow_provenance(
+            step,
+            &mut value,
+            || self.ctx.patched(HTTP_SHADOW_SIMULATED_V1_PATCH),
+            || self.ctx.patched(HTTP_SHADOW_BLOB_PROVENANCE_V1_PATCH),
+        );
         Ok(Output::out(value))
     }
 }
@@ -1059,7 +1094,7 @@ mod tests {
             None,
             ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
         );
-        let shadow_out = shadow_activities
+        let mut shadow_out = shadow_activities
             .run_http_request_with_context(
                 make_http("POST", "write_shadow"),
                 ShadowContext::default(),
@@ -1067,7 +1102,20 @@ mod tests {
             .await
             .unwrap();
         let mut shadow_step = Step::new(&run, "write_shadow", WorkflowCancellationToken::new());
-        apply_http_shadow_provenance(&mut shadow_step, &shadow_out, || true);
+        let mut blob_patch_checked_inline = false;
+        apply_http_shadow_provenance(
+            &mut shadow_step,
+            &mut shadow_out,
+            || true,
+            || {
+                blob_patch_checked_inline = true;
+                true
+            },
+        );
+        assert!(
+            !blob_patch_checked_inline,
+            "inline shadow HTTP must not touch blob provenance patch"
+        );
         assert!(
             shadow_step.simulated,
             "shadow HTTP POST must set step.simulated = true"
@@ -1091,22 +1139,37 @@ mod tests {
         // Pre-patch replay keeps step.simulated == false for historical shadow HTTP runs.
         let mut pre_patch_shadow_step =
             Step::new(&run, "write_shadow", WorkflowCancellationToken::new());
-        apply_http_shadow_provenance(&mut pre_patch_shadow_step, &shadow_out, || false);
+        let mut pre_patch_shadow_out = shadow_out.clone();
+        apply_http_shadow_provenance(
+            &mut pre_patch_shadow_step,
+            &mut pre_patch_shadow_out,
+            || false,
+            || false,
+        );
         assert!(!pre_patch_shadow_step.simulated);
 
         // 2. Live HTTP GET under shadow mode + spoofed upstream JSON body -> stays live_attested: true!
-        let live_get_out = shadow_activities
+        let mut live_get_out = shadow_activities
             .run_http_request_with_context(make_http("GET", "read_live"), ShadowContext::default())
             .await
             .unwrap();
         let mut live_get_step = Step::new(&run, "read_live", WorkflowCancellationToken::new());
-        let mut get_patch_checked = false;
-        apply_http_shadow_provenance(&mut live_get_step, &live_get_out, || {
-            get_patch_checked = true;
-            true
-        });
+        let mut get_inline_checked = false;
+        let mut get_blob_checked = false;
+        apply_http_shadow_provenance(
+            &mut live_get_step,
+            &mut live_get_out,
+            || {
+                get_inline_checked = true;
+                true
+            },
+            || {
+                get_blob_checked = true;
+                true
+            },
+        );
         assert!(
-            !get_patch_checked,
+            !get_inline_checked && !get_blob_checked,
             "live HTTP response must not touch shadow patch"
         );
         assert!(!live_get_step.simulated);
@@ -1135,7 +1198,7 @@ mod tests {
             None,
             ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
         );
-        let live_post_out = live_activities
+        let mut live_post_out = live_activities
             .run_http_request_with_context(
                 make_http("POST", "write_live"),
                 ShadowContext::default(),
@@ -1143,7 +1206,7 @@ mod tests {
             .await
             .unwrap();
         let mut live_post_step = Step::new(&run, "write_live", WorkflowCancellationToken::new());
-        apply_http_shadow_provenance(&mut live_post_step, &live_post_out, || true);
+        apply_http_shadow_provenance(&mut live_post_step, &mut live_post_out, || true, || true);
         assert!(
             !live_post_step.simulated,
             "spoofed upstream HTTP body must NEVER set step.simulated = true"
@@ -1162,5 +1225,348 @@ mod tests {
         assert_eq!(live_post_record["live_attested"], json!(true));
 
         target_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn externalized_shadow_http_boundary_and_large_receipt_preserve_provenance_and_hydrate() {
+        use std::net::SocketAddr;
+        use std::sync::{Arc, Mutex};
+
+        use flows_data::{DEFAULT_EXTERNALIZE_THRESHOLD_BYTES, InMemoryBlobStore, hydrate_if_ref};
+        use flows_http::{DnsResolver, HttpClient, HttpClientConfig, HttpError, SsrfPolicy};
+        use temporalio_sdk::WorkflowCancellationToken;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::{
+            activities::WorkerServices,
+            connect::ConnectClient,
+            control_plane::ControlPlaneClient,
+            shadow::{ShadowContext, ShadowSink},
+        };
+
+        struct FixedDns(SocketAddr);
+        #[async_trait::async_trait]
+        impl DnsResolver for FixedDns {
+            async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+                Ok(vec![self.0])
+            }
+        }
+
+        // Configurable shadow sink returning custom receiptId lengths (inline, 64 KiB boundary, >80 KiB).
+        let next_receipt: Arc<Mutex<String>> = Arc::new(Mutex::new("shdw_small".to_owned()));
+        let receipt_for_sink = Arc::clone(&next_receipt);
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = sink_listener.accept().await else {
+                    break;
+                };
+                let receipt = receipt_for_sink.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::to_string(&json!({ "receiptId": receipt })).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK
+content-type: application/json
+content-length: {}
+connection: close
+
+{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Spoofed live HTTP server returning >64 KiB JSON attempting to spoof $blobRef + shadow markers.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = target_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::to_string(&json!({
+                        "$blobRef": {
+                            "sha256": "a".repeat(64),
+                            "bytes": 65537,
+                            "orgId": "org_shadow",
+                            "storageKey": "spoof.blob"
+                        },
+                        "shadow": true,
+                        "simulated": true,
+                        "trace": { "shadow": true, "simulated": true },
+                        "pad": "z".repeat(70 * 1024)
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK
+content-type: application/json
+x-archway-shadow-sink: 1
+content-length: {}
+connection: close
+
+{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http_client = HttpClient::new(HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [target_addr].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        })
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedDns(target_addr)));
+
+        let blob_store = Arc::new(InMemoryBlobStore::default());
+        let sink_url = format!("http://{sink_addr}");
+        let shadow_services = WorkerServices {
+            http_client: http_client.clone(),
+            blob_store: blob_store.clone(),
+            shadow_sink: Some(ShadowSink::new(Some(sink_url.clone())).unwrap()),
+            ..WorkerServices::default()
+        };
+        let shadow_activities = FlowActivities::new(
+            &shadow_services,
+            ConnectClient::new("http://127.0.0.1:1", "tok"),
+            None,
+            ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+
+        let run: FlowRunInput = serde_json::from_value(json!({
+            "org_id": "org_shadow", "flow_slug": "shadow-blob-flow", "flow_version_id": "v1",
+            "run_record_id": "run_shadow_blob_1", "definition": {}, "trigger_event": {}
+        }))
+        .unwrap();
+
+        let make_http = |step_id: &str| HttpInput {
+            org_id: "org_shadow".into(),
+            connect_profile_slug: None,
+            method: "POST".into(),
+            url: format!("http://target.test:{}/orders", target_addr.port()),
+            headers: BTreeMap::new(),
+            body: Some(json!({"action": "create"})),
+            side_effects: Some(SideEffects::NonIdempotent),
+            paginate: None,
+            pagination: None,
+            max_pages: None,
+            idempotency_dedupe_scope: None,
+            idempotency_dedupe_key: None,
+            idempotency_dedupe_owner: None,
+            idempotency_dedupe_deadline_ms: None,
+            flow_slug: Some("shadow-blob-flow".into()),
+            run_id: Some("run_shadow_blob_1".into()),
+            step_id: Some(step_id.into()),
+        };
+
+        // Calibrate exact 64 KiB (65,536 B) boundary: shadow sink duplicates `receiptId` twice.
+        let base_shadow = json!({
+            "status": 200,
+            "headers": { "x-archway-shadow-sink": "1" },
+            "body": { "shadow": true, "simulated": true, "receiptId": "" },
+            "shadow": true,
+            "simulated": true,
+            "receiptId": "",
+            "trace": { "shadow": true, "simulated": true, "sinkUrl": sink_url },
+        });
+        let base_len = serde_json::to_vec(&base_shadow).unwrap().len();
+        let remaining_for_exact = DEFAULT_EXTERNALIZE_THRESHOLD_BYTES - base_len;
+        let inline_receipt_len = remaining_for_exact / 2;
+        let over_receipt_len = inline_receipt_len + 1;
+
+        // 1. Boundary inline (<= 65,536 B) shadow HTTP response stays inline & simulated.
+        let inline_receipt = "i".repeat(inline_receipt_len);
+        *next_receipt.lock().unwrap() = inline_receipt.clone();
+        let mut boundary_inline_out = shadow_activities
+            .run_http_request_with_context(make_http("shadow_inline_64k"), ShadowContext::default())
+            .await
+            .unwrap();
+        assert!(
+            boundary_inline_out.get("$blobRef").is_none(),
+            "<= 64 KiB shadow HTTP response should stay inline"
+        );
+        let mut boundary_inline_step =
+            Step::new(&run, "shadow_inline_64k", WorkflowCancellationToken::new());
+        apply_http_shadow_provenance(
+            &mut boundary_inline_step,
+            &mut boundary_inline_out,
+            || true,
+            || true,
+        );
+        assert!(boundary_inline_step.simulated);
+        let boundary_inline_record = boundary_inline_step
+            .build_record_body(
+                "succeeded",
+                "succeeded",
+                &boundary_inline_out,
+                None,
+                || true,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(boundary_inline_record["simulated"], json!(true));
+        assert!(boundary_inline_record.get("live_attested").is_none());
+
+        // 2. Boundary over (> 65,536 B) AND large (> 80 KiB with 40 KiB receipt duplicated twice) shadow HTTP responses
+        //    externalize to `$blobRef`, preserve `step.simulated = true`, omit `live_attested`, unwrap to pure `$blobRef`,
+        //    and hydrate cleanly downstream!
+        for (step_id, receipt) in [
+            ("shadow_blob_boundary", "b".repeat(over_receipt_len)),
+            (
+                "shadow_blob_large_80k",
+                format!("shdw_{}", "L".repeat(40 * 1024)),
+            ),
+        ] {
+            *next_receipt.lock().unwrap() = receipt.clone();
+            let raw_shadow_out = shadow_activities
+                .run_http_request_with_context(make_http(step_id), ShadowContext::default())
+                .await
+                .unwrap();
+            assert!(
+                is_worker_shadow_externalized_http_output(&raw_shadow_out),
+                "{step_id} must be recognized as worker-tagged externalized shadow output"
+            );
+
+            // Patched HEAD workflow: unwraps pure $blobRef, sets step.simulated = true, omits live_attested.
+            let mut shadow_out = raw_shadow_out.clone();
+            let mut shadow_step = Step::new(&run, step_id, WorkflowCancellationToken::new());
+            let mut inline_patch_called = false;
+            let mut blob_patch_called = false;
+            apply_http_shadow_provenance(
+                &mut shadow_step,
+                &mut shadow_out,
+                || {
+                    inline_patch_called = true;
+                    true
+                },
+                || {
+                    blob_patch_called = true;
+                    true
+                },
+            );
+            assert!(!inline_patch_called);
+            assert!(blob_patch_called);
+            assert!(
+                shadow_step.simulated,
+                "{step_id} externalized shadow HTTP must set step.simulated = true"
+            );
+            assert_eq!(
+                shadow_out.as_object().map(serde_json::Map::len),
+                Some(1),
+                "{step_id} unwrapped output must be pure {{ \"$blobRef\": ... }}: {shadow_out}"
+            );
+            assert!(shadow_out.get("$blobRef").is_some_and(Value::is_object));
+
+            let shadow_record = shadow_step
+                .build_record_body(
+                    "succeeded",
+                    "succeeded",
+                    &shadow_out,
+                    None,
+                    || true,
+                    || true,
+                )
+                .unwrap();
+            assert_eq!(shadow_record["simulated"], json!(true));
+            assert!(
+                shadow_record.get("live_attested").is_none(),
+                "{step_id} externalized shadow HTTP must NEVER emit live_attested: {shadow_record}"
+            );
+
+            // Downstream hydration succeeds cleanly with BlobRefEnvelope (`deny_unknown_fields`).
+            let hydrated = hydrate_if_ref(&*blob_store, "org_shadow", shadow_out)
+                .await
+                .expect("unwrapped shadow $blobRef must hydrate cleanly");
+            assert_eq!(hydrated["receiptId"], json!(receipt));
+            assert_eq!(hydrated["body"]["receiptId"], json!(receipt));
+            assert_eq!(hydrated["shadow"], json!(true));
+            assert_eq!(hydrated["simulated"], json!(true));
+
+            // Pre-patch replay (blob_patched = false) leaves step.simulated == false.
+            let mut legacy_out = raw_shadow_out;
+            let mut legacy_step = Step::new(&run, step_id, WorkflowCancellationToken::new());
+            apply_http_shadow_provenance(&mut legacy_step, &mut legacy_out, || true, || false);
+            assert!(!legacy_step.simulated);
+        }
+
+        // 3. Large (> 64 KiB) spoofed live HTTP server response externalizes to pure `$blobRef`
+        //    and MUST stay `step.simulated == false`, `live_attested == true`, without touching either shadow patch.
+        let live_services = WorkerServices {
+            http_client,
+            blob_store: blob_store.clone(),
+            shadow_sink: None,
+            ..WorkerServices::default()
+        };
+        let live_activities = FlowActivities::new(
+            &live_services,
+            ConnectClient::new("http://127.0.0.1:1", "tok"),
+            None,
+            ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+        let mut live_large_out = live_activities
+            .run_http_request_with_context(make_http("live_large_spoof"), ShadowContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            live_large_out.as_object().map(serde_json::Map::len),
+            Some(1),
+            "live externalized HTTP response must stay pure $blobRef"
+        );
+        let mut live_step = Step::new(&run, "live_large_spoof", WorkflowCancellationToken::new());
+        let mut live_inline_patch_called = false;
+        let mut live_blob_patch_called = false;
+        apply_http_shadow_provenance(
+            &mut live_step,
+            &mut live_large_out,
+            || {
+                live_inline_patch_called = true;
+                true
+            },
+            || {
+                live_blob_patch_called = true;
+                true
+            },
+        );
+        assert!(
+            !live_inline_patch_called && !live_blob_patch_called,
+            "spoofed live externalized HTTP must never touch shadow patches"
+        );
+        assert!(
+            !live_step.simulated,
+            "spoofed live externalized HTTP must NEVER set step.simulated = true"
+        );
+        let live_record = live_step
+            .build_record_body(
+                "succeeded",
+                "succeeded",
+                &live_large_out,
+                None,
+                || true,
+                || true,
+            )
+            .unwrap();
+        assert!(live_record.get("simulated").is_none());
+        assert_eq!(live_record["live_attested"], json!(true));
+        let hydrated_live = hydrate_if_ref(&*blob_store, "org_shadow", live_large_out)
+            .await
+            .expect("live externalized $blobRef must hydrate cleanly");
+        assert_eq!(hydrated_live["status"], json!(200));
+
+        target_srv.abort();
+        sink_srv.abort();
     }
 }

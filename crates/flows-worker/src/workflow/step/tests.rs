@@ -1308,4 +1308,11 @@ fn step_live_attested_patch_preserves_192kib_three_record_batch_boundary() {
     assert!(!live_patch_called);
     assert_eq!(sim_body["simulated"], json!(true));
     assert!(sim_body.get("live_attested").is_none());
+
+    // Default worker keeps unreleased 0b082ad0 drain mode disabled; explicit toggle works and resets cleanly.
+    assert!(!crate::workflow::FlowRun::drain_unpatched_0b082ad0_live_attested());
+    crate::workflow::FlowRun::set_drain_unpatched_0b082ad0_live_attested(true);
+    assert!(crate::workflow::FlowRun::drain_unpatched_0b082ad0_live_attested());
+    crate::workflow::FlowRun::set_drain_unpatched_0b082ad0_live_attested(false);
+    assert!(!crate::workflow::FlowRun::drain_unpatched_0b082ad0_live_attested());
 }
