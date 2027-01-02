@@ -24,7 +24,7 @@ import {
 
 export type MigrationScaffoldSource = 'shopify' | 'n8n';
 
-export const DEFAULT_FLOW_DIFF_GUARD_REF = 'v0.2.0';
+export const DEFAULT_FLOW_DIFF_GUARD_REF = 'main';
 const SAFE_GUARD_REF_RE = /^[A-Za-z0-9._/-]{1,80}$/;
 const MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024;
 const TRIGGER_REF_RE = /(?<![A-Za-z0-9_$.])trigger\.([A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)/g;
@@ -386,7 +386,7 @@ export function buildSampleTriggerFixture(definition: unknown): Record<string, u
 export function renderFlowsGuardWorkflow(guardRef = DEFAULT_FLOW_DIFF_GUARD_REF): string {
   const ref = guardRef.trim();
   if (!SAFE_GUARD_REF_RE.test(ref) || ref.includes('..') || ref.startsWith('/') || ref.endsWith('/')) {
-    throw new Error('--guard-ref must be a valid git ref (for example v0.2.0 or main)');
+    throw new Error('--guard-ref must be a valid git ref (for example main, v0.2.0, or a 40-char commit SHA)');
   }
   return [
     'name: Archway Flows Diff Guard',
@@ -411,6 +411,7 @@ export function renderFlowsGuardWorkflow(guardRef = DEFAULT_FLOW_DIFF_GUARD_REF)
     '          fetch-depth: 0',
     '',
     '      - name: Run Archway Flows semantic diff guard',
+    '        # Tip: pin to a release tag (e.g. @v0.2.0) or full 40-char commit SHA once cut via --guard-ref <ref>',
     `        uses: Archway-AI/archway-flows/.github/actions/flow-diff-guard@${ref}`,
     '        with:',
     "          paths: '**/*.flow.json,**/archway.flows.config.json'",

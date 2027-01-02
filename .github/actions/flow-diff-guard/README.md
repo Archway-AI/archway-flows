@@ -4,7 +4,7 @@ Reusable GitHub Action that computes semantic diffs across changed `*.flow.json`
 
 ## What It Detects
 
-Powered by `@archwayai/flows-config` (`diffFlowDocuments` / `diffFlowDefinitions`), the guard inspects both standalone flow files and every flow and schedule inside `archway.flows.config.v1` envelopes. It ignores cosmetic JSON key ordering, node/edge/flow array reordering, derived `content_sha256` layout churn, and canvas `ui`/`position` coordinate noise while flagging:
+Powered by `@archwayai/flows-config` (`diffFlowDocuments`), the guard inspects both standalone flow files and every flow and schedule inside `archway.flows.config.v1` envelopes. It ignores cosmetic JSON key ordering, node/edge/flow array reordering, derived `content_sha256` layout churn, and canvas `ui`/`position` coordinate noise while flagging:
 
 - `new_external_write` — newly added write tools, non-GET HTTP mutations, or `blob_put` actions
 - `external_write_activated` — a write node promoted from `draft`, `dry_run`, or `shadow` to `live` or `manual`, an unreachable write wired onto an executable path, or a `draft`/disabled flow published/activated in a config envelope

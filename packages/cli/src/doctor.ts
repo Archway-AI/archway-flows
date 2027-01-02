@@ -9,6 +9,7 @@ import {
   evaluateKernelExpr,
   getKernelExprCacheStats,
   MAX_EXPR_CACHE_ENTRIES,
+  parseIngressConfig,
   simulateFlowDryRun,
   validateFlowDefinition,
 } from '@archwayai/flows-config';
@@ -379,14 +380,13 @@ async function probeDockerDaemon(
   };
 }
 
-const RESERVED_INGRESS_SLUGS = new Set(['__proto__', 'constructor', 'prototype']);
-const ALLOWED_INGRESS_TARGET_FIELDS = new Set(['orgId', 'webhookSecret', 'ledgerWebhookSecret']);
-const INGRESS_SLUG_RE = /^[a-z0-9_-]{1,64}$/;
-const INGRESS_ORG_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-
-function isValidSigningSecretValue(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0 && Buffer.byteLength(value, 'utf8') >= 32;
-}
+const INGRESS_ENV_KEYS = [
+  'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON',
+  'ARCHWAY_FLOWS_ORG_ID',
+  'ARCHWAY_FLOWS_INGRESS_ORG_SLUG',
+  'ARCHWAY_FLOWS_WEBHOOK_SECRET',
+  'ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET',
+] as const;
 
 function parseEnvFileValues(raw: string): Map<string, string> {
   const values = new Map<string, string>();
@@ -400,65 +400,42 @@ function parseEnvFileValues(raw: string): Map<string, string> {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
     let val = withoutExport.slice(eqIdx + 1).trim();
     if ((val.startsWith('"') && val.endsWith('"') && val.length >= 2) || (val.startsWith("'") && val.endsWith("'") && val.length >= 2)) {
-      val = val.slice(1, -1).trim();
+      val = val.slice(1, -1);
     } else {
       const commentIdx = val.indexOf(' #');
       if (commentIdx !== -1) val = val.slice(0, commentIdx).trim();
     }
-    if (val.length > 0) values.set(key, val);
+    if (val.trim().length > 0) values.set(key, val);
     else values.delete(key);
   }
   return values;
 }
 
-function validateEnvIngressConfig(values: ReadonlyMap<string, string>): {
+function validateEnvIngressConfig(
+  values: ReadonlyMap<string, string>,
+  env: NodeJS.ProcessEnv,
+): {
   readonly configured: boolean;
   readonly error?: string;
 } {
-  const rawTargets = values.get('ARCHWAY_FLOWS_INGRESS_TARGETS_JSON');
-  const webhookSecret = values.get('ARCHWAY_FLOWS_WEBHOOK_SECRET');
-  if (rawTargets !== undefined) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawTargets);
-    } catch {
-      return { configured: false, error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must contain valid JSON' };
+  const merged: Record<string, string | undefined> = {};
+  for (const key of INGRESS_ENV_KEYS) {
+    const fromEnv = env[key];
+    if (fromEnv !== undefined && fromEnv.trim().length > 0) {
+      merged[key] = fromEnv;
+    } else if (values.has(key)) {
+      merged[key] = values.get(key);
     }
-    if (!isRecord(parsed) || Object.keys(parsed).length === 0) {
-      return { configured: false, error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must be a non-empty JSON object' };
-    }
-    for (const [slug, entry] of Object.entries(parsed)) {
-      if (!INGRESS_SLUG_RE.test(slug) || RESERVED_INGRESS_SLUGS.has(slug)) {
-        return { configured: false, error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON contains an invalid target slug' };
-      }
-      if (!isRecord(entry) || Object.keys(entry).some(field => !ALLOWED_INGRESS_TARGET_FIELDS.has(field))) {
-        return {
-          configured: false,
-          error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON entries must contain only orgId, webhookSecret, and optional ledgerWebhookSecret',
-        };
-      }
-      if (typeof entry.orgId !== 'string' || !INGRESS_ORG_ID_RE.test(entry.orgId.trim())) {
-        return { configured: false, error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON entries require a valid orgId' };
-      }
-      if (
-        !isValidSigningSecretValue(entry.webhookSecret) ||
-        (entry.ledgerWebhookSecret !== undefined && !isValidSigningSecretValue(entry.ledgerWebhookSecret))
-      ) {
-        return {
-          configured: false,
-          error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON secrets must be non-blank strings of at least 32 bytes',
-        };
-      }
-    }
-    return { configured: true };
   }
-  if (webhookSecret !== undefined && webhookSecret.trim().length > 0) {
+  try {
+    parseIngressConfig(merged);
     return { configured: true };
+  } catch (error) {
+    return {
+      configured: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
-  return {
-    configured: false,
-    error: 'missing ARCHWAY_FLOWS_WEBHOOK_SECRET or ARCHWAY_FLOWS_INGRESS_TARGETS_JSON',
-  };
 }
 
 function resolveEnvOverride(
@@ -469,8 +446,6 @@ function resolveEnvOverride(
   for (const key of keys) {
     const fromEnv = env[key];
     if (fromEnv !== undefined && fromEnv.trim().length > 0) return fromEnv;
-  }
-  for (const key of keys) {
     const fromFile = dotenvValues.get(key);
     if (fromFile !== undefined && fromFile.trim().length > 0) return fromFile;
   }
@@ -479,6 +454,7 @@ function resolveEnvOverride(
 
 async function inspectEnvFile(
   workDir: string,
+  env: NodeJS.ProcessEnv,
   applyFix: boolean,
   fixesApplied: DoctorFixApplied[],
 ): Promise<{ readonly report: DoctorEnvFileReport; readonly values: ReadonlyMap<string, string> }> {
@@ -542,7 +518,7 @@ async function inspectEnvFile(
   const raw = await readFile(envPath, 'utf8');
   const values = parseEnvFileValues(raw);
   const missingRequiredKeys = REQUIRED_ENV_KEYS.filter(key => !values.has(key));
-  const ingress = validateEnvIngressConfig(values);
+  const ingress = validateEnvIngressConfig(values, env);
 
   return {
     report: {
@@ -658,13 +634,13 @@ export async function runDoctorCommand(params: RunDoctorParams): Promise<number>
   ];
 
   const fixesApplied: DoctorFixApplied[] = [];
-  const { report: envFile, values: dotenvValues } = await inspectEnvFile(workDir, params.fix, fixesApplied);
+  const { report: envFile, values: dotenvValues } = await inspectEnvFile(workDir, env, params.fix, fixesApplied);
 
   const portSpecs: readonly { readonly service: DoctorPortService; readonly label: string; readonly port: number }[] = [
     { service: 'api', label: 'Flows API', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['FLOWS_API_PORT']), 4101) },
     { service: 'studio', label: 'Flows Studio', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['FLOWS_STUDIO_PORT']), 4102) },
     { service: 'commerce-mcp', label: 'Commerce MCP', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['COMMERCE_MCP_PORT']), 4105) },
-    { service: 'temporal', label: 'Temporal', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['FLOWS_TEMPORAL_PORT', 'TEMPORAL_PORT']), 7233) },
+    { service: 'temporal', label: 'Temporal', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['TEMPORAL_PORT', 'FLOWS_TEMPORAL_PORT']), 7233) },
     { service: 'postgres', label: 'Postgres', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['FLOWS_PG_PORT']), 5439) },
   ];
 
