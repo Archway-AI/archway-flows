@@ -3708,3 +3708,113 @@ test('diff command inspects archway.flows.config.v1 envelopes by slug and enforc
   assert.equal(riskyJson.riskGateFailed, true);
   assert.ok(riskyJson.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'flow:order-hold > apply_hold'));
 });
+
+
+test('V27-P2-06 / V27-P1-02: CLI test --dry-run --strict reports unified suppressed provenance for shopify-warranted-agent-loop-capture and fails on invalid approval runtime types', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-v27-'));
+  const guideLoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'shopify-warranted-agent-loop-capture',
+    title: 'Warranted Agent Loop Payment Capture',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order_created', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] },
+    nodes: [
+      {
+        id: 'approve_capture',
+        type: 'approval',
+        ledgerAction: 'shopify.order.capture_payment',
+        target: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+        governedTool: 'shopify_capture_payment',
+        governedSchemaHash: 'sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca',
+        governedArgs: {
+          order_id: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+          amount: { $expr: 'trigger.payload.total_price' },
+          currency: { $expr: 'trigger.payload.currency' },
+        },
+        expiresInSec: 3600,
+        summary: { $expr: "concat('Approve payment capture for order ', trigger.payload.name)" },
+      },
+      {
+        id: 'triage_and_capture',
+        type: 'agent_loop',
+        instructions: 'Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.',
+        input: {
+          orderId: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+          orderName: { $expr: 'trigger.payload.name' },
+          totalPrice: { $expr: 'trigger.payload.total_price' },
+          currency: { $expr: 'trigger.payload.currency' },
+        },
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('capture:', trigger.payload.id)" },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        warrants: {
+          shopify_capture_payment: {
+            warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+            schemaHash: 'sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca',
+          },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' }, summary: { type: 'string' } },
+          required: ['captured', 'summary'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_created', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage_and_capture' },
+    ],
+  };
+
+  const flowPath = join(dir, 'shopify-warranted-agent-loop-capture.flow.json');
+  await writeFile(flowPath, JSON.stringify(guideLoopFlow, null, 2));
+  const payload = JSON.stringify({
+    payload: { id: 5678905099, admin_graphql_api_id: 'gid://shopify/Order/5678905099', name: '#1042', total_price: '920.00', currency: 'USD' },
+  });
+
+  const cap = capture();
+  assert.equal(await runCli(['test', flowPath, '--input', payload, '--dry-run', '--strict'], cap.io), 0);
+  const body = JSON.parse(cap.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    steps: Array<{ nodeId: string; executionKind: string }>;
+    provenanceSummary: { suppressed: string[]; simulated: string[] };
+    provenance: { counts: { suppressed: number; simulated: number }; steps: Array<{ nodeId: string; provenance: string }> };
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.simulatedDecisionPathVerified, true);
+  assert.equal(body.steps[0]?.executionKind, 'suppressed');
+  assert.equal(body.steps[1]?.executionKind, 'suppressed');
+  assert.deepEqual(body.provenanceSummary.suppressed, ['approve_capture', 'triage_and_capture']);
+  assert.deepEqual(body.provenanceSummary.simulated, []);
+  assert.equal(body.provenance.steps[0]?.provenance, 'suppressed');
+  assert.equal(body.provenance.steps[1]?.provenance, 'suppressed');
+  assert.equal(body.provenance.counts.suppressed, 2);
+  assert.equal(body.provenance.counts.simulated, 0);
+  for (let i = 0; i < body.steps.length; i++) {
+    assert.equal(body.steps[i]!.executionKind, body.provenance.steps[i]!.provenance);
+  }
+
+  // V27-P1-02: invalid approval input/governedArgs $expr MUST NOT report simulatedDecisionPathVerified: true
+  const badApprovalPath = join(dir, 'bad-approval-expr.flow.json');
+  await writeFile(badApprovalPath, JSON.stringify({
+    schema: 'archway.flows.definition.v1',
+    slug: 'bad-approval-expr',
+    title: 'Bad Approval Expr',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'order', input: { $expr: 'trigger.badInput' } }],
+    edges: [{ from: 'start', port: 'out', to: 'a' }],
+  }));
+  const badCap = capture();
+  assert.equal(await runCli(['test', badApprovalPath, '--input', '{"badInput":1}', '--dry-run', '--strict'], badCap.io), 1);
+  const badBody = JSON.parse(badCap.out()) as { ok: boolean; error?: string; simulatedDecisionPathVerified: boolean };
+  assert.equal(badBody.ok, false);
+  assert.equal(badBody.error, 'INVALID_APPROVAL');
+  assert.equal(badBody.simulatedDecisionPathVerified, false);
+});

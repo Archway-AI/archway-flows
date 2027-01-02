@@ -130,7 +130,7 @@ const chatDefinition = (slug: string, node: Row): Row => ({
 });
 
 const noopNode = { id: 'done', type: 'noop' };
-const agentNode = { id: 'worker', type: 'agent', allowedTools: ['slack_post'], maxSteps: 3, timeoutMs: 1000, outputSchema: { type: 'object' } };
+const agentNode = { id: 'worker', type: 'agent', instructions: 'Post update.', allowedTools: ['slack_post'], maxSteps: 3, timeoutMs: 1000, outputSchema: { type: 'object' } };
 const respondNode = { id: 'reply', type: 'respond_to_webhook', status: 200, headers: { 'content-type': 'application/json' }, body: { ok: true } };
 
 async function publish(h: Harness, definition: Row, tokenKind?: 'form' | 'chat' | 'webhook'): Promise<string> {

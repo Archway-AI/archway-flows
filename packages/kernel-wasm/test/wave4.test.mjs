@@ -43,7 +43,7 @@ test("file_transform validates blob references and operation inputs", () => {
 });
 
 test("llm configuration is optional, bounded and credential-free", () => {
-  const agent = { id: "a", type: "agent", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
+  const agent = { id: "a", type: "agent", instructions: "Run agent.", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
   assert.equal(kernel.validateFlow(flow(manual, agent)).valid, true);
   assert.equal(kernel.validateFlow(flow(manual, { ...agent, llm })).valid, true);
   assert.deepEqual(codes(flow(manual, { ...agent, llm: { ...llm, maxCostUsd: 51 } })), ["INVALID_LLM_CONFIG"]);
@@ -51,7 +51,7 @@ test("llm configuration is optional, bounded and credential-free", () => {
 });
 
 test("credential refs, urls and nested blobs follow the hardened wave 4 rules", () => {
-  const agent = { id: "a", type: "agent", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
+  const agent = { id: "a", type: "agent", instructions: "Run agent.", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
   for (const credentialRef of ["connect:other/openai_key", "connect:shop/a..b", "connect:shop/a b", "connect:shop/", "openai"]) {
     assert.deepEqual(codes(flow(manual, { ...agent, llm: { ...llm, credentialRef } })), ["INVALID_LLM_CONFIG"], credentialRef);
   }
@@ -71,7 +71,7 @@ test("blob_put needs an idempotency key, response schemas are hardened and llm s
   const put = { id: "a", type: "file_transform", operation: "blob_put", source: blob, url: "https://files.example.com/a" };
   assert.deepEqual(codes(flow(manual, put)), ["MISSING_IDEMPOTENCY_KEY"]);
   assert.equal(kernel.validateFlow(flow(manual, { ...put, idempotencyKey: { $expr: "concat('put:', trigger.event_id)" } })).valid, true);
-  const agent = { id: "a", type: "agent", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
+  const agent = { id: "a", type: "agent", instructions: "Run agent.", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
   const withSchema = responseSchema => flow(manual, { ...agent, llm: { ...llm, responseSchema } });
   assert.deepEqual(codes(withSchema({ type: "object", properties: { a: { type: "string", pattern: "(a+)+$" } } })), ["INVALID_LLM_CONFIG"]);
   assert.deepEqual(codes(withSchema({ type: "object", properties: { a: { $ref: "#/x" } } })), ["INVALID_LLM_CONFIG"]);
@@ -101,6 +101,7 @@ test("error trigger, env llm credential refs, and agent_loop llm.maxTokens valid
   const agent = {
     id: "a",
     type: "agent",
+    instructions: "Run agent.",
     allowedTools: ["t"],
     maxSteps: 2,
     timeoutMs: 1000,

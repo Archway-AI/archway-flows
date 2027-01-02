@@ -345,7 +345,7 @@ test("validator requires converging parallel branches and a configured merge", (
 
 test("validator bounds agents and restricts CLI queue and risk", () => {
   const agent = {
-    id: "summarize", type: "agent", maxSteps: 2, allowedTools: ["read"],
+    id: "summarize", type: "agent", instructions: "Summarize the input.", maxSteps: 2, allowedTools: ["read"],
     timeoutMs: 100, outputSchema: { type: "object" },
   };
   const cli = { id: "run", type: "cli", risk: "high", runnerQueue: "flows-runner-acme",

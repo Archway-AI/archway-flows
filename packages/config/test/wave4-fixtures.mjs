@@ -48,6 +48,6 @@ export const put = changes => withNode({
 export const fetchNode = changes => withNode({ id: 'a', type: 'file_transform', operation: 'blob_fetch', url: 'https://files.example.com/a.csv', ...changes });
 export const parseNode = changes => withNode(fileNode(changes));
 export const gateway = (changes = {}) => withNode({
-  id: 'a', type: 'agent', allowedTools: ['t'], maxSteps: 3, timeoutMs: 1000, outputSchema: { type: 'object' },
+  id: 'a', type: 'agent', instructions: 'Run agent.', allowedTools: ['t'], maxSteps: 3, timeoutMs: 1000, outputSchema: { type: 'object' },
   llm: llm({ provider: 'gateway', endpointUrl: 'https://gateway.example.com/v1', credentialRef: 'connect:shop_a/gateway_key', ...changes }),
 });

@@ -5,7 +5,7 @@ import * as nodeModule from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
-import { buildFlowsConfigEnvelope, diffFlowDocuments, findUnresolvedMigrationBlockers, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, classifyDryRunStepExecutionKind, diffFlowDocuments, findUnresolvedMigrationBlockers, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 import { attachImportWarningHints, attachValidationHints, formatValidationDiagnosticsHuman, suggestImportWarningHint, suggestValidationHint } from './diagnostics.js';
 import { runDoctorCommand, type DoctorProbeOverrides } from './doctor.js';
@@ -1070,30 +1070,36 @@ function classifyDryRunStep(
     return { provenance: 'suppressed', reason: 'manual_approval_paused' };
   }
   if (step.type === 'approval') {
-    return { provenance: 'suppressed', reason: 'approval_suppressed_in_dry_run' };
+    return {
+      provenance: classifyDryRunStepExecutionKind(nodeDef ?? { type: step.type }, { usedPin: false, runMode: 'live' }),
+      reason: 'approval_suppressed_in_dry_run',
+    };
   }
   if (step.type === 'http_request') {
-    const method = typeof nodeDef?.method === 'string' ? nodeDef.method.toUpperCase() : 'GET';
-    const isReadOnlyHttp =
-      READ_ONLY_HTTP_METHODS.has(method) &&
-      nodeDef?.sideEffects !== 'idempotent' &&
-      nodeDef?.sideEffects !== 'non_idempotent';
-    return isReadOnlyHttp
-      ? { provenance: 'simulated', reason: 'synthetic_http_read_output' }
-      : { provenance: 'suppressed', reason: 'http_write_suppressed' };
+    const provenance = classifyDryRunStepExecutionKind(nodeDef ?? { type: step.type }, { usedPin: false, runMode: 'live' });
+    return provenance === 'simulated'
+      ? { provenance, reason: 'synthetic_http_read_output' }
+      : { provenance, reason: 'http_write_suppressed' };
   }
   if (step.type === 'connect_tool') {
-    return nodeDef?.sideEffects === 'none'
-      ? { provenance: 'simulated', reason: 'synthetic_read_only_tool_output' }
-      : { provenance: 'suppressed', reason: 'external_write_suppressed' };
+    const provenance = classifyDryRunStepExecutionKind(nodeDef ?? { type: step.type }, { usedPin: false, runMode: 'live' });
+    return provenance === 'simulated'
+      ? { provenance, reason: 'synthetic_read_only_tool_output' }
+      : { provenance, reason: 'external_write_suppressed' };
   }
   if (EXTERNAL_ACTION_NODE_TYPES.has(step.type)) {
-    return { provenance: 'suppressed', reason: 'external_action_suppressed' };
+    const provenance = classifyDryRunStepExecutionKind(nodeDef ?? { type: step.type }, { usedPin: false, runMode: 'live' });
+    return provenance === 'suppressed'
+      ? { provenance, reason: 'external_action_suppressed' }
+      : { provenance, reason: 'synthetic_read_only_output' };
   }
   if (step.type === 'file_transform') {
-    return step.skippedWrite === true || nodeDef?.operation === 'blob_put'
-      ? { provenance: 'suppressed', reason: 'external_write_suppressed' }
-      : { provenance: 'simulated', reason: 'synthetic_file_transform_output' };
+    const provenance = step.skippedWrite === true
+      ? 'suppressed'
+      : classifyDryRunStepExecutionKind(nodeDef ?? { type: step.type }, { usedPin: false, runMode: 'live' });
+    return provenance === 'suppressed'
+      ? { provenance, reason: 'external_write_suppressed' }
+      : { provenance, reason: 'synthetic_file_transform_output' };
   }
   if (step.type === 'code') {
     if (step.executionKind === 'executed') {

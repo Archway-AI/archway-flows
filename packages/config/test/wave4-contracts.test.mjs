@@ -37,7 +37,7 @@ const accepted = [
   ['llm absent', withNode((({ llm: _omitted, ...rest }) => rest)(agentLoop(llm())))],
   ['llm minimal', withNode(agentLoop(llm()))],
   ['llm gateway full', gateway({ systemPrompt: 'Be brief.', maxTokens: 128_000, maxCostUsd: 50, temperature: 2, responseSchema: { type: 'object', properties: { a: { type: 'string' } } } })],
-  ['llm on agent', withNode({ id: 'a', type: 'agent', allowedTools: ['t'], maxSteps: 3, timeoutMs: 1000, outputSchema: { type: 'object' }, llm: llm() })],
+  ['llm on agent', withNode({ id: 'a', type: 'agent', instructions: 'Run agent.', allowedTools: ['t'], maxSteps: 3, timeoutMs: 1000, outputSchema: { type: 'object' }, llm: llm() })],
 ];
 
 const rejected = [

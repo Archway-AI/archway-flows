@@ -1562,6 +1562,74 @@ function collectValueStepRefs(
   return { stepIds, refLoop: loopFlag.refLoop };
 }
 
+const SIM_SCHEMA_HASH_RE = /^sha256:[0-9a-f]{64}$/;
+
+export function classifyDryRunStepExecutionKind(
+  node: {
+    readonly type?: string;
+    readonly method?: unknown;
+    readonly sideEffects?: unknown;
+    readonly allowGovernedWrites?: unknown;
+    readonly mutationPolicy?: unknown;
+    readonly writePolicy?: unknown;
+    readonly operation?: unknown;
+  } | undefined,
+  opts: { readonly usedPin: boolean; readonly runMode: NodeRunMode; readonly usedHook?: boolean },
+): DryRunStepExecutionKind {
+  if (opts.usedPin) return 'pinned';
+  if (opts.runMode !== 'live') return 'skipped';
+  if (opts.usedHook) return 'executed';
+  switch (node?.type) {
+    case 'branch':
+    case 'switch':
+    case 'transform':
+    case 'split_out':
+    case 'aggregate':
+    case 'sort':
+    case 'limit':
+    case 'dedupe':
+    case 'compare_datasets':
+    case 'wait':
+    case 'for_each':
+    case 'parallel':
+    case 'merge':
+    case 'noop':
+    case 'respond_to_webhook':
+    case 'stop_and_error':
+      return 'executed';
+    case 'llm':
+    case 'query':
+    case 'refresh_entity':
+    case 'code':
+    case 'hold_until':
+      return 'simulated';
+    case 'http_request': {
+      const method = typeof node.method === 'string' ? node.method.toUpperCase() : 'GET';
+      const isReadOnlyHttp = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+      return isReadOnlyHttp && node.sideEffects !== 'idempotent' && node.sideEffects !== 'non_idempotent' ? 'simulated' : 'suppressed';
+    }
+    case 'connect_tool':
+      return node.sideEffects === 'none' ? 'simulated' : 'suppressed';
+    case 'agent':
+      return node.allowGovernedWrites === true ? 'suppressed' : 'simulated';
+    case 'agent_loop':
+      return node.mutationPolicy === 'warrant_required' ||
+        node.writePolicy === 'warrant_required' ||
+        node.allowGovernedWrites === true
+        ? 'suppressed'
+        : 'simulated';
+    case 'file_transform':
+      return node.operation === 'blob_put' ? 'suppressed' : 'simulated';
+    case 'approval':
+    case 'cli':
+      return 'suppressed';
+    case 'subflow':
+      return node.sideEffects === 'none' ? 'simulated' : 'suppressed';
+    default:
+      return 'simulated';
+  }
+}
+
 export async function simulateFlowDryRun(definition: unknown, options: DryRunSimulationOptions = {}): Promise<DryRunSimulationResult> {
   const strictKernelExpr = options.strictKernelExpr === true;
   const resolveVal = (value: unknown, ctx: RecordValue, budget?: OutputByteBudget): unknown => resolve(value, ctx, strictKernelExpr, budget);
@@ -2163,15 +2231,53 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
       return approvedReachable.has(targetId);
     };
+    const followsSpecificApprovedNode = (
+      approvalId: string,
+      targetId: string,
+      localEdges: Edge[],
+    ): boolean => {
+      const stepsMap = context.steps as RecordValue;
+      const stepRec = stepsMap[approvalId];
+      if (!isRecord(stepRec) || !isRecord(stepRec.output) || stepRec.output.decision !== 'approved') {
+        return false;
+      }
+      const approvedReachable = new Set<string>();
+      const queue: string[] = [];
+      for (const edge of localEdges) {
+        if (edge.from === approvalId && edge.port === 'approved' && !approvedReachable.has(edge.to)) {
+          approvedReachable.add(edge.to);
+          queue.push(edge.to);
+        }
+      }
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (current === targetId) return true;
+        if (!Object.hasOwn(stepsMap, current)) continue;
+        for (const edge of localEdges) {
+          if (edge.from === current && !approvedReachable.has(edge.to)) {
+            approvedReachable.add(edge.to);
+            queue.push(edge.to);
+          }
+        }
+      }
+      return approvedReachable.has(targetId);
+    };
     const resolveApprovalBinding = (node: Node, resolvedInput: unknown): { tool: string | null; schemaHash: string | null; governedArgsCanonical: string | null } => {
-      const inputObj = isRecord(resolvedInput) ? resolvedInput : {};
-      const resolveBoundField = (name: string, aliases: readonly string[], isJsonArgs: boolean): string | null => {
+      if (!isRecord(resolvedInput)) {
+        throw new Error('INVALID_APPROVAL');
+      }
+      const inputObj = resolvedInput;
+      const resolveBoundField = (
+        name: string,
+        aliases: readonly string[],
+        kind: 'string' | 'schema_hash' | 'object',
+      ): string | null => {
         const values: unknown[] = [];
         for (const alias of aliases) {
           if (Object.hasOwn(inputObj, alias) && inputObj[alias] !== undefined) values.push(inputObj[alias]);
         }
         if (Object.hasOwn(inputObj, name) && inputObj[name] !== undefined) values.push(inputObj[name]);
-        if (node[name] !== undefined) {
+        if (Object.hasOwn(node, name) && node[name] !== undefined) {
           try {
             values.push(resolveVal(node[name], context));
           } catch {
@@ -2180,15 +2286,24 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
         let expected: string | null = null;
         for (const val of values) {
+          if (val === null) throw new Error('WARRANT_BINDING_MISMATCH');
           let actual: string;
-          if (isJsonArgs) {
+          if (kind === 'object') {
+            if (!isRecord(val)) throw new Error('WARRANT_BINDING_MISMATCH');
             try {
               actual = canonicalizeJson(val);
             } catch {
               throw new Error('WARRANT_BINDING_MISMATCH');
             }
+          } else if (kind === 'schema_hash') {
+            if (typeof val !== 'string' || !SIM_SCHEMA_HASH_RE.test(val)) {
+              throw new Error('WARRANT_BINDING_MISMATCH');
+            }
+            actual = val;
           } else {
-            if (typeof val !== 'string') throw new Error('WARRANT_BINDING_MISMATCH');
+            if (typeof val !== 'string' || val.trim().length === 0) {
+              throw new Error('WARRANT_BINDING_MISMATCH');
+            }
             actual = val;
           }
           if (expected !== null && expected !== actual) throw new Error('WARRANT_BINDING_MISMATCH');
@@ -2197,9 +2312,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         return expected;
       };
       return {
-        tool: resolveBoundField('governedTool', ['tool', '_governed_tool'], false),
-        schemaHash: resolveBoundField('governedSchemaHash', ['schemaHash', '_governed_schema_hash'], false),
-        governedArgsCanonical: resolveBoundField('governedArgs', ['_governed_args'], true),
+        tool: resolveBoundField('governedTool', ['tool', '_governed_tool'], 'string'),
+        schemaHash: resolveBoundField('governedSchemaHash', ['schemaHash', '_governed_schema_hash'], 'schema_hash'),
+        governedArgsCanonical: resolveBoundField('governedArgs', ['_governed_args'], 'object'),
       };
     };
     const consumeSimulatedWarrant = (
@@ -2326,10 +2441,48 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             ? node.allowedTools.filter((item): item is string => typeof item === 'string')
             : [];
           consumeSimulatedWarrant(node.warrantRef, approved => {
+            if (!followsSpecificApprovedNode(approved.nodeId, node.id, localEdges)) {
+              throw new Error('WARRANT_INVALID');
+            }
             if (approved.tool === null || !allowedTools.includes(approved.tool)) {
               throw new Error('WARRANT_BINDING_MISMATCH');
             }
+            const schemaHashes = isRecord(node.schemaHashes) ? node.schemaHashes : null;
+            const agentHash = schemaHashes ? schemaHashes[approved.tool] : undefined;
+            if (typeof agentHash !== 'string' || !SIM_SCHEMA_HASH_RE.test(agentHash)) {
+              throw new Error('AGENT_TOOL_NOT_READ_ONLY');
+            }
+            if (approved.schemaHash !== null && agentHash !== approved.schemaHash) {
+              throw new Error('WARRANT_BINDING_MISMATCH');
+            }
           });
+        }
+      } else if (node.type === 'agent_loop') {
+        if (node.mutationPolicy === 'warrant_required') {
+          if (!isRecord(node.warrants) || Object.keys(node.warrants).length === 0) {
+            throw new Error('WARRANT_INVALID');
+          }
+          const allowedTools = Array.isArray(node.allowedTools)
+            ? node.allowedTools.filter((item): item is string => typeof item === 'string')
+            : [];
+          for (const [tool, warrantEntry] of Object.entries(node.warrants)) {
+            if (!allowedTools.includes(tool) || !isRecord(warrantEntry)) {
+              throw new Error('WARRANT_INVALID');
+            }
+            const expectedHash = typeof warrantEntry.schemaHash === 'string' ? warrantEntry.schemaHash : null;
+            consumeSimulatedWarrant(warrantEntry.warrantRef, approved => {
+              if (!followsSpecificApprovedNode(approved.nodeId, node.id, localEdges)) {
+                throw new Error('WARRANT_INVALID');
+              }
+              if (
+                approved.tool !== tool ||
+                approved.governedArgsCanonical === null ||
+                (expectedHash !== null && approved.schemaHash !== expectedHash)
+              ) {
+                throw new Error('WARRANT_BINDING_MISMATCH');
+              }
+            });
+          }
         }
       } else if (node.type === 'cli' && node.warrantRef !== undefined) {
         consumeSimulatedWarrant(node.warrantRef, () => {});
@@ -2392,53 +2545,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     const classifyExecutionKind = (
       node: Node,
       opts: { readonly usedPin: boolean; readonly runMode: NodeRunMode; readonly usedHook?: boolean },
-    ): DryRunStepExecutionKind => {
-      if (opts.usedPin) return 'pinned';
-      if (opts.runMode !== 'live') return 'skipped';
-      if (opts.usedHook) return 'executed';
-      switch (node.type) {
-        case 'branch':
-        case 'switch':
-        case 'transform':
-        case 'split_out':
-        case 'aggregate':
-        case 'sort':
-        case 'limit':
-        case 'dedupe':
-        case 'compare_datasets':
-        case 'wait':
-        case 'for_each':
-        case 'parallel':
-        case 'merge':
-        case 'noop':
-        case 'respond_to_webhook':
-        case 'stop_and_error':
-          return 'executed';
-        case 'llm':
-        case 'query':
-        case 'refresh_entity':
-        case 'code':
-        case 'hold_until':
-          return 'simulated';
-        case 'http_request':
-          return isReadOnlyHttpSpec(node) && node.sideEffects !== 'non_idempotent' ? 'simulated' : 'suppressed';
-        case 'connect_tool':
-          return node.sideEffects === 'none' ? 'simulated' : 'suppressed';
-        case 'agent':
-          return node.allowGovernedWrites === true ? 'suppressed' : 'simulated';
-        case 'agent_loop':
-          return node.writePolicy === 'warrant_required' || node.allowGovernedWrites === true ? 'suppressed' : 'simulated';
-        case 'file_transform':
-          return isBlobPutSpec(node) ? 'suppressed' : 'simulated';
-        case 'approval':
-        case 'cli':
-          return 'suppressed';
-        case 'subflow':
-          return node.sideEffects === 'none' ? 'simulated' : 'suppressed';
-        default:
-          return 'simulated';
-      }
-    };
+    ): DryRunStepExecutionKind => classifyDryRunStepExecutionKind(node, opts);
     const codeExecutionDisabled = options.allowCodeExecution === false;
     const codeHook = codeExecutionDisabled ? undefined : (options.codeEvaluator ?? options.evaluateCode);
     const allowDefaultCodeEvaluator =
@@ -2648,8 +2755,64 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           syntheticDryRunStepIds.delete(node.id);
         }
       } else if (node.type === 'approval') {
-        const resolvedApprovalInput = resolveVal(node.input ?? node.args ?? {}, context);
-        const binding = strictKernelExpr ? resolveApprovalBinding(node, resolvedApprovalInput) : { tool: null, schemaHash: null, governedArgsCanonical: null };
+        if (Object.hasOwn(node, 'expiresInSec') && node.expiresInSec !== undefined) {
+          if (
+            typeof node.expiresInSec !== 'number' ||
+            !Number.isSafeInteger(node.expiresInSec) ||
+            Object.is(node.expiresInSec, -0) ||
+            node.expiresInSec < 1 ||
+            node.expiresInSec > 604_800
+          ) {
+            throw new Error('INVALID_EXPIRY');
+          }
+        }
+        const hasLedgerAction = Object.hasOwn(node, 'ledgerAction') && node.ledgerAction !== undefined;
+        if (hasLedgerAction) {
+          if (typeof node.ledgerAction !== 'string' || node.ledgerAction.trim().length === 0) {
+            throw new Error('INVALID_APPROVAL');
+          }
+        } else if (strictKernelExpr) {
+          throw new Error('INVALID_APPROVAL');
+        }
+        const hasTarget = Object.hasOwn(node, 'target') && node.target !== undefined;
+        let resolvedTarget: string | undefined;
+        if (hasTarget) {
+          const targetVal = resolveVal(node.target, context);
+          if (typeof targetVal !== 'string' || targetVal.trim().length === 0) {
+            throw new Error('INVALID_APPROVAL');
+          }
+          resolvedTarget = targetVal;
+        } else if (strictKernelExpr) {
+          throw new Error('INVALID_APPROVAL');
+        }
+        const rawApprovalInput = Object.hasOwn(node, 'input') && node.input !== undefined
+          ? node.input
+          : Object.hasOwn(node, 'args') && node.args !== undefined
+            ? node.args
+            : {};
+        const resolvedApprovalInput = resolveVal(rawApprovalInput, context);
+        if (!isRecord(resolvedApprovalInput)) {
+          throw new Error('INVALID_APPROVAL');
+        }
+        if (Object.hasOwn(resolvedApprovalInput, 'ledgerAction') && resolvedApprovalInput.ledgerAction !== undefined) {
+          if (
+            typeof resolvedApprovalInput.ledgerAction !== 'string' ||
+            resolvedApprovalInput.ledgerAction.trim().length === 0 ||
+            (typeof node.ledgerAction === 'string' && resolvedApprovalInput.ledgerAction !== node.ledgerAction)
+          ) {
+            throw new Error('INVALID_APPROVAL');
+          }
+        }
+        if (Object.hasOwn(resolvedApprovalInput, 'target') && resolvedApprovalInput.target !== undefined) {
+          if (
+            typeof resolvedApprovalInput.target !== 'string' ||
+            resolvedApprovalInput.target.trim().length === 0 ||
+            (resolvedTarget !== undefined && resolvedApprovalInput.target !== resolvedTarget)
+          ) {
+            throw new Error('INVALID_APPROVAL');
+          }
+        }
+        const binding = resolveApprovalBinding(node, resolvedApprovalInput);
         if (!hasPin) output = options.onApprovalDryRun ? await options.onApprovalDryRun(node, resolvedApprovalInput) : { decision: 'approved', warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` }, dryRun: true };
         const decision = isRecord(output) ? output.decision : undefined;
         port = decision === 'rejected' || decision === 'expired' ? decision : 'approved';

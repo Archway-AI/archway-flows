@@ -25,6 +25,12 @@ const STOP_AND_ERROR_TERMINAL_HISTORY: &[u8] =
     include_bytes!("fixtures/replay_f7681eb/stop_and_error_terminal_v1.json");
 const STOP_AND_ERROR_ROUTED_HISTORY: &[u8] =
     include_bytes!("fixtures/replay_f7681eb/stop_and_error_routed_v1.json");
+const V26_APPROVAL_ARGS_NULL_HISTORY: &[u8] =
+    include_bytes!("fixtures/replay_c1246369/governed_args_null_v26.json");
+const V26_APPROVAL_ARGS_ARRAY_HISTORY: &[u8] =
+    include_bytes!("fixtures/replay_c1246369/governed_args_array_v26.json");
+const V26_APPROVAL_TOOL_EMPTY_HISTORY: &[u8] =
+    include_bytes!("fixtures/replay_c1246369/governed_tool_empty_v26.json");
 
 const NEW_PATCH_IDS: &[&str] = &[
     "flows-code-timeout-v2",
@@ -37,6 +43,7 @@ const NEW_PATCH_IDS: &[&str] = &[
     "flows-http-shadow-simulated-v1",
     "flows-http-shadow-blob-provenance-v1",
     "flows-http-shadow-blob-activity-contract-v2",
+    "flows-approval-binding-contract-v2",
 ];
 
 static DRAIN_MODE_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -677,4 +684,49 @@ async fn replays_pre_patch_empty_external_for_each_loop_without_nondeterminism()
         )
         .await
         .expect("pre-patch empty external-capable for_each history must replay cleanly");
+}
+
+#[tokio::test]
+async fn replays_v26_c1246369_approval_binding_histories_without_nondeterminism() {
+    let _default_mode = DRAIN_MODE_LOCK.read().await;
+    for (label, bytes) in [
+        ("v26_governed_args_null", V26_APPROVAL_ARGS_NULL_HISTORY),
+        ("v26_governed_args_array", V26_APPROVAL_ARGS_ARRAY_HISTORY),
+        ("v26_governed_tool_empty", V26_APPROVAL_TOOL_EMPTY_HISTORY),
+    ] {
+        let history = WorkflowHistory::from_json(bytes)
+            .unwrap_or_else(|err| panic!("failed to decode {label}: {err}"));
+        let replayer = build_replayer();
+        let result = replayer
+            .replay_workflows([history])
+            .await
+            .unwrap_or_else(|err| panic!("replayer worker failed for {label}: {err}"))
+            .pop()
+            .expect("single replay result");
+        assert_eq!(
+            result.replay_failure, None,
+            "{label} failed deterministic replay on current FlowRun: {:?}",
+            result.replay_failure
+        );
+        let events = result.history.events();
+        let patches = recorded_patch_ids(events);
+        assert!(
+            !patches
+                .iter()
+                .any(|p| p == "flows-approval-binding-contract-v2"),
+            "{label} historical v26 fixture must not contain flows-approval-binding-contract-v2: {patches:?}"
+        );
+        let remote = remote_activity_types(events);
+        assert!(
+            remote.iter().any(|a| a == "ledger.propose_action"),
+            "{label} expected historical ledger.propose_action activity: {remote:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e.attributes,
+                Some(Attributes::WorkflowExecutionCompletedEventAttributes(_))
+            )),
+            "{label} expected completed workflow history"
+        );
+    }
 }

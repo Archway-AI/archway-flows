@@ -10,6 +10,7 @@ use flows_kernel::{
     canonical::canonicalize_json,
     expr::{eval_expr, extract_step_refs, parse_expr},
     ir::{Config, ExprOrString, NodeKind, NodeSpec},
+    trim_ecma_whitespace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,6 +75,7 @@ const MANUAL_PROPOSAL_SUFFIX: &str = "#manual";
 pub(super) const APPROVAL_LOOP_ITEM_KEY_V1_PATCH: &str = "approval-loop-item-key-v1";
 pub(super) const STANDALONE_APPROVAL_V1_PATCH: &str = "flows-standalone-approval-v1";
 pub(super) const STANDALONE_CHILD_APPROVAL_V1_PATCH: &str = "flows-standalone-child-approval-v1";
+pub(crate) const APPROVAL_BINDING_CONTRACT_V2_PATCH: &str = "flows-approval-binding-contract-v2";
 
 fn child_approval_attempt(workflow_id: &str, loop_index: Option<u64>) -> i32 {
     let nested_batches = workflow_id.matches(":batch:").count() > 1;
@@ -271,7 +273,18 @@ struct Binding {
 }
 
 impl Binding {
+    #[cfg(test)]
     fn resolve(input: &mut Value, extra: &Config, data: &Value, org: &str) -> StepResult<Self> {
+        Self::resolve_with_contract(input, extra, data, org, true)
+    }
+
+    fn resolve_with_contract(
+        input: &mut Value,
+        extra: &Config,
+        data: &Value,
+        org: &str,
+        strict_contract: bool,
+    ) -> StepResult<Self> {
         let input = input.as_object_mut().ok_or("INVALID_APPROVAL")?;
         let cli_payload_sha256 = cli_binding(input, extra, data, org)?;
         let mut field = |name: &str, aliases: &[&str]| -> StepResult<Option<String>> {
@@ -287,17 +300,17 @@ impl Binding {
                 .chain(rendered.as_ref());
             let mut expected = None;
             for value in values {
-                if value.is_null() {
+                if strict_contract && value.is_null() {
                     return Err(MISMATCH);
                 }
                 let actual = if name == "governedArgs" {
-                    if !value.is_object() {
+                    if strict_contract && !value.is_object() {
                         return Err(MISMATCH);
                     }
                     canonicalize_json(value).map_err(|_| MISMATCH)?
                 } else {
                     let text = value.as_str().ok_or(MISMATCH)?;
-                    if text.trim().is_empty() {
+                    if strict_contract && trim_ecma_whitespace(text).is_empty() {
                         return Err(MISMATCH);
                     }
                     text.to_owned()
@@ -1109,7 +1122,9 @@ pub(super) async fn decide(
         Some(value) => template(value, data)?,
         None => json!({}),
     };
-    let binding = Binding::resolve(&mut input, extra, data, &step.run.org_id)?;
+    let strict_binding = ctx.patched(APPROVAL_BINDING_CONTRACT_V2_PATCH);
+    let binding =
+        Binding::resolve_with_contract(&mut input, extra, data, &step.run.org_id, strict_binding)?;
     let risk = risk.as_deref().unwrap_or("standard");
     let action_name = ledger_action.as_ref().ok_or("INVALID_APPROVAL")?;
     let mut spec = json!({

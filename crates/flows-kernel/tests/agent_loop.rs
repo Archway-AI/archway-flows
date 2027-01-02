@@ -1084,3 +1084,371 @@ fn v26_plain_approval_governed_agent_and_unified_alias_contracts() {
         "structurally equal reordered _governed_args alias must pass"
     );
 }
+
+#[test]
+fn v27_static_approval_expr_governed_dominance_agent_bounds_and_whitespace_parity() {
+    let valid_pin = pin("a");
+    let plain_approval = |approval: Value| {
+        json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "v27-approval-check",
+            "title": "V27 Approval Check",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [approval],
+            "edges": [{ "from": "start", "port": "out", "to": "a" }]
+        })
+    };
+
+    // V27-P1-02: statically-constant $expr type checks on approval fields
+    for (label, approval) in [
+        (
+            "input static int",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","input":{"$expr":"1"}}),
+        ),
+        (
+            "input static null",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","input":{"$expr":"null"}}),
+        ),
+        (
+            "input static array",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","input":{"$expr":"split('a,b', ',')"}}),
+        ),
+        (
+            "input static string",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","input":{"$expr":"'x'"}}),
+        ),
+        (
+            "governedArgs static null",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","governedArgs":{"$expr":"null"}}),
+        ),
+        (
+            "governedArgs static array",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","governedArgs":{"$expr":"split('a,b', ',')"}}),
+        ),
+        (
+            "governedArgs static int",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","governedArgs":{"$expr":"1"}}),
+        ),
+        (
+            "target static int",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":{"$expr":"1"}}),
+        ),
+        (
+            "target static blank",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":{"$expr":"'   '"}}),
+        ),
+        (
+            "target static bom",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":{"$expr":"'\u{FEFF}'"}}),
+        ),
+        (
+            "governedTool static blank",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","governedTool":{"$expr":"'\u{FEFF}'"}}),
+        ),
+        (
+            "governedSchemaHash static bad",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","governedSchemaHash":{"$expr":"'not-a-hash'"}}),
+        ),
+        // V27-P2-03: BOM rejected, non-string risk rejected
+        (
+            "ledgerAction BOM",
+            json!({"id":"a","type":"approval","ledgerAction":"\u{FEFF}","target":"order"}),
+        ),
+        (
+            "risk integer",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","risk":12}),
+        ),
+        (
+            "risk null",
+            json!({"id":"a","type":"approval","ledgerAction":"orders.review","target":"order","risk":null}),
+        ),
+    ] {
+        let report = validate_flow_value(&plain_approval(approval));
+        assert!(!report.valid, "expected reject for {label}: {report:?}");
+    }
+
+    // V27-P2-03: U+0085 NEL is NOT ECMAScript whitespace (accepted identically to TS .trim())
+    assert!(
+        validate_flow_value(&plain_approval(json!({
+            "id":"a","type":"approval","ledgerAction":"\u{0085}","target":"\u{0085}","risk":"high"
+        })))
+        .valid,
+        "U+0085 NEL must match ECMAScript String.prototype.trim()"
+    );
+    // Dynamic $expr on approval fields remain valid
+    assert!(
+        validate_flow_value(&plain_approval(json!({
+            "id":"a","type":"approval","ledgerAction":"orders.review",
+            "target":{"$expr":"trigger.order_id"},
+            "input":{"$expr":"trigger.payload"},
+            "governedArgs":{"$expr":"trigger.args"},
+            "governedTool":{"$expr":"trigger.tool"},
+            "governedSchemaHash":{"$expr":"trigger.hash"}
+        })))
+        .valid
+    );
+
+    // V27-P1-03: governed agent schemaHashes pin requirement + approved-port dominance
+    let make_agent_flow = |agent: Value, edges: Value| {
+        json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "v27-governed-agent",
+            "title": "V27 Governed Agent",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [
+                {
+                    "id": "approve_capture",
+                    "type": "approval",
+                    "ledgerAction": "shopify.order.capture_payment",
+                    "target": "ord_1",
+                    "governedTool": "shopify_capture_payment",
+                    "governedSchemaHash": valid_pin,
+                    "governedArgs": { "order_id": "ord_1" },
+                    "expiresInSec": 3600
+                },
+                agent
+            ],
+            "edges": edges
+        })
+    };
+    let good_agent = json!({
+        "id": "triage",
+        "type": "agent",
+        "instructions": "Capture approved order.",
+        "allowedTools": ["shopify_get_order", "shopify_capture_payment"],
+        "schemaHashes": {
+            "shopify_get_order": pin("b"),
+            "shopify_capture_payment": valid_pin
+        },
+        "allowGovernedWrites": true,
+        "warrantRef": { "$expr": "steps.approve_capture.output.warrant" },
+        "sideEffects": "non_idempotent",
+        "idempotencyKey": { "$expr": "trigger.id" },
+        "maxSteps": 4,
+        "timeoutMs": 30000,
+        "outputSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } }, "additionalProperties": false }
+    });
+    let good_edges = json!([
+        { "from": "start", "port": "out", "to": "approve_capture" },
+        { "from": "approve_capture", "port": "approved", "to": "triage" }
+    ]);
+    assert!(validate_flow_value(&make_agent_flow(good_agent.clone(), good_edges.clone())).valid);
+
+    // Deleting schemaHashes.shopify_capture_payment or entire schemaHashes must fail
+    let mut missing_write_pin = good_agent.clone();
+    missing_write_pin["schemaHashes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shopify_capture_payment");
+    assert!(!validate_flow_value(&make_agent_flow(missing_write_pin, good_edges.clone())).valid);
+
+    let mut no_hashes = good_agent.clone();
+    no_hashes.as_object_mut().unwrap().remove("schemaHashes");
+    assert!(!validate_flow_value(&make_agent_flow(no_hashes, good_edges.clone())).valid);
+
+    // Rejected/expired/bypass edges must fail for governed agent
+    for bad_edges in [
+        json!([
+            { "from": "start", "port": "out", "to": "approve_capture" },
+            { "from": "approve_capture", "port": "rejected", "to": "triage" }
+        ]),
+        json!([
+            { "from": "start", "port": "out", "to": "approve_capture" },
+            { "from": "approve_capture", "port": "expired", "to": "triage" }
+        ]),
+        json!([
+            { "from": "start", "port": "out", "to": "approve_capture" },
+            { "from": "approve_capture", "port": "approved", "to": "triage" },
+            { "from": "start", "port": "out", "to": "triage" }
+        ]),
+    ] {
+        assert!(
+            !validate_flow_value(&make_agent_flow(good_agent.clone(), bad_edges)).valid,
+            "non-approved or bypassed path to governed agent must fail"
+        );
+    }
+
+    // V27-P1-03: approved-port dominance on warranted agent_loop
+    for bad_port in ["rejected", "expired"] {
+        let mut bad_loop = flow(warranted());
+        bad_loop["edges"][1]["port"] = json!(bad_port);
+        assert!(
+            !validate_flow_value(&bad_loop).valid,
+            "agent_loop reachable via {bad_port} must fail"
+        );
+    }
+    let mut bypassed_loop = flow(warranted());
+    bypassed_loop["edges"].as_array_mut().unwrap().push(json!({
+        "from": "start", "port": "out", "to": "triage"
+    }));
+    assert!(!validate_flow_value(&bypassed_loop).valid);
+
+    // V27-P1-04: publish-time agent execution bounds
+    let base_ro_agent = json!({
+        "id": "ro",
+        "type": "agent",
+        "instructions": "Inspect order.",
+        "allowedTools": ["shopify_get_order"],
+        "maxSteps": 4,
+        "timeoutMs": 30000,
+        "outputSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } }, "additionalProperties": false }
+    });
+    let wrap_ro = |agent: Value| {
+        json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "v27-agent-bounds",
+            "title": "V27 Agent Bounds",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [agent],
+            "edges": [{ "from": "start", "port": "out", "to": "ro" }]
+        })
+    };
+    assert!(validate_flow_value(&wrap_ro(base_ro_agent.clone())).valid);
+
+    let mut missing_instr = base_ro_agent.clone();
+    missing_instr
+        .as_object_mut()
+        .unwrap()
+        .remove("instructions");
+    let cases = [
+        ("maxSteps 26", {
+            let mut a = base_ro_agent.clone();
+            a["maxSteps"] = json!(26);
+            a
+        }),
+        ("maxSteps 0", {
+            let mut a = base_ro_agent.clone();
+            a["maxSteps"] = json!(0);
+            a
+        }),
+        ("maxSteps float", {
+            let mut a = base_ro_agent.clone();
+            a["maxSteps"] = json!(2.5);
+            a
+        }),
+        ("timeoutMs 50", {
+            let mut a = base_ro_agent.clone();
+            a["timeoutMs"] = json!(50);
+            a
+        }),
+        ("timeoutMs 300001", {
+            let mut a = base_ro_agent.clone();
+            a["timeoutMs"] = json!(300_001);
+            a
+        }),
+        ("missing instructions", missing_instr),
+        ("blank instructions", {
+            let mut a = base_ro_agent.clone();
+            a["instructions"] = json!("\u{FEFF}");
+            a
+        }),
+        ("allowGovernedWrites string", {
+            let mut a = base_ro_agent.clone();
+            a["allowGovernedWrites"] = json!("true");
+            a
+        }),
+        ("duplicate allowedTools", {
+            let mut a = base_ro_agent.clone();
+            a["allowedTools"] = json!(["shopify_get_order", "shopify_get_order"]);
+            a
+        }),
+        ("too many allowedTools", {
+            let mut a = base_ro_agent.clone();
+            a["allowedTools"] = Value::Array((0..65).map(|i| json!(format!("tool_{i}"))).collect());
+            a
+        }),
+        ("malformed read schemaHash", {
+            let mut a = base_ro_agent.clone();
+            a["schemaHashes"] = json!({"shopify_get_order": "sha256:bad"});
+            a
+        }),
+        ("unknown tool in schemaHashes", {
+            let mut a = base_ro_agent.clone();
+            a["schemaHashes"] = json!({"other_tool": valid_pin});
+            a
+        }),
+    ];
+    for (label, agent) in cases {
+        assert!(
+            !validate_flow_value(&wrap_ro(agent)).valid,
+            "expected reject for {label}"
+        );
+    }
+
+    // Legacy replay opt-out still allows historical agent definitions missing instructions/bounds
+    let mut legacy_agent = base_ro_agent.clone();
+    legacy_agent.as_object_mut().unwrap().remove("instructions");
+    legacy_agent["maxSteps"] = json!(26);
+    let legacy_report = flows_kernel::validate_flow_with_schemas_opts(
+        &wrap_ro(legacy_agent),
+        &std::collections::BTreeMap::new(),
+        ValidateOptions {
+            allow_legacy_approvals: true,
+            ..ValidateOptions::default()
+        },
+    );
+    assert!(
+        legacy_report.valid,
+        "legacy replay must stay compatible: {legacy_report:?}"
+    );
+}
+
+#[test]
+fn v27_p2_02_ecma_regex_quantifier_and_assertion_syntax_parity() {
+    let form_with_pattern = |pattern: &str| {
+        json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "v27-regex-parity",
+            "title": "V27 Regex Parity",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": {
+                "id": "start",
+                "type": "form",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string", "pattern": pattern }
+                    },
+                    "required": ["code"],
+                    "additionalProperties": false
+                }
+            },
+            "nodes": [{ "id": "done", "type": "noop" }],
+            "edges": [{ "from": "start", "port": "out", "to": "done" }]
+        })
+    };
+
+    for bad in [
+        "^a{1}{2}$",
+        "^a?{2}$",
+        "^a??+$",
+        "^a$?",
+        "^\\b?$",
+        "^\\B+$",
+        "^*$",
+        "^a{1,2}??$",
+    ] {
+        let rep = validate_flow_value(&form_with_pattern(bad));
+        assert!(
+            !rep.valid,
+            "expected invalid regex rejection for {bad}: {rep:?}"
+        );
+    }
+    for good in [
+        "^a{1,2}?$",
+        "^a+?$",
+        "^a*?$",
+        "^a??$",
+        "^a{1}?$",
+        "^[a-z]+?$",
+    ] {
+        let rep = validate_flow_value(&form_with_pattern(good));
+        assert!(
+            rep.valid,
+            "expected valid lazy regex acceptance for {good}: {rep:?}"
+        );
+    }
+}

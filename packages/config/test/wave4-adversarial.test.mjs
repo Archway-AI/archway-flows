@@ -586,6 +586,7 @@ test('pattern messages name the field and anchor, agent and mcp_tool schemas are
   const agentFlow = withNode({
     id: 'a',
     type: 'agent',
+    instructions: 'Run agent.',
     allowedTools: ['t'],
     maxSteps: 3,
     timeoutMs: 1000,

@@ -647,7 +647,7 @@ fn explicit_parallel_convergence_and_merge_modes() {
 #[test]
 fn agent_and_cli_limits() {
     let v = flow(
-        json!([{"id":"agent","type":"agent","allowedTools":["read"],"maxSteps":2,"timeoutSec":1,
+        json!([{"id":"agent","type":"agent","instructions":"Read the record.","allowedTools":["read"],"maxSteps":2,"timeoutSec":1,
         "outputSchema":{"type":"object"}},{"id":"cli","type":"cli","risk":"high","runnerQueue":"flows-runner-shop",
         "idempotencyKey":{"$expr":"trigger.event_id"}}]),
     );

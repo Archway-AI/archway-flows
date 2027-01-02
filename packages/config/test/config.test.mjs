@@ -3257,7 +3257,7 @@ test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary
       { id: 'ro_tool', type: 'connect_tool', tool: 'shopify_get_order', schemaHash, args: { order_id: 'ord_1' }, sideEffects: 'none' },
       { id: 'http_get', type: 'http_request', method: 'GET', url: 'https://api.example.com/status', sideEffects: 'none' },
       { id: 'llm_preview', type: 'llm', provider: 'openai', model: 'gpt-4o-mini', instructions: 'Summarize order' },
-      { id: 'agent_ro', type: 'agent', allowedTools: ['shopify_get_order'], maxSteps: 2, timeoutMs: 5000, outputSchema: { type: 'object', properties: { summary: { type: 'string' } } } },
+      { id: 'agent_ro', type: 'agent', instructions: 'Inspect order.', allowedTools: ['shopify_get_order'], maxSteps: 2, timeoutMs: 5000, outputSchema: { type: 'object', properties: { summary: { type: 'string' } } } },
       { id: 'agent_loop_ro', type: 'agent_loop', allowedTools: ['shopify_get_order'], instructions: 'Inspect order', writePolicy: 'read_only', maxTurns: 2, maxTokens: 512, timeoutMs: 5000 },
       { id: 'code_no_hook', type: 'code', language: 'javascript', code: 'export default function run(i) { return i; }', input: { $expr: 'trigger' } },
       { id: 'wait_step', type: 'wait', durationSec: 5 },
@@ -6097,4 +6097,140 @@ test('V26-P2-01: TS schema pattern validation enforces exact Unicode 16.0 proper
   const nonLetter = compileSchemaPattern('^\\P{L}+$');
   assert.ok(nonLetter);
   assert.equal(nonLetter.test('\u{16EA0}'), true);
+});
+
+
+test('V27-P1-02 / V27-P1-03 / V27-P2-06: simulator validates approval runtime types, governed agent/agent_loop warrants, and agent_loop dry-run provenance', async () => {
+  const pinA = `sha256:${'a'.repeat(64)}`;
+  const bypassValidator = { validateFlow: () => ({ ok: true, findings: [] }) };
+
+  // V27-P1-02: simulator fails cleanly on dynamic or static invalid approval runtime values
+  for (const [label, approval, triggerPayload, expectedErr] of [
+    ['input evaluates to 1', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'order', input: { $expr: 'trigger.val' } }, { val: 1 }, 'INVALID_APPROVAL'],
+    ['input evaluates to null', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'order', input: { $expr: 'trigger.val' } }, { val: null }, 'INVALID_APPROVAL'],
+    ['input evaluates to array', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'order', input: { $expr: 'trigger.val' } }, { val: [] }, 'INVALID_APPROVAL'],
+    ['governedArgs evaluates to null', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'order', governedArgs: { $expr: 'trigger.val' } }, { val: null }, 'WARRANT_BINDING_MISMATCH'],
+    ['governedArgs evaluates to array', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'order', governedArgs: { $expr: 'trigger.val' } }, { val: [] }, 'WARRANT_BINDING_MISMATCH'],
+    ['governedTool evaluates to blank', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: 'order', governedTool: { $expr: 'trigger.val' } }, { val: '   ' }, 'WARRANT_BINDING_MISMATCH'],
+    ['target evaluates to empty', { id: 'a', type: 'approval', ledgerAction: 'orders.review', target: { $expr: 'trigger.val' } }, { val: '' }, 'INVALID_APPROVAL'],
+  ]) {
+    const flow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v27-sim-approval',
+      title: 'V27 Sim Approval',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [approval],
+      edges: [{ from: 'start', port: 'out', to: 'a' }],
+    };
+    const sim = await simulateFlowDryRun(flow, { triggerPayload, strictKernelExpr: true, validator: bypassValidator });
+    assert.equal(sim.ok, false, `${label}: expected failure`);
+    assert.equal(sim.error, expectedErr, `${label}: expected ${expectedErr}, got ${sim.error}`);
+  }
+
+  // V27-P1-03: simulator rejects governed agent missing schemaHashes pin and agent_loop without valid approved warrant
+  const agentMissingPinFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v27-sim-agent-pin',
+    title: 'V27 Sim Agent Pin',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'approve', type: 'approval', ledgerAction: 'shopify.capture', target: 'ord_1', governedTool: 'shopify_capture_payment', governedSchemaHash: pinA, governedArgs: { order_id: 'ord_1' } },
+      { id: 'ag', type: 'agent', instructions: 'Capture.', allowedTools: ['shopify_capture_payment'], allowGovernedWrites: true, warrantRef: { $expr: 'steps.approve.output.warrant' }, sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.id' }, maxSteps: 2, timeoutMs: 5000, outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'approve' },
+      { from: 'approve', port: 'approved', to: 'ag' },
+    ],
+  };
+  const agentPinSim = await simulateFlowDryRun(agentMissingPinFlow, { triggerPayload: { id: '1' }, strictKernelExpr: true, validator: bypassValidator });
+  assert.equal(agentPinSim.ok, false);
+  assert.equal(agentPinSim.error, 'AGENT_TOOL_NOT_READ_ONLY');
+
+  const loopRejectedFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v27-sim-loop-warrant',
+    title: 'V27 Sim Loop Warrant',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'approve', type: 'approval', ledgerAction: 'shopify.capture', target: 'ord_1', governedTool: 'shopify_capture_payment', governedSchemaHash: pinA, governedArgs: { order_id: 'ord_1' } },
+      { id: 'loop', type: 'agent_loop', instructions: 'Capture.', allowedTools: ['shopify_capture_payment'], mutationPolicy: 'warrant_required', sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.id' }, warrants: { shopify_capture_payment: { warrantRef: { $expr: 'steps.approve.output.warrant' }, schemaHash: pinA } }, maxTurns: 2, maxTokens: 1024, timeoutMs: 5000, outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'approve' },
+      { from: 'approve', port: 'rejected', to: 'loop' },
+    ],
+  };
+  const loopRejSim = await simulateFlowDryRun(loopRejectedFlow, {
+    triggerPayload: { id: '1' },
+    strictKernelExpr: true,
+    validator: bypassValidator,
+    onApprovalDryRun: () => ({ decision: 'rejected', warrant: { actionId: 'a1' } }),
+  });
+  assert.equal(loopRejSim.ok, false);
+  assert.equal(loopRejSim.error, 'WARRANT_INVALID');
+
+  // V27-P2-06: documented shopify-warranted-agent-loop-capture classifies triage_and_capture as suppressed
+  const guideLoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'shopify-warranted-agent-loop-capture',
+    title: 'Warranted Agent Loop Payment Capture',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order_created', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] },
+    nodes: [
+      {
+        id: 'approve_capture',
+        type: 'approval',
+        ledgerAction: 'shopify.order.capture_payment',
+        target: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+        governedTool: 'shopify_capture_payment',
+        governedSchemaHash: 'sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca',
+        governedArgs: {
+          order_id: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+          amount: { $expr: 'trigger.payload.total_price' },
+          currency: { $expr: 'trigger.payload.currency' },
+        },
+        expiresInSec: 3600,
+      },
+      {
+        id: 'triage_and_capture',
+        type: 'agent_loop',
+        instructions: 'Inspect the Shopify order and capture the approved payment.',
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('capture:', trigger.payload.id)" },
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        warrants: {
+          shopify_capture_payment: {
+            warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+            schemaHash: 'sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca',
+          },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' }, summary: { type: 'string' } },
+          required: ['captured', 'summary'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_created', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage_and_capture' },
+    ],
+  };
+  const guideSim = await simulateFlowDryRun(guideLoopFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { payload: { id: 1001, name: '#1001', total_price: '920.00', currency: 'USD' } },
+  });
+  assert.equal(guideSim.ok, true, guideSim.error);
+  assert.equal(guideSim.steps[0].executionKind, 'suppressed');
+  assert.equal(guideSim.steps[1].executionKind, 'suppressed');
+  assert.deepEqual(guideSim.provenanceSummary.suppressed, ['approve_capture', 'triage_and_capture']);
+  assert.deepEqual(guideSim.provenanceSummary.simulated, []);
 });
