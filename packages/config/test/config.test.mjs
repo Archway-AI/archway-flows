@@ -4683,3 +4683,375 @@ test('diffFlowDefinitions flags skipped-to-live external write activation and ma
     approvalDrafted.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'approve_payout'),
   );
 });
+
+test('diffFlowDefinitions propagates skipped runMode through edge-defined for_each loops across top-level, nested, subflow, and inline loop scopes without crossing after_loop', () => {
+  const makeEdgeLoopFlow = ({
+    eachExtra = {},
+    sendExtra = {},
+    afterExtra = {},
+    nodesOrder = 'loop-first',
+    multiHop = false,
+    backEdge = false,
+  } = {}) => {
+    const eachNode = {
+      id: 'each',
+      type: 'for_each',
+      items: { $expr: 'trigger.items' },
+      ...eachExtra,
+    };
+    const transformNode = {
+      id: 'shape',
+      type: 'transform',
+      output: { id: { $expr: 'loop.item.id' } },
+    };
+    const sendNode = {
+      id: 'send',
+      type: 'http_request',
+      method: 'POST',
+      url: 'https://payments.example/v1/charges',
+      body: { item: { $expr: 'loop.item' } },
+      idempotencyKey: { $expr: 'loop.item.id' },
+      ...sendExtra,
+    };
+    const afterNode = {
+      id: 'after_write',
+      type: 'http_request',
+      method: 'POST',
+      url: 'https://payments.example/v1/summary',
+      body: { done: true },
+      idempotencyKey: { $expr: 'trigger.id' },
+      ...afterExtra,
+    };
+
+    const nodes = multiHop
+      ? (nodesOrder === 'send-first' ? [sendNode, transformNode, afterNode, eachNode] : [eachNode, transformNode, sendNode, afterNode])
+      : (nodesOrder === 'send-first' ? [sendNode, afterNode, eachNode] : [eachNode, sendNode, afterNode]);
+
+    const edges = [
+      { from: 'start', port: 'out', to: 'each' },
+      ...(multiHop
+        ? [
+            { from: 'each', port: 'item', to: 'shape' },
+            { from: 'shape', port: 'out', to: 'send' },
+          ]
+        : [{ from: 'each', port: 'item', to: 'send' }]),
+      ...(backEdge ? [{ from: 'send', port: 'out', to: 'each' }] : []),
+      { from: 'each', port: 'after_loop', to: 'after_write' },
+    ];
+
+    return {
+      schema: 'archway.flows.definition.v1',
+      slug: 'edge-loop-activation',
+      title: 'Edge Loop Activation',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes,
+      edges,
+    };
+  };
+
+  // 1. Astra v21 counterexample (V21-P1-02): edge-defined for_each draft -> live activates item HTTP POST, not after_loop
+  for (const skippedMode of ['draft', 'dry_run', 'shadow']) {
+    const activated = diffFlowDefinitions(
+      makeEdgeLoopFlow({ eachExtra: { runMode: skippedMode } }),
+      makeEdgeLoopFlow({ eachExtra: {} }),
+    );
+    assert.equal(activated.summary.hasRiskFlags, true, `expected risk flag for ${skippedMode}`);
+    assert.ok(
+      activated.riskFlags.some(
+        f => f.kind === 'external_write_activated' && f.target === 'send' && f.message.includes(`from ${skippedMode} to live`),
+      ),
+      `expected external_write_activated on send for ${skippedMode}: ${JSON.stringify(activated.riskFlags)}`,
+    );
+    assert.equal(
+      activated.riskFlags.some(f => f.target === 'after_write'),
+      false,
+      `after_loop node must not be treated as loop body for ${skippedMode}`,
+    );
+  }
+
+  // 2. Multi-hop edge-defined loop (each --item--> shape --out--> send) + reverse node order + back-edge guard
+  const multiHopActivated = diffFlowDefinitions(
+    makeEdgeLoopFlow({ eachExtra: { runMode: 'draft' }, multiHop: true, nodesOrder: 'send-first', backEdge: true }),
+    makeEdgeLoopFlow({ eachExtra: {}, multiHop: true, nodesOrder: 'send-first', backEdge: true }),
+  );
+  assert.equal(multiHopActivated.summary.hasRiskFlags, true);
+  assert.ok(
+    multiHopActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'send'),
+  );
+  assert.equal(
+    multiHopActivated.riskFlags.some(f => f.target === 'after_write'),
+    false,
+  );
+
+  // 3. Nested edge-defined loops (outer --item--> inner --item--> send, inner --after_loop--> after_inner, outer --after_loop--> after_outer)
+  const makeNestedEdgeLoops = ({ outerMode, innerMode } = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'nested-edge-loops',
+    title: 'Nested Edge Loops',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'send', type: 'http_request', method: 'POST', url: 'https://erp.example/item', idempotencyKey: { $expr: 'loop.item.id' } },
+      { id: 'after_inner', type: 'http_request', method: 'POST', url: 'https://erp.example/group', idempotencyKey: { $expr: 'trigger.id' } },
+      { id: 'after_outer', type: 'http_request', method: 'POST', url: 'https://erp.example/all', idempotencyKey: { $expr: 'trigger.id' } },
+      { id: 'inner', type: 'for_each', items: { $expr: 'loop.item.lines' }, ...(innerMode ? { runMode: innerMode } : {}) },
+      { id: 'outer', type: 'for_each', items: { $expr: 'trigger.orders' }, ...(outerMode ? { runMode: outerMode } : {}) },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'outer' },
+      { from: 'outer', port: 'item', to: 'inner' },
+      { from: 'inner', port: 'item', to: 'send' },
+      { from: 'inner', port: 'after_loop', to: 'after_inner' },
+      { from: 'outer', port: 'after_loop', to: 'after_outer' },
+    ],
+  });
+
+  // Activating outer activates both send and after_inner (both inside outer's body), but NOT after_outer
+  const outerActivated = diffFlowDefinitions(
+    makeNestedEdgeLoops({ outerMode: 'draft' }),
+    makeNestedEdgeLoops({}),
+  );
+  assert.ok(outerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'send'));
+  assert.ok(outerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_inner'));
+  assert.equal(outerActivated.riskFlags.some(f => f.target === 'after_outer'), false);
+
+  // Activating inner (while outer is live) activates ONLY send, NOT after_inner or after_outer
+  const innerActivated = diffFlowDefinitions(
+    makeNestedEdgeLoops({ innerMode: 'draft' }),
+    makeNestedEdgeLoops({}),
+  );
+  assert.ok(innerActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'send'));
+  assert.equal(innerActivated.riskFlags.some(f => f.target === 'after_inner'), false);
+  assert.equal(innerActivated.riskFlags.some(f => f.target === 'after_outer'), false);
+
+  // Activating outer while inner remains dry_run does NOT activate send (still skipped by inner), but DOES activate after_inner
+  const outerUnpausedInnerStillSkipped = diffFlowDefinitions(
+    makeNestedEdgeLoops({ outerMode: 'draft', innerMode: 'dry_run' }),
+    makeNestedEdgeLoops({ innerMode: 'dry_run' }),
+  );
+  assert.equal(outerUnpausedInnerStillSkipped.riskFlags.some(f => f.target === 'send'), false);
+  assert.ok(outerUnpausedInnerStillSkipped.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_inner'));
+
+  // 4. Edge-defined for_each inside an embedded subflow and inside an inline for_each graph body, plus edge-defined for_each targeting an embedded subflow
+  const makeScopedEdgeLoops = ({ subLoopDraft = false, inlineLoopDraft = false, topLoopDraft = false } = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'scoped-edge-loops',
+    title: 'Scoped Edge Loops',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'run_child',
+        type: 'subflow',
+        flowSlug: 'child-edge-loop',
+        flowVersionId: 'ver_1',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'child-edge-loop',
+          title: 'Child Edge Loop',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'child_start', type: 'subflow' },
+          nodes: [
+            { id: 'sub_each', type: 'for_each', items: { $expr: 'trigger.items' }, ...(subLoopDraft ? { runMode: 'draft' } : {}) },
+            { id: 'sub_send', type: 'http_request', method: 'POST', url: 'https://erp.example/sub', idempotencyKey: { $expr: 'loop.item.id' } },
+          ],
+          edges: [
+            { from: 'child_start', port: 'out', to: 'sub_each' },
+            { from: 'sub_each', port: 'item', to: 'sub_send' },
+          ],
+        },
+      },
+      {
+        id: 'inline_outer',
+        type: 'for_each',
+        items: { $expr: 'trigger.batches' },
+        body: {
+          entry: 'inline_each',
+          nodes: [
+            { id: 'inline_each', type: 'for_each', items: { $expr: 'loop.item' }, ...(inlineLoopDraft ? { runMode: 'draft' } : {}) },
+            { id: 'inline_send', type: 'http_request', method: 'POST', url: 'https://erp.example/inline', idempotencyKey: { $expr: 'loop.item.id' } },
+          ],
+          edges: [{ from: 'inline_each', port: 'item', to: 'inline_send' }],
+        },
+      },
+      { id: 'top_each', type: 'for_each', items: { $expr: 'trigger.jobs' }, ...(topLoopDraft ? { runMode: 'draft' } : {}) },
+      {
+        id: 'loop_subflow',
+        type: 'subflow',
+        flowSlug: 'job-subflow',
+        flowVersionId: 'ver_1',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'job-subflow',
+          title: 'Job Subflow',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'job_start', type: 'subflow' },
+          nodes: [
+            { id: 'job_send', type: 'http_request', method: 'POST', url: 'https://erp.example/job', idempotencyKey: { $expr: 'trigger.id' } },
+          ],
+          edges: [{ from: 'job_start', port: 'out', to: 'job_send' }],
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'run_child' },
+      { from: 'run_child', port: 'out', to: 'inline_outer' },
+      { from: 'inline_outer', port: 'after_loop', to: 'top_each' },
+      { from: 'top_each', port: 'item', to: 'loop_subflow' },
+    ],
+  });
+
+  const scopedActivated = diffFlowDefinitions(
+    makeScopedEdgeLoops({ subLoopDraft: true, inlineLoopDraft: true, topLoopDraft: true }),
+    makeScopedEdgeLoops({}),
+  );
+  assert.ok(scopedActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'run_child > subflow > sub_send'));
+  assert.ok(scopedActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'inline_outer > for_each > inline_send'));
+  assert.ok(scopedActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'loop_subflow > subflow > job_send'));
+});
+
+test('diffFlowDefinitions compares manual confirmation, requireApproval, approval, warrantRef, and warrants independently', () => {
+  const pinA = `sha256:${'a'.repeat(64)}`;
+  const makeHttpFlow = (nodeExtra = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'manual-approval-gate',
+    title: 'Manual Approval Gate',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'send',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/charges',
+        body: { amount: 50 },
+        idempotencyKey: { $expr: 'trigger.id' },
+        ...nodeExtra,
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'send' }],
+  });
+
+  // 1. All 4 Astra v21 counterexamples (V21-P1-03): HTTP POST removing runMode: "manual" -> default live or explicit live
+  const counterexamples = [
+    ['no other field', {}],
+    ['requireApproval retained', { requireApproval: true }],
+    ['approval: true retained', { approval: true }],
+    ['warrantRef retained', { warrantRef: { $expr: 'trigger.warrant' } }],
+  ];
+  for (const [label, retained] of counterexamples) {
+    for (const afterRunMode of [{}, { runMode: 'live' }]) {
+      const diff = diffFlowDefinitions(
+        makeHttpFlow({ runMode: 'manual', ...retained }),
+        makeHttpFlow({ ...afterRunMode, ...retained }),
+      );
+      assert.equal(diff.summary.hasRiskFlags, true, `${label}: expected risk flags`);
+      assert.ok(
+        diff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'send'),
+        `${label}: expected removed_approval_gate on send, got ${JSON.stringify(diff.riskFlags)}`,
+      );
+    }
+  }
+
+  // 2. Removing requireApproval: true alone or alongside another gate ALWAYS emits removed_approval_gate
+  for (const retained of [{}, { runMode: 'manual' }, { approval: true }, { warrantRef: { $expr: 'trigger.warrant' } }]) {
+    const diff = diffFlowDefinitions(
+      makeHttpFlow({ requireApproval: true, ...retained }),
+      makeHttpFlow({ ...retained }),
+    );
+    assert.ok(
+      diff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'send'),
+      `expected removed_approval_gate when dropping requireApproval with ${JSON.stringify(retained)}`,
+    );
+  }
+
+  // 3. Removing approval: true or warrantRef independently while retaining other mechanisms still emits removed_approval_gate
+  const dropApprovalKeepManual = diffFlowDefinitions(
+    makeHttpFlow({ runMode: 'manual', approval: true }),
+    makeHttpFlow({ runMode: 'manual' }),
+  );
+  assert.ok(dropApprovalKeepManual.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'send'));
+
+  const dropWarrantKeepApproval = diffFlowDefinitions(
+    makeHttpFlow({ approval: true, warrantRef: { $expr: 'trigger.warrant' } }),
+    makeHttpFlow({ approval: true }),
+  );
+  assert.ok(dropWarrantKeepApproval.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'send'));
+
+  // 4. Removing runMode: "manual" on an agent_loop while retaining warrants still emits removed_approval_gate
+  const makeAgentFlow = (extra = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'agent-manual-gate',
+    title: 'Agent Manual Gate',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'approve_refund', type: 'approval', governedTool: 'orders.refund', governedSchemaHash: pinA },
+      {
+        id: 'triage_agent',
+        type: 'agent_loop',
+        instructions: 'Process refunds.',
+        allowedTools: ['orders.refund'],
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        warrants: {
+          'orders.refund': {
+            warrantRef: { $expr: 'steps.approve_refund.output.warrant' },
+            schemaHash: pinA,
+          },
+        },
+        ...extra,
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'approve_refund' },
+      { from: 'approve_refund', port: 'approved', to: 'triage_agent' },
+    ],
+  });
+  const agentDropManual = diffFlowDefinitions(
+    makeAgentFlow({ runMode: 'manual' }),
+    makeAgentFlow({}),
+  );
+  assert.ok(agentDropManual.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'triage_agent'));
+
+  // 5. Replacing an approval node with a noop carrying approval: true still emits removed_approval_gate
+  const replaceApprovalNode = diffFlowDefinitions(
+    {
+      schema: 'archway.flows.definition.v1',
+      slug: 'replace-approval-node',
+      title: 'Replace Approval Node',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [{ id: 'gate', type: 'approval' }],
+      edges: [{ from: 'start', port: 'out', to: 'gate' }],
+    },
+    {
+      schema: 'archway.flows.definition.v1',
+      slug: 'replace-approval-node',
+      title: 'Replace Approval Node',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [{ id: 'gate', type: 'noop', approval: true }],
+      edges: [{ from: 'start', port: 'out', to: 'gate' }],
+    },
+  );
+  assert.ok(replaceApprovalNode.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'gate'));
+
+  // 6. Disabling a gated node (manual -> draft) or strengthening (live -> manual) emits NO risk flags
+  const manualToDraftWithExtra = diffFlowDefinitions(
+    makeHttpFlow({ runMode: 'manual', requireApproval: true, approval: true, warrantRef: { $expr: 'trigger.warrant' } }),
+    makeHttpFlow({ runMode: 'draft' }),
+  );
+  assert.equal(manualToDraftWithExtra.summary.hasRiskFlags, false);
+
+  const liveToManual = diffFlowDefinitions(
+    makeHttpFlow({}),
+    makeHttpFlow({ runMode: 'manual' }),
+  );
+  assert.equal(liveToManual.summary.hasRiskFlags, false);
+});

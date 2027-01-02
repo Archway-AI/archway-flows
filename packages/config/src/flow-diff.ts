@@ -356,8 +356,111 @@ function describeExternalWriteNode(node: Record<string, unknown>): string {
   return type;
 }
 
+function hasInlineForEachBody(node: Record<string, unknown>): boolean {
+  return Array.isArray(node.body) || (isPlainRecord(node.body) && Array.isArray(node.body.nodes));
+}
+
+function collectEdgeDefinedLoopMembers(
+  scopeNodes: ReadonlyMap<string, Record<string, unknown>>,
+  rawEdges: unknown,
+): Map<string, Set<string>> {
+  const membersByLoop = new Map<string, Set<string>>();
+  if (!Array.isArray(rawEdges) || scopeNodes.size === 0) return membersByLoop;
+
+  const outgoing = new Map<string, string[]>();
+  const itemTargets = new Map<string, string[]>();
+  for (const entry of rawEdges) {
+    if (
+      !isPlainRecord(entry) ||
+      typeof entry.from !== 'string' ||
+      typeof entry.to !== 'string' ||
+      typeof entry.port !== 'string'
+    ) {
+      continue;
+    }
+    if (!scopeNodes.has(entry.from) || !scopeNodes.has(entry.to)) continue;
+    let next = outgoing.get(entry.from);
+    if (!next) {
+      next = [];
+      outgoing.set(entry.from, next);
+    }
+    next.push(entry.to);
+    if (entry.port === 'item') {
+      let targets = itemTargets.get(entry.from);
+      if (!targets) {
+        targets = [];
+        itemTargets.set(entry.from, targets);
+      }
+      targets.push(entry.to);
+    }
+  }
+
+  for (const [loopId, loopNode] of scopeNodes) {
+    if (loopNode.type !== 'for_each' || hasInlineForEachBody(loopNode)) continue;
+    const starts = itemTargets.get(loopId);
+    if (!starts || starts.length === 0) continue;
+
+    const members = new Set<string>();
+    const visited = new Set<string>([loopId]);
+    const stack = [...starts];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (visited.has(current)) continue;
+      visited.add(current);
+      members.add(current);
+      const next = outgoing.get(current);
+      if (next) {
+        for (const target of next) {
+          if (!visited.has(target)) {
+            stack.push(target);
+          }
+        }
+      }
+    }
+    if (members.size > 0) {
+      membersByLoop.set(loopId, members);
+    }
+  }
+
+  return membersByLoop;
+}
+
+function computeEdgeDefinedLoopSkippedModes(
+  scopeNodes: ReadonlyMap<string, Record<string, unknown>>,
+  rawEdges: unknown,
+): Map<string, SkippedRunMode> {
+  const membersByLoop = collectEdgeDefinedLoopMembers(scopeNodes, rawEdges);
+  const skippedLoops: Array<{
+    readonly loopId: string;
+    readonly mode: SkippedRunMode;
+    readonly members: ReadonlySet<string>;
+  }> = [];
+
+  for (const [loopId, members] of membersByLoop) {
+    const loopNode = scopeNodes.get(loopId);
+    if (!loopNode) continue;
+    const ownMode = normalizeRunMode(loopNode);
+    if (isSkippedRunMode(ownMode)) {
+      skippedLoops.push({ loopId, mode: ownMode, members });
+    }
+  }
+
+  skippedLoops.sort((a, b) => (b.members.size - a.members.size) || compareLex(a.loopId, b.loopId));
+
+  const inheritedByNode = new Map<string, SkippedRunMode>();
+  for (const { mode, members } of skippedLoops) {
+    for (const memberId of members) {
+      if (!inheritedByNode.has(memberId)) {
+        inheritedByNode.set(memberId, mode);
+      }
+    }
+  }
+  return inheritedByNode;
+}
+
 function collectNodeList(
   rawNodes: unknown,
+  rawEdges: unknown,
   scopePrefix: string,
   inheritedSkippedMode: SkippedRunMode | null,
   out: CollectedFlowGraph,
@@ -365,6 +468,20 @@ function collectNodeList(
   depth: number,
 ): void {
   if (depth > MAX_TRAVERSAL_DEPTH || !Array.isArray(rawNodes)) return;
+
+  const scopeNodes = new Map<string, Record<string, unknown>>();
+  for (const entry of rawNodes) {
+    if (!isPlainRecord(entry) || typeof entry.id !== 'string' || entry.id.length === 0) continue;
+    if (!scopeNodes.has(entry.id)) {
+      scopeNodes.set(entry.id, entry);
+    }
+  }
+
+  const edgeLoopSkippedModes =
+    inheritedSkippedMode === null
+      ? computeEdgeDefinedLoopSkippedModes(scopeNodes, rawEdges)
+      : new Map<string, SkippedRunMode>();
+
   for (const entry of rawNodes) {
     if (!isPlainRecord(entry) || typeof entry.id !== 'string' || entry.id.length === 0) continue;
     if (active.has(entry)) continue;
@@ -372,9 +489,10 @@ function collectNodeList(
     try {
       const scopedId = qualifyScope(scopePrefix, entry.id);
       const ownMode = normalizeRunMode(entry);
-      const effectiveMode: FlowEffectiveRunMode = inheritedSkippedMode ?? ownMode;
+      const nodeInheritedSkippedMode = inheritedSkippedMode ?? edgeLoopSkippedModes.get(entry.id) ?? null;
+      const effectiveMode: FlowEffectiveRunMode = nodeInheritedSkippedMode ?? ownMode;
       const childSkippedMode: SkippedRunMode | null =
-        inheritedSkippedMode ?? (isSkippedRunMode(ownMode) ? ownMode : null);
+        nodeInheritedSkippedMode ?? (isSkippedRunMode(ownMode) ? ownMode : null);
       if (!out.nodes.has(scopedId)) {
         out.nodes.set(scopedId, entry);
         out.effectiveRunModes.set(scopedId, effectiveMode);
@@ -382,11 +500,11 @@ function collectNodeList(
       if (entry.type === 'for_each') {
         const loopPrefix = `${scopedId} > for_each`;
         if (Array.isArray(entry.body)) {
-          collectNodeList(entry.body, loopPrefix, childSkippedMode, out, active, depth + 1);
+          collectNodeList(entry.body, undefined, loopPrefix, childSkippedMode, out, active, depth + 1);
         } else if (isPlainRecord(entry.body)) {
           collectErrorRouteEdges(entry.body.edges, loopPrefix, out.errorRouteTargets);
           if (Array.isArray(entry.body.nodes)) {
-            collectNodeList(entry.body.nodes, loopPrefix, childSkippedMode, out, active, depth + 1);
+            collectNodeList(entry.body.nodes, entry.body.edges, loopPrefix, childSkippedMode, out, active, depth + 1);
           }
         }
       } else if (entry.type === 'subflow' && isPlainRecord(entry.definition)) {
@@ -417,7 +535,7 @@ function collectDefinitionGraph(
       out.tenants.set(qualifyScope(scopePrefix, 'tenant'), definition.tenant);
     }
     collectErrorRouteEdges(definition.edges, scopePrefix, out.errorRouteTargets);
-    collectNodeList(definition.nodes, scopePrefix, inheritedSkippedMode, out, active, depth);
+    collectNodeList(definition.nodes, definition.edges, scopePrefix, inheritedSkippedMode, out, active, depth);
   } finally {
     active.delete(definition);
   }
@@ -579,18 +697,25 @@ function describeWriteModification(
   return null;
 }
 
+function hasValidWarrantRefValue(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (isPlainRecord(value)) return Object.keys(value).length > 0;
+  return false;
+}
+
 function extractWarrantedTools(node: Record<string, unknown>): Set<string> {
   const out = new Set<string>();
   const warrants = node.warrants;
   if (isPlainRecord(warrants)) {
     for (const [tool, entry] of Object.entries(warrants)) {
-      if (isPlainRecord(entry) && entry.warrantRef !== undefined && entry.warrantRef !== null) {
+      if (isPlainRecord(entry) && hasValidWarrantRefValue(entry.warrantRef)) {
         out.add(tool);
       }
     }
   } else if (Array.isArray(warrants)) {
     warrants.forEach((entry, idx) => {
-      if (isPlainRecord(entry) && entry.warrantRef !== undefined && entry.warrantRef !== null) {
+      if (isPlainRecord(entry) && hasValidWarrantRefValue(entry.warrantRef)) {
         const tool = nonEmptyString(entry.tool) ?? nonEmptyString(entry.name) ?? nonEmptyString(entry.governedTool) ?? String(idx);
         out.add(tool);
       }
@@ -599,22 +724,143 @@ function extractWarrantedTools(node: Record<string, unknown>): Set<string> {
   return out;
 }
 
-function hasApprovalGate(node: Record<string, unknown>): boolean {
-  const mode = normalizeRunMode(node);
-  if (node.type === 'approval') return !isSkippedRunMode(mode);
-  if (mode === 'manual') return true;
-  if (node.warrantRef !== undefined && node.warrantRef !== null) return true;
-  if (extractWarrantedTools(node).size > 0) return true;
+function hasApprovalProperty(node: Record<string, unknown>): boolean {
   const approval = node.approval;
   if (approval === true) return true;
-  if (typeof approval === 'string' && approval.trim().length > 0 && approval !== 'none' && approval !== 'false') {
-    return true;
+  if (typeof approval === 'string') {
+    const trimmed = approval.trim().toLowerCase();
+    return trimmed.length > 0 && trimmed !== 'none' && trimmed !== 'false';
   }
   if (isPlainRecord(approval)) {
     if (approval.required === false || approval.enabled === false) return false;
     return Object.keys(approval).length > 0;
   }
   return false;
+}
+
+function collectRemovedApprovalGateFlags(
+  target: string,
+  beforeNode: Record<string, unknown>,
+  afterNode: Record<string, unknown>,
+  beforeMode: FlowEffectiveRunMode,
+  afterMode: FlowEffectiveRunMode,
+  riskFlags: FlowRiskFlag[],
+): void {
+  const ownBeforeMode = normalizeRunMode(beforeNode);
+  const ownAfterMode = normalizeRunMode(afterNode);
+  const afterSkipped = isSkippedRunMode(afterMode);
+
+  if (beforeNode.type === 'approval' && !isSkippedRunMode(ownBeforeMode)) {
+    if (afterNode.type !== 'approval') {
+      const afterType = typeof afterNode.type === 'string' ? afterNode.type : 'unknown';
+      riskFlags.push({
+        kind: 'removed_approval_gate',
+        severity: 'high',
+        target,
+        message: `Approval gate node changed type from approval to ${afterType}`,
+        before: 'approval',
+        after: afterType,
+      });
+    } else if (isSkippedRunMode(ownAfterMode)) {
+      riskFlags.push({
+        kind: 'removed_approval_gate',
+        severity: 'high',
+        target,
+        message: `Approval gate node disabled via runMode=${ownAfterMode}`,
+        before: 'approval',
+        after: ownAfterMode,
+      });
+    }
+  }
+
+  if (beforeNode.type !== 'approval' && afterSkipped) {
+    return;
+  }
+
+  const beforeManual = beforeMode === 'manual' || ownBeforeMode === 'manual';
+  const afterManual = afterMode === 'manual';
+  if (beforeManual && !afterManual && !afterSkipped) {
+    riskFlags.push({
+      kind: 'removed_approval_gate',
+      severity: 'high',
+      target,
+      message: `Removed manual confirmation gate (runMode=manual -> ${afterMode})`,
+      before: 'manual',
+      after: afterMode,
+    });
+  }
+
+  if (beforeNode.requireApproval === true && afterNode.requireApproval !== true) {
+    riskFlags.push({
+      kind: 'removed_approval_gate',
+      severity: 'high',
+      target,
+      message: 'Removed requireApproval gate from node',
+      before: beforeNode.requireApproval,
+      after: afterNode.requireApproval ?? null,
+    });
+  }
+
+  if (hasApprovalProperty(beforeNode) && !hasApprovalProperty(afterNode)) {
+    riskFlags.push({
+      kind: 'removed_approval_gate',
+      severity: 'high',
+      target,
+      message: 'Removed approval requirement from node',
+      before: beforeNode.approval,
+      after: afterNode.approval ?? null,
+    });
+  }
+
+  if (hasValidWarrantRefValue(beforeNode.warrantRef) && !hasValidWarrantRefValue(afterNode.warrantRef)) {
+    riskFlags.push({
+      kind: 'removed_approval_gate',
+      severity: 'high',
+      target,
+      message: 'Removed warrantRef approval binding from node',
+      before: beforeNode.warrantRef,
+      after: afterNode.warrantRef ?? null,
+    });
+  }
+
+  const beforeWarranted = extractWarrantedTools(beforeNode);
+  const afterWarranted = extractWarrantedTools(afterNode);
+  if (beforeWarranted.size > 0) {
+    if (afterWarranted.size === 0) {
+      riskFlags.push({
+        kind: 'removed_approval_gate',
+        severity: 'high',
+        target,
+        message: 'Removed warrant approval bindings from node',
+        before: beforeNode.warrants,
+        after: afterNode.warrants ?? null,
+      });
+    } else {
+      const hasAllowedToolsList = Array.isArray(afterNode.allowedTools);
+      const afterAllowedTools = new Set(
+        Array.isArray(afterNode.allowedTools)
+          ? afterNode.allowedTools.filter((t): t is string => typeof t === 'string')
+          : [],
+      );
+      for (const tool of [...beforeWarranted].sort(compareLex)) {
+        if (
+          !afterWarranted.has(tool) &&
+          (!hasAllowedToolsList ||
+            afterAllowedTools.has(tool) ||
+            (isPlainRecord(afterNode.warrants) && Object.hasOwn(afterNode.warrants, tool)))
+        ) {
+          riskFlags.push({
+            kind: 'removed_approval_gate',
+            severity: 'high',
+            target,
+            message: `Removed warrant approval binding for tool ${tool}`,
+            before: tool,
+            after: null,
+          });
+        }
+      }
+    }
+  }
 }
 
 function extractEffectiveOnErrorStrategy(node: Record<string, unknown>): {
@@ -1139,44 +1385,7 @@ export function diffFlowDefinitions(
       }
     }
 
-    const disabledNonApprovalNode = beforeNode.type !== 'approval' && afterSkipped;
-    if (hasApprovalGate(beforeNode) && !hasApprovalGate(afterNode) && !disabledNonApprovalNode) {
-      const ownAfterMode = normalizeRunMode(afterNode);
-      riskFlags.push({
-        kind: 'removed_approval_gate',
-        severity: 'high',
-        target: id,
-        message: beforeNode.type === 'approval' && isSkippedRunMode(ownAfterMode)
-          ? `Approval gate node disabled via runMode=${ownAfterMode}`
-          : 'Removed approval requirement from node',
-        before: beforeNode.type === 'approval'
-          ? 'approval'
-          : (beforeNode.approval ?? beforeNode.warrantRef ?? beforeNode.warrants ?? beforeNode.runMode),
-        after: afterNode.type === 'approval'
-          ? (isSkippedRunMode(ownAfterMode) ? ownAfterMode : 'approval')
-          : (afterNode.approval ?? afterNode.warrantRef ?? afterNode.warrants ?? afterNode.runMode ?? null),
-      });
-    } else if (!disabledNonApprovalNode) {
-      const beforeWarranted = extractWarrantedTools(beforeNode);
-      const afterWarranted = extractWarrantedTools(afterNode);
-      const afterAllowedTools = new Set(
-        Array.isArray(afterNode.allowedTools)
-          ? afterNode.allowedTools.filter((t): t is string => typeof t === 'string')
-          : [],
-      );
-      for (const tool of [...beforeWarranted].sort(compareLex)) {
-        if (!afterWarranted.has(tool) && (afterAllowedTools.has(tool) || (isPlainRecord(afterNode.warrants) && Object.hasOwn(afterNode.warrants, tool)))) {
-          riskFlags.push({
-            kind: 'removed_approval_gate',
-            severity: 'high',
-            target: id,
-            message: `Removed warrant approval binding for tool ${tool}`,
-            before: tool,
-            after: null,
-          });
-        }
-      }
-    }
+    collectRemovedApprovalGateFlags(id, beforeNode, afterNode, beforeMode, afterMode, riskFlags);
 
     compareSchemaPinMaps(
       extractNodeSchemaPins(id, beforeNode),
