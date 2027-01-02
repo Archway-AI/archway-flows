@@ -3334,6 +3334,128 @@ test('diff --fail-on-risk catches draft-to-live write activation and live write 
   assert.equal(disabledOut.riskFlags.length, 0);
 });
 
+test('diff --fail-on-risk exits 2 for edge-defined for_each draft-to-live write activation and all 4 manual confirmation removal counterexamples', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-diff-v21-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  // 1. V21-P1-02: Edge-defined for_each draft -> live (direct item edge, multi-hop item chain, and after_loop excluded)
+  const makeEdgeLoopFlow = (draft: boolean, multiHop: boolean) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'cli-edge-loop-activation',
+    title: 'CLI Edge Loop Activation',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'each', type: 'for_each', items: { $expr: 'trigger.items' }, ...(draft ? { runMode: 'draft' } : {}) },
+      ...(multiHop ? [{ id: 'transform', type: 'transform', output: { item: { $expr: 'loop.item' } } }] : []),
+      {
+        id: 'send',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/charges',
+        body: { item: { $expr: 'loop.item' } },
+        idempotencyKey: { $expr: 'loop.item.id' },
+      },
+      {
+        id: 'after_write',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/summary',
+        body: { done: true },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'each' },
+      ...(multiHop
+        ? [
+            { from: 'each', port: 'item', to: 'transform' },
+            { from: 'transform', port: 'out', to: 'send' },
+          ]
+        : [{ from: 'each', port: 'item', to: 'send' }]),
+      { from: 'each', port: 'after_loop', to: 'after_write' },
+    ],
+  });
+
+  for (const [label, multiHop] of [['direct-edge-loop', false], ['multi-hop-edge-loop', true]] as const) {
+    const beforePath = join(workDir, `${label}-before.flow.json`);
+    const afterPath = join(workDir, `${label}-after.flow.json`);
+    await writeFile(beforePath, JSON.stringify(makeEdgeLoopFlow(true, multiHop), null, 2));
+    await writeFile(afterPath, JSON.stringify(makeEdgeLoopFlow(false, multiHop), null, 2));
+
+    const res = capture();
+    assert.equal(await runCli(['diff', beforePath, afterPath, '--fail-on-risk', '--json'], res.io), 2, label);
+    const out = JSON.parse(res.out()) as {
+      ok: boolean;
+      riskGateFailed: boolean;
+      summary: { hasRiskFlags: boolean };
+      riskFlags: Array<{ kind: string; target: string }>;
+    };
+    assert.equal(out.ok, false, label);
+    assert.equal(out.riskGateFailed, true, label);
+    assert.equal(out.summary.hasRiskFlags, true, label);
+    assert.ok(
+      out.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'send'),
+      `${label}: expected external_write_activated on send, got ${JSON.stringify(out.riskFlags)}`,
+    );
+    assert.equal(
+      out.riskFlags.some(f => f.target === 'after_write'),
+      false,
+      `${label}: after_loop node must not be flagged as part of loop body`,
+    );
+  }
+
+  // 2. V21-P1-03: All 4 manual confirmation removal counterexamples on HTTP POST exit 2 under --fail-on-risk
+  const makeManualHttpFlow = (nodeExtra: Record<string, unknown>) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'cli-manual-gate-removal',
+    title: 'CLI Manual Gate Removal',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'send',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/charges',
+        body: { amount: 50 },
+        idempotencyKey: { $expr: 'trigger.id' },
+        ...nodeExtra,
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'send' }],
+  });
+
+  const manualCounterexamples: Array<[string, Record<string, unknown>]> = [
+    ['manual-only', {}],
+    ['manual-with-require-approval', { requireApproval: true }],
+    ['manual-with-approval-true', { approval: true }],
+    ['manual-with-warrant-ref', { warrantRef: { $expr: 'trigger.warrant' } }],
+  ];
+  for (const [label, retained] of manualCounterexamples) {
+    const beforePath = join(workDir, `${label}-before.flow.json`);
+    const afterPath = join(workDir, `${label}-after.flow.json`);
+    await writeFile(beforePath, JSON.stringify(makeManualHttpFlow({ runMode: 'manual', ...retained }), null, 2));
+    await writeFile(afterPath, JSON.stringify(makeManualHttpFlow({ ...retained }), null, 2));
+
+    const res = capture();
+    assert.equal(await runCli(['diff', beforePath, afterPath, '--fail-on-risk', '--json'], res.io), 2, label);
+    const out = JSON.parse(res.out()) as {
+      ok: boolean;
+      riskGateFailed: boolean;
+      summary: { hasRiskFlags: boolean };
+      riskFlags: Array<{ kind: string; target: string }>;
+    };
+    assert.equal(out.ok, false, label);
+    assert.equal(out.riskGateFailed, true, label);
+    assert.equal(out.summary.hasRiskFlags, true, label);
+    assert.ok(
+      out.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'send'),
+      `${label}: expected removed_approval_gate on send, got ${JSON.stringify(out.riskFlags)}`,
+    );
+  }
+});
+
 test('doctor command reports local readiness cleanly in human and JSON modes', async () => {
   const human = capture();
   assert.equal(await runCli(['doctor'], human.io), 0);
