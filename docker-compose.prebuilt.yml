@@ -3,9 +3,11 @@
 # Pulls multi-arch (linux/amd64, linux/arm64) images published by
 # .github/workflows/publish-images.yml instead of building locally from source.
 # Pulling requires public or authenticated GHCR image access for the selected
-# 5-image tag (FLOWS_IMAGE_TAG or ARCHWAY_FLOWS_IMAGE_TAG, defaulting to latest).
-# Note: v0.1.0 predates flows-commerce-mcp and flows-agent-worker; pin latest,
-# v0.2.0+, or a main commit tag (sha-<40-hex>).
+# 5-image tag (FLOWS_IMAGE_TAG or ARCHWAY_FLOWS_IMAGE_TAG, defaulting to edge).
+# Channel policy:
+#   - edge (default): rolling 5-image multi-arch main channel published on every green main CI run
+#   - v0.2.0+ / latest: reserved for stable 5-image release tags once cut
+#   - sha-<40-hex>: exact commit pin (v0.1.0 predates flows-commerce-mcp and flows-agent-worker)
 #
 # Note: `db-init` mounts `./sql:/sql:ro` from the repository checkout.
 # `compose.ghcr.yml` is a thin `include:` compatibility wrapper around this file.
@@ -17,8 +19,9 @@
 #   docker compose -f docker-compose.prebuilt.yml pull
 #   docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
 #
-# Pin a release or commit tag with FLOWS_IMAGE_TAG (defaults to latest):
+# Pin a release or commit tag with FLOWS_IMAGE_TAG (defaults to edge):
 #   FLOWS_IMAGE_TAG=v0.2.0 docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
+#   FLOWS_IMAGE_TAG=latest docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
 #   FLOWS_IMAGE_TAG=sha-<40-hex-commit> docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
 #
 # To build from local source instead, use compose.quickstart.yml (or ./deploy/single-host/up.sh --build).
@@ -182,7 +185,7 @@ services:
       - "mkdir -p /blobs && chown 1000:1050 /blobs && chmod 2770 /blobs && find /blobs -mindepth 1 -maxdepth 1 -type d ! -type l -exec chgrp 1050 {} + -exec chmod 2770 {} + && find /blobs -mindepth 2 -maxdepth 2 -type f -name '*.blob' ! -type l -exec chgrp 1050 {} + -exec chmod 0640 {} +"
 
   flows-api:
-    image: "ghcr.io/archway-ai/flows-api:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
+    image: "ghcr.io/archway-ai/flows-api:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-edge}}"
     depends_on:
       db-init:
         condition: service_completed_successfully
@@ -241,7 +244,7 @@ services:
       retries: 20
 
   commerce-mcp:
-    image: "ghcr.io/archway-ai/flows-commerce-mcp:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
+    image: "ghcr.io/archway-ai/flows-commerce-mcp:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-edge}}"
     networks:
       default:
         aliases:
@@ -290,7 +293,7 @@ services:
       retries: 20
 
   flows-worker:
-    image: "ghcr.io/archway-ai/flows-worker:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
+    image: "ghcr.io/archway-ai/flows-worker:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-edge}}"
     network_mode: "service:commerce-mcp"
     depends_on:
       commerce-mcp:
@@ -333,7 +336,7 @@ services:
 
   agent-worker:
     profiles: ["agents"]
-    image: "ghcr.io/archway-ai/flows-agent-worker:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
+    image: "ghcr.io/archway-ai/flows-agent-worker:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-edge}}"
     network_mode: "service:commerce-mcp"
     depends_on:
       commerce-mcp:
@@ -359,7 +362,7 @@ services:
       retries: 20
 
   flows-studio:
-    image: "ghcr.io/archway-ai/flows-studio:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-latest}}"
+    image: "ghcr.io/archway-ai/flows-studio:${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-edge}}"
     depends_on:
       flows-api:
         condition: service_healthy

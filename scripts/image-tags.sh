@@ -3,7 +3,9 @@
 set -euo pipefail
 
 tags=("sha-${GITHUB_SHA:?}")
-if [[ "${GITHUB_REF:?}" != refs/heads/main ]]; then
+if [[ "${GITHUB_REF:?}" == refs/heads/main ]]; then
+  tags+=(edge)
+else
   number='(0|[1-9][0-9]*)'
   identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
   release="^refs/tags/v$number[.]$number[.]$number(-$identifier([.]$identifier)*)?$"

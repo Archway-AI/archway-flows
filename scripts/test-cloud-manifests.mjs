@@ -12,7 +12,7 @@
  *      ARCHWAY_CONNECT_TOKEN_DEMO, drain flags, and agent-worker governance vars).
  *   4. Single-host deploy/single-host/up.sh pull-vs-startup failure contract,
  *      multi-org ARCHWAY_FLOWS_INGRESS_TARGETS_JSON non-conflict, Temporal port alias,
- *      and latest 5-image tag defaults.
+ *      and edge 5-image main channel defaults.
  *
  * Exercises the ACTUAL compiled parseIngressConfig() and proxy/forwarded-IP parsers
  * from apps/api/dist/ plus exact mirrors of crates/flows-worker/src/main.rs startup checks
@@ -736,17 +736,17 @@ function verifySingleHostUpShFallback() {
     };
 
     // Case 1: auto mode, manifest inspect fails -> falls back to compose.quickstart.yml --build
-    // AND verifies default tag is :latest (never :v0.1.0)!
+    // AND verifies default tag is :edge (the 5-image main channel; never :v0.1.0 or unproduced :latest)!
     const c1 = runCase([], { FAKE_MANIFEST_EXIT: '1' });
     assert.equal(c1.status, 0, `case1 failed: ${c1.stderr}`);
     assert.ok(
-      c1.dockerCalls.some(line => line.includes('manifest inspect ghcr.io/archway-ai/flows-api:latest')),
-      `case1 must probe default :latest tag, got: ${JSON.stringify(c1.dockerCalls)}`,
+      c1.dockerCalls.some(line => line.includes('manifest inspect ghcr.io/archway-ai/flows-api:edge')),
+      `case1 must probe default :edge tag, got: ${JSON.stringify(c1.dockerCalls)}`,
     );
     assert.equal(
-      c1.dockerCalls.some(line => line.includes(':v0.1.0')),
+      c1.dockerCalls.some(line => line.includes(':v0.1.0') || line.includes(':latest')),
       false,
-      `case1 must NEVER default to :v0.1.0, got: ${JSON.stringify(c1.dockerCalls)}`,
+      `case1 must NEVER default to :v0.1.0 or :latest, got: ${JSON.stringify(c1.dockerCalls)}`,
     );
     assert.ok(c1.dockerCalls.some(line => line.includes('compose.quickstart.yml') && line.includes('--build')), 'case1 must fall back to --build');
 
@@ -754,8 +754,8 @@ function verifySingleHostUpShFallback() {
     const c2 = runCase([], { FAKE_MANIFEST_EXIT: '0', FAKE_PULL_EXIT: '1' });
     assert.equal(c2.status, 0, `case2 failed: ${c2.stderr}`);
     assert.ok(
-      c2.dockerCalls.some(line => line.includes('manifest inspect ghcr.io/archway-ai/flows-commerce-mcp:latest')),
-      'case2 must inspect flows-commerce-mcp:latest',
+      c2.dockerCalls.some(line => line.includes('manifest inspect ghcr.io/archway-ai/flows-commerce-mcp:edge')),
+      'case2 must inspect flows-commerce-mcp:edge',
     );
     assert.ok(c2.dockerCalls.some(line => line.includes('pull')), 'case2 must attempt pull');
     assert.ok(c2.dockerCalls.some(line => line.includes('compose.quickstart.yml') && line.includes('--build')), 'case2 must fall back to --build on pull failure');
@@ -1112,11 +1112,11 @@ function verifyRenderedComposeParityAndEnvForwards() {
 
       if (file === 'docker-compose.prebuilt.yml') {
         for (const [svc, img] of [
-          ['flows-api', 'ghcr.io/archway-ai/flows-api:latest'],
-          ['commerce-mcp', 'ghcr.io/archway-ai/flows-commerce-mcp:latest'],
-          ['flows-worker', 'ghcr.io/archway-ai/flows-worker:latest'],
-          ['agent-worker', 'ghcr.io/archway-ai/flows-agent-worker:latest'],
-          ['flows-studio', 'ghcr.io/archway-ai/flows-studio:latest'],
+          ['flows-api', 'ghcr.io/archway-ai/flows-api:edge'],
+          ['commerce-mcp', 'ghcr.io/archway-ai/flows-commerce-mcp:edge'],
+          ['flows-worker', 'ghcr.io/archway-ai/flows-worker:edge'],
+          ['agent-worker', 'ghcr.io/archway-ai/flows-agent-worker:edge'],
+          ['flows-studio', 'ghcr.io/archway-ai/flows-studio:edge'],
         ]) {
           assert.equal(services[svc].image, img, `${file}: ${svc} must default to ${img}`);
         }
@@ -1203,6 +1203,13 @@ export async function testCloudManifests() {
   // 1. Render Blueprint (deploy/cloud/render.yaml)
   const renderRaw = readFileSync(path.join(REPO_ROOT, 'deploy/cloud/render.yaml'), 'utf8');
   assertNoPrivateCloudConnectUrls(renderRaw, 'deploy/cloud/render.yaml');
+  for (const img of ['flows-api', 'flows-studio', 'flows-commerce-mcp', 'flows-worker']) {
+    assert.ok(
+      renderRaw.includes(`ghcr.io/archway-ai/${img}:edge`),
+      `deploy/cloud/render.yaml must default ${img} to :edge`,
+    );
+  }
+  assert.equal(/ghcr\.io\/archway-ai\/flows-[a-z-]+:latest\b/.test(renderRaw), false, 'deploy/cloud/render.yaml must not default to :latest');
   const renderServices = parseCloudServicesYaml(renderRaw, 'deploy/cloud/render.yaml');
   const renderByName = new Map(renderServices.map(s => [s.name, s]));
   for (const name of ['archway-flows-api', 'archway-flows-studio', 'archway-flows-commerce-mcp', 'archway-flows-worker']) {
@@ -1240,6 +1247,9 @@ export async function testCloudManifests() {
   // 2. DigitalOcean App Platform (deploy/cloud/digitalocean-app.yaml)
   const doRaw = readFileSync(path.join(REPO_ROOT, 'deploy/cloud/digitalocean-app.yaml'), 'utf8');
   assertNoPrivateCloudConnectUrls(doRaw, 'deploy/cloud/digitalocean-app.yaml');
+  const doEdgeMatches = doRaw.match(/^\s+tag:\s*edge\s*$/gm) ?? [];
+  assert.equal(doEdgeMatches.length, 4, 'deploy/cloud/digitalocean-app.yaml must set tag: edge on all 4 GHCR services');
+  assert.equal(/^\s+tag:\s*latest\s*$/m.test(doRaw), false, 'deploy/cloud/digitalocean-app.yaml must not set tag: latest');
   const doServices = parseCloudServicesYaml(doRaw, 'deploy/cloud/digitalocean-app.yaml');
   const doByName = new Map(doServices.map(s => [s.name, s]));
   for (const name of ['flows-api', 'flows-studio', 'commerce-mcp', 'flows-worker']) {
@@ -1273,6 +1283,8 @@ export async function testCloudManifests() {
   const flyRaw = readFileSync(path.join(REPO_ROOT, 'deploy/cloud/fly.toml'), 'utf8');
   assertNoPrivateCloudConnectUrls(flyRaw, 'deploy/cloud/fly.toml');
   const flyToml = parseFlyToml(flyRaw);
+  assert.equal(flyToml.build?.image, 'ghcr.io/archway-ai/flows-api:edge', 'deploy/cloud/fly.toml [build].image must default to :edge');
+  assert.equal(/ghcr\.io\/archway-ai\/flows-[a-z-]+:latest\b/.test(flyRaw), false, 'deploy/cloud/fly.toml must not reference :latest');
   assert.equal(flyToml.mounts, undefined, 'fly.toml split-app flows-api must not declare an unshared [mounts] volume');
   assert.equal(flyToml.env?.ARCHWAY_FLOWS_BLOB_DIR, undefined, 'fly.toml split-app flows-api must leave ARCHWAY_FLOWS_BLOB_DIR unset');
   const flySecrets = extractFlyDocumentedSecrets(flyRaw);
@@ -1311,7 +1323,7 @@ export async function testCloudManifests() {
   const railwayWorkerEnv = extractTaggedDotenvBlock(cloudReadme, 'railway:flows-worker');
   validateWorkerStartupEnv(railwayWorkerEnv, 'deploy/cloud/README.md:railway:flows-worker');
 
-  // 5. Single-host up.sh fallback, multi-org ingress non-conflict, Temporal port alias, and :latest default
+  // 5. Single-host up.sh fallback, multi-org ingress non-conflict, Temporal port alias, and :edge default
   verifySingleHostUpShFallback();
 
   // 6. Live worker-protocol HTTP execution test against built commerce-mcp (401 fail-closed + initialize + 88 tools + shopify_get_order)

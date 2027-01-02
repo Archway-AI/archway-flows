@@ -1,10 +1,14 @@
 # Fly.io Machines template for Archway Flows API (`flows-api`).
 #
+# Image channel: Defaults to `:edge` (the 5-image linux/amd64 + linux/arm64 main channel published on
+# every green main CI run). Pin `:v0.2.0+` / `:latest` once a stable 5-image release tag is cut, or
+# `:sha-<40-hex>` for an exact commit.
+#
 # Full multi-service topology on Fly.io:
 #   1. Provision Postgres 18 (Fly Managed Postgres or Neon/Supabase PG18), apply
 #      sql/migrations.json, and create the non-privileged flows_app role (NOSUPERUSER NOBYPASSRLS).
 #   2. Deploy sibling apps on the same Fly organization:
-#      - archway-flows-worker (PRIVATE 6PN only — no public services; ghcr.io/archway-ai/flows-worker:latest, bridge port 7234, /healthz)
+#      - archway-flows-worker (PRIVATE 6PN only — no public services; ghcr.io/archway-ai/flows-worker:edge, bridge port 7234, /healthz)
 #          mount a dedicated Fly Volume `flows_worker_blobs` at `/var/lib/archway-flows/blobs` (single worker machine)
 #          or set ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS="1" for ephemeral evaluation.
 #
@@ -35,7 +39,7 @@
 #            ARCHWAY_FLOWS_SINGLE_TENANT_DEV="1"
 #            ARCHWAY_CONNECT_URL="http://127.0.0.1:4105/api/mcp"
 #            ARCHWAY_CONNECT_TOKEN="<same-as-COMMERCE_MCP_TOKEN>"
-#   3. Deploy public flows-studio (ghcr.io/archway-ai/flows-studio:latest, port 4102, /api/health)
+#   3. Deploy public flows-studio (ghcr.io/archway-ai/flows-studio:edge, port 4102, /api/health)
 #      with ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY=0 and Archway Console OAuth (ARCHWAY_CONSOLE_*).
 #   4. Set secrets on archway-flows-api via `fly secrets set` (never commit secrets in TOML):
 #        fly secrets set \
@@ -65,7 +69,7 @@ app = "archway-flows-api"
 primary_region = "iad"
 
 [build]
-  image = "ghcr.io/archway-ai/flows-api:latest"
+  image = "ghcr.io/archway-ai/flows-api:edge"
   # To build from local source instead of pulling GHCR, replace `image` with:
   # dockerfile = "../../Dockerfile"
   # build-target = "api"

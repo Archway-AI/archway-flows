@@ -30,9 +30,10 @@ Options:
                       (requires public or authenticated GHCR image access for the selected tag).
   --build             Build all container images locally from source via compose.quickstart.yml.
   --tag <tag>         GHCR image tag to inspect/pull (default: FLOWS_IMAGE_TAG, ARCHWAY_FLOWS_IMAGE_TAG,
-                      or latest). Supports latest, v0.2.0+, or sha-<40-hex-commit>.
+                      or edge). Supports edge (rolling 5-image main channel), latest / v0.2.0+
+                      (stable 5-image release tags once cut), or sha-<40-hex-commit>.
                       Note: v0.1.0 predates flows-commerce-mcp and flows-agent-worker, so prebuilt pulls
-                      require a 5-image tag (latest, v0.2.0+, or sha-<commit>); auto mode falls back
+                      require a 5-image tag (edge, latest, v0.2.0+, or sha-<commit>); auto mode falls back
                       cleanly to --build when prebuilt images for the selected tag are unavailable.
   -h, --help          Show this help text.
 
@@ -286,7 +287,7 @@ MCP_PORT="${COMMERCE_MCP_PORT:-${ENV_MCP_PORT:-4105}}"
 TEMPORAL_PORT_OUT="${TEMPORAL_PORT:-${ENV_TEMPORAL_PORT:-${FLOWS_TEMPORAL_PORT:-${ENV_FLOWS_TEMPORAL_PORT:-7233}}}}"
 TEMPORAL_UI_PORT_OUT="${TEMPORAL_UI_PORT:-${ENV_TEMPORAL_UI_PORT:-8233}}"
 PG_PORT="${FLOWS_PG_PORT:-${ENV_PG_PORT:-5439}}"
-IMAGE_TAG="${IMAGE_TAG_FLAG:-${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-${ENV_FLOWS_IMAGE_TAG:-${ENV_IMAGE_TAG:-latest}}}}}"
+IMAGE_TAG="${IMAGE_TAG_FLAG:-${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-${ENV_FLOWS_IMAGE_TAG:-${ENV_IMAGE_TAG:-edge}}}}}"
 
 if [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
   echo "Invalid FLOWS_IMAGE_TAG/ARCHWAY_FLOWS_IMAGE_TAG '${IMAGE_TAG}': expected 1-128 characters matching [A-Za-z0-9._-]." >&2

@@ -388,6 +388,10 @@ const INGRESS_ENV_KEYS = [
   'ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET',
 ] as const;
 
+function hasOwnDefinedEnv(env: NodeJS.ProcessEnv, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(env, key) && env[key] !== undefined;
+}
+
 function parseEnvFileValues(raw: string): Map<string, string> {
   const values = new Map<string, string>();
   for (const rawLine of raw.split(/\r?\n/)) {
@@ -401,12 +405,13 @@ function parseEnvFileValues(raw: string): Map<string, string> {
     let val = withoutExport.slice(eqIdx + 1).trim();
     if ((val.startsWith('"') && val.endsWith('"') && val.length >= 2) || (val.startsWith("'") && val.endsWith("'") && val.length >= 2)) {
       val = val.slice(1, -1);
+    } else if (val.startsWith('#')) {
+      val = '';
     } else {
       const commentIdx = val.indexOf(' #');
       if (commentIdx !== -1) val = val.slice(0, commentIdx).trim();
     }
-    if (val.trim().length > 0) values.set(key, val);
-    else values.delete(key);
+    values.set(key, val);
   }
   return values;
 }
@@ -420,9 +425,8 @@ function validateEnvIngressConfig(
 } {
   const merged: Record<string, string | undefined> = {};
   for (const key of INGRESS_ENV_KEYS) {
-    const fromEnv = env[key];
-    if (fromEnv !== undefined && fromEnv.trim().length > 0) {
-      merged[key] = fromEnv;
+    if (hasOwnDefinedEnv(env, key)) {
+      merged[key] = env[key];
     } else if (values.has(key)) {
       merged[key] = values.get(key);
     }
@@ -460,26 +464,9 @@ async function inspectEnvFile(
 ): Promise<{ readonly report: DoctorEnvFileReport; readonly values: ReadonlyMap<string, string> }> {
   const envPath = join(workDir, '.env');
   const emptyValues = new Map<string, string>();
-  let linkInfo;
-  try {
-    linkInfo = await lstat(envPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return {
-        report: {
-          path: envPath,
-          exists: false,
-          permissionsOk: null,
-          mode: null,
-          missingRequiredKeys: [],
-          ingressConfigured: null,
-        },
-        values: emptyValues,
-      };
-    }
-    throw error;
-  }
-  if (!linkInfo.isFile()) {
+  const buildAbsentEnvReport = (): { readonly report: DoctorEnvFileReport; readonly values: ReadonlyMap<string, string> } => {
+    const hasProcessIngressVar = INGRESS_ENV_KEYS.some(key => hasOwnDefinedEnv(env, key));
+    const ingress = hasProcessIngressVar ? validateEnvIngressConfig(emptyValues, env) : null;
     return {
       report: {
         path: envPath,
@@ -487,10 +474,23 @@ async function inspectEnvFile(
         permissionsOk: null,
         mode: null,
         missingRequiredKeys: [],
-        ingressConfigured: null,
+        ingressConfigured: ingress ? ingress.configured : null,
+        ...(ingress?.error ? { ingressError: ingress.error } : {}),
       },
       values: emptyValues,
     };
+  };
+  let linkInfo;
+  try {
+    linkInfo = await lstat(envPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return buildAbsentEnvReport();
+    }
+    throw error;
+  }
+  if (!linkInfo.isFile()) {
+    return buildAbsentEnvReport();
   }
 
   let currentModeNum = linkInfo.mode & 0o777;
@@ -517,7 +517,10 @@ async function inspectEnvFile(
 
   const raw = await readFile(envPath, 'utf8');
   const values = parseEnvFileValues(raw);
-  const missingRequiredKeys = REQUIRED_ENV_KEYS.filter(key => !values.has(key));
+  const missingRequiredKeys = REQUIRED_ENV_KEYS.filter(key => {
+    const value = values.get(key);
+    return value === undefined || value.trim().length === 0;
+  });
   const ingress = validateEnvIngressConfig(values, env);
 
   return {
@@ -754,13 +757,14 @@ export async function runDoctorCommand(params: RunDoctorParams): Promise<number>
       command: 'openssl rand -hex 32  # populate missing keys in .env or run ./deploy/single-host/up.sh',
     });
   }
-  if (envFile.exists && envFile.ingressConfigured === false) {
+  if (envFile.ingressConfigured === false) {
+    const envSource = envFile.exists ? '.env' : 'Environment';
     remediations.push({
       id: 'env_missing_ingress',
       severity: 'warning',
       message: envFile.ingressError
-        ? `.env API ingress configuration is incomplete or invalid: ${envFile.ingressError}.`
-        : '.env must configure API ingress via ARCHWAY_FLOWS_WEBHOOK_SECRET or ARCHWAY_FLOWS_INGRESS_TARGETS_JSON.',
+        ? `${envSource} API ingress configuration is incomplete or invalid: ${envFile.ingressError}.`
+        : `${envSource} must configure API ingress via ARCHWAY_FLOWS_WEBHOOK_SECRET or ARCHWAY_FLOWS_INGRESS_TARGETS_JSON.`,
       command: 'openssl rand -hex 32  # set ARCHWAY_FLOWS_WEBHOOK_SECRET or valid ARCHWAY_FLOWS_INGRESS_TARGETS_JSON in .env, or run ./deploy/single-host/up.sh',
     });
   }
@@ -835,8 +839,10 @@ export async function runDoctorCommand(params: RunDoctorParams): Promise<number>
       return `  ${icon} ${entry.label} (:${entry.port}): ${entry.status.replace('_', ' ')}${detail}`;
     }),
     envFile.exists
-      ? `  ${envFile.permissionsOk === false || envFile.missingRequiredKeys.length > 0 || envFile.ingressConfigured === false ? '!' : '✓'} .env: mode=${envFile.mode ?? 'n/a'}${envFile.fixed ? ' (fixed)' : ''}, missingRequiredKeys=${envFile.missingRequiredKeys.length}, ingress=${envFile.ingressConfigured ? 'ok' : 'missing'}`
-      : '  ○ .env: not present in working directory (optional for local authoring)',
+      ? `  ${envFile.permissionsOk === false || envFile.missingRequiredKeys.length > 0 || envFile.ingressConfigured === false ? '!' : '✓'} .env: mode=${envFile.mode ?? 'n/a'}${envFile.fixed ? ' (fixed)' : ''}, missingRequiredKeys=${envFile.missingRequiredKeys.length}, ingress=${envFile.ingressConfigured ? 'ok' : (envFile.ingressError ? 'invalid' : 'missing')}`
+      : envFile.ingressConfigured === null
+        ? '  ○ .env: not present in working directory (optional for local authoring)'
+        : `  ${envFile.ingressConfigured ? '✓' : '!'} .env: not present in working directory (optional for local authoring; env ingress=${envFile.ingressConfigured ? 'ok' : 'invalid'})`,
   ];
 
   if (fixesApplied.length > 0) {
