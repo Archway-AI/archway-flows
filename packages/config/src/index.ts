@@ -4,6 +4,7 @@ export * from './exact-money.js';
 export * from './secret-scanner.js';
 export * from './filter.js';
 export * from './kernel-expr.js';
+export * from './flow-diff.js';
 export * from './webhook-providers.js';
 export * from './account-requirements.js';
 export * from './n8n-import.js';

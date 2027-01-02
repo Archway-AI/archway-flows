@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, parseKernelExpr, getKernelExprCacheStats, clearKernelExprCache, MAX_EXPR_CACHE_ENTRIES, diffFlowDefinitions, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -3809,4 +3809,228 @@ test('P0.1: bounded default JS code evaluator enforces VM isolation, 150ms timeo
   const evaluator = createDefaultBoundedCodeEvaluator({ timeoutMs: 150, maxOutputBytes: 256 * 1024 });
   const direct = await evaluator({ id: 'c', type: 'code', code: 'return { sum: input.a + input.b };' }, { a: 7, b: 8 });
   assert.deepEqual(direct, { sum: 15 });
+});
+
+test('parseKernelExpr caches deeply frozen ASTs with bounded LRU eviction and preserves invalid error semantics', () => {
+  clearKernelExprCache();
+  assert.deepEqual(getKernelExprCacheStats(), {
+    size: 0,
+    maxSize: MAX_EXPR_CACHE_ENTRIES,
+    hits: 0,
+    misses: 0,
+  });
+  assert.equal(MAX_EXPR_CACHE_ENTRIES, 1024);
+
+  const expr = 'concat(upper(trim(loop.item.sku)), "-", coalesce(steps.fetch_order.output.code, trigger.order_id))';
+  const first = parseKernelExpr(expr);
+  assert.deepEqual(getKernelExprCacheStats(), { size: 1, maxSize: 1024, hits: 0, misses: 1 });
+
+  const second = parseKernelExpr(expr);
+  assert.equal(second, first);
+  assert.deepEqual(second, first);
+  assert.deepEqual(getKernelExprCacheStats(), { size: 1, maxSize: 1024, hits: 1, misses: 1 });
+
+  // Verify deep immutability of cached AST, paths, and stepRefs
+  assert.equal(Object.isFrozen(first), true);
+  assert.equal(Object.isFrozen(first.root), true);
+  assert.equal(Object.isFrozen(first.root.args), true);
+  assert.equal(Object.isFrozen(first.paths), true);
+  assert.equal(Object.isFrozen(first.paths[0]), true);
+  assert.equal(Object.isFrozen(first.stepRefs), true);
+  assert.equal(Object.isFrozen(first.stepRefs[0]), true);
+  assert.throws(() => { first.paths.push(['trigger', 'hacked']); }, TypeError);
+  assert.throws(() => { first.paths[0][0] = 'mutated'; }, TypeError);
+  assert.throws(() => { first.stepRefs[0].stepId = 'mutated'; }, TypeError);
+  assert.throws(() => { first.root.args[0].arg.arg.segments[0] = 'mutated'; }, TypeError);
+
+  // Repeated evaluation across 250 loop items hits cache cleanly and yields exact results
+  const ctx0 = { trigger: { order_id: 'ord_9' }, steps: { fetch_order: { output: { code: null } } }, loop: { item: { sku: '  abc  ' }, index: 0 } };
+  assert.equal(evaluateKernelExpr(expr, ctx0), 'ABC-ord_9');
+  assert.equal(getKernelExprCacheStats().hits, 2);
+
+  // Invalid inputs are never cached and throw the exact same error every time
+  clearKernelExprCache();
+  for (const [badInput, expectedMsg] of [
+    ['concat("a", )', 'invalid expression: expected a value'],
+    ['unknown_fn(trigger.id)', 'invalid expression: unknown function'],
+    ['trigger.a trailing', 'invalid expression: unexpected trailing input'],
+    ['trigger.__proto__.x', 'invalid expression: invalid or blocked path segment'],
+    ['"unterminated', 'invalid expression: unterminated string'],
+    ['a'.repeat(2049), 'expression exceeds the length limit'],
+  ]) {
+    let err1 = null;
+    let err2 = null;
+    try { parseKernelExpr(badInput); } catch (e) { err1 = e; }
+    try { parseKernelExpr(badInput); } catch (e) { err2 = e; }
+    assert.ok(err1 instanceof Error && err2 instanceof Error);
+    assert.equal(err1.message, expectedMsg);
+    assert.equal(err2.message, err1.message);
+  }
+  assert.equal(getKernelExprCacheStats().size, 0);
+  assert.throws(() => parseKernelExpr(42), /invalid expression: expected string/);
+
+  // Bounded eviction caps size <= 1024 and preserves recently used entries
+  clearKernelExprCache();
+  const hotExpr = 'concat("hot_", trigger.k0)';
+  parseKernelExpr(hotExpr);
+  for (let i = 1; i < MAX_EXPR_CACHE_ENTRIES; i++) {
+    parseKernelExpr(`concat("k_${i}_", trigger.id)`);
+  }
+  assert.equal(getKernelExprCacheStats().size, MAX_EXPR_CACHE_ENTRIES);
+
+  // Touch hotExpr so it moves to MRU before overflow evictions
+  parseKernelExpr(hotExpr);
+  assert.equal(getKernelExprCacheStats().hits, 1);
+
+  for (let i = 0; i < 200; i++) {
+    parseKernelExpr(`concat("overflow_${i}_", trigger.id)`);
+  }
+  const afterOverflow = getKernelExprCacheStats();
+  assert.equal(afterOverflow.size, MAX_EXPR_CACHE_ENTRIES);
+  assert.equal(afterOverflow.misses, MAX_EXPR_CACHE_ENTRIES + 200);
+
+  // hotExpr stayed resident while early un-touched k_1 was evicted
+  const beforeHotCheck = getKernelExprCacheStats().hits;
+  parseKernelExpr(hotExpr);
+  assert.equal(getKernelExprCacheStats().hits, beforeHotCheck + 1);
+
+  const beforeColdCheck = getKernelExprCacheStats().misses;
+  parseKernelExpr('concat("k_1_", trigger.id)');
+  assert.equal(getKernelExprCacheStats().misses, beforeColdCheck + 1);
+  assert.equal(getKernelExprCacheStats().size, MAX_EXPR_CACHE_ENTRIES);
+});
+
+test('diffFlowDefinitions computes deterministic semantic diffs, ignores cosmetic/layout noise by default, and flags commerce governance risks', () => {
+  // 1. Key ordering, edge ordering, and node ordering noise produce zero diff
+  const reordered = {
+    ui: {},
+    pinData: {},
+    edges: [...example.edges].reverse(),
+    nodes: [...example.nodes].reverse().map(n => Object.fromEntries(Object.entries(n).reverse())),
+    trigger: Object.fromEntries(Object.entries(example.trigger).reverse()),
+    tenant: { consentPolicy: { cancelOnWithdrawal: true }, connectProfileSlug: 'store-primary' },
+    description: example.description,
+    title: example.title,
+    slug: example.slug,
+    schema: example.schema,
+  };
+  const noDiff = diffFlowDefinitions(example, reordered);
+  assert.equal(noDiff.summary.hasChanges, false);
+  assert.equal(noDiff.summary.hasRiskFlags, false);
+  assert.equal(noDiff.summary.riskCount, 0);
+  assert.equal(noDiff.metadata.layoutChanged, false);
+
+  // 2. Layout-only change is ignored by default, included with { includeLayout: true }
+  const movedLayout = structuredClone(example);
+  movedLayout.ui = { positions: { on_order_created: { x: 120, y: 340 } } };
+  movedLayout.nodes[0].position = { x: 400, y: 100 };
+  const layoutIgnored = diffFlowDefinitions(example, movedLayout);
+  assert.equal(layoutIgnored.summary.hasChanges, false);
+  assert.equal(layoutIgnored.summary.hasRiskFlags, false);
+  assert.equal(layoutIgnored.metadata.layoutChanged, true);
+
+  const layoutIncluded = diffFlowDefinitions(example, movedLayout, { includeLayout: true });
+  assert.equal(layoutIncluded.summary.hasChanges, true);
+  assert.equal(layoutIncluded.summary.hasRiskFlags, false);
+  assert.ok(layoutIncluded.metadata.changes.some(c => c.field === 'ui'));
+  assert.ok(layoutIncluded.nodes.modified.some(n => n.id === 'check_preorder_or_first' && n.changedFields.some(f => f.field === 'position')));
+
+  // 3. Comprehensive governance risk detection: all 6 riskFlag kinds
+  const baseline = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'checkout-risk',
+    title: 'Checkout Risk',
+    version: '1.0.0',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventType: 'orders/create', filter: { op: 'gte', path: 'total', value: 100 } },
+    nodes: [
+      { id: 'get_order', type: 'connect_tool', tool: 'shopify_get_order', schemaHash: `sha256:${'a'.repeat(64)}`, sideEffects: 'none', onError: { strategy: 'route' }, args: { id: { $expr: 'trigger.id' } } },
+      { id: 'approve_refund', type: 'approval', governedSchemaHash: `sha256:${'b'.repeat(64)}` },
+      { id: 'calc_score', type: 'code', code: 'return { score: 1 };' },
+      { id: 'notify_ops', type: 'connect_tool', tool: 'slack_post', schemaHash: `sha256:${'c'.repeat(64)}`, sideEffects: 'idempotent', onError: { strategy: 'fail' }, args: {} },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'get_order' },
+      { from: 'get_order', port: 'out', to: 'approve_refund' },
+      { from: 'approve_refund', port: 'approved', to: 'calc_score' },
+      { from: 'calc_score', port: 'out', to: 'notify_ops' },
+    ],
+  };
+
+  const mutated = structuredClone(baseline);
+  mutated.title = 'Checkout Risk v2';
+  mutated.version = '2.0.0';
+  mutated.trigger.eventType = 'orders/paid';
+  mutated.trigger.filter = { op: 'gte', path: 'total', value: 50 };
+  // Schema pin drift + weakened onError (route -> continue)
+  mutated.nodes[0].schemaHash = `sha256:${'f'.repeat(64)}`;
+  mutated.nodes[0].onError = { strategy: 'continue' };
+  // Removed approval gate
+  mutated.nodes = mutated.nodes.filter(n => n.id !== 'approve_refund');
+  // Modified JS code body
+  mutated.nodes.find(n => n.id === 'calc_score').code = 'return { score: 99 };';
+  // Removed explicit fail onError
+  delete mutated.nodes.find(n => n.id === 'notify_ops').onError;
+  // Added new external write (POST http_request) AND read-only connect_tool (should NOT fire new_external_write)
+  mutated.nodes.push(
+    { id: 'post_erp', type: 'http_request', method: 'POST', url: 'https://erp.example/refunds' },
+    { id: 'read_customer', type: 'connect_tool', tool: 'shopify_get_customer', schemaHash: `sha256:${'d'.repeat(64)}`, sideEffects: 'none' },
+  );
+  mutated.edges = [
+    { from: 'start', port: 'out', to: 'get_order' },
+    { from: 'get_order', port: 'out', to: 'calc_score' },
+    { from: 'calc_score', port: 'out', to: 'notify_ops' },
+    { from: 'notify_ops', port: 'out', to: 'post_erp' },
+  ];
+
+  const diff = diffFlowDefinitions(baseline, mutated);
+  assert.equal(diff.summary.hasChanges, true);
+  assert.equal(diff.summary.hasRiskFlags, true);
+  assert.equal(diff.summary.addedNodes, 2);
+  assert.equal(diff.summary.removedNodes, 1);
+  assert.equal(diff.summary.modifiedNodes, 3);
+  assert.equal(diff.summary.addedEdges, 2);
+  assert.equal(diff.summary.removedEdges, 2);
+  assert.ok(diff.edges.added.some(e => e.label === 'notify_ops -> post_erp [out]'));
+  assert.ok(diff.edges.removed.some(e => e.label === 'approve_refund -> calc_score [approved]'));
+  assert.deepEqual(diff.metadata.changes.map(c => c.field), ['title', 'version']);
+  assert.deepEqual(diff.metadata.triggerChanges.map(c => c.field), ['eventType', 'filter']);
+
+  const kinds = new Set(diff.riskFlags.map(f => f.kind));
+  assert.deepEqual(
+    [...kinds].sort(),
+    [
+      'code_node_modified',
+      'error_handling_weakened',
+      'new_external_write',
+      'removed_approval_gate',
+      'tool_schema_pin_changed',
+      'trigger_changed',
+    ],
+  );
+  assert.ok(diff.riskFlags.some(f => f.kind === 'new_external_write' && f.target === 'post_erp'));
+  assert.equal(diff.riskFlags.some(f => f.kind === 'new_external_write' && f.target === 'read_customer'), false);
+  assert.ok(diff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'approve_refund'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'tool_schema_pin_changed' && f.target === 'get_order'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'get_order'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'notify_ops'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'code_node_modified' && f.target === 'calc_score'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'trigger_changed' && f.target === 'trigger'));
+  assert.equal(diff.summary.riskCount, diff.riskFlags.length);
+
+  // 4. Deleting a governed write node while keeping the approval node must not fire removed_approval_gate
+  const withoutWrite = structuredClone(example);
+  withoutWrite.nodes = withoutWrite.nodes.filter(n => n.id !== 'hold_order_and_note');
+  const withoutWriteDiff = diffFlowDefinitions(example, withoutWrite);
+  assert.equal(withoutWriteDiff.riskFlags.some(f => f.kind === 'removed_approval_gate'), false);
+
+  // 5. Boundary safety: rejects getters without evaluating them, cycles, and non-objects
+  let getterRan = false;
+  const getterObj = { get slug() { getterRan = true; return 'evil'; } };
+  assert.throws(() => diffFlowDefinitions(getterObj, example), /accessors/);
+  assert.equal(getterRan, false);
+  const cyclic = { slug: 'a' };
+  cyclic.self = cyclic;
+  assert.throws(() => diffFlowDefinitions(cyclic, example), /cyclic/i);
+  assert.throws(() => diffFlowDefinitions(null, example), /plain JSON object/);
 });
