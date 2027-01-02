@@ -1,4 +1,5 @@
-import { simulateFlowDryRun, type FlowDefinition } from '@archwayai/flows-config';
+import { simulateFlowDryRun, validateFlowDefinition, type FlowDefinition } from '@archwayai/flows-config';
+import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import { describe, expect, it } from 'vitest';
 import {
   buildPreviewInput,
@@ -14,12 +15,20 @@ import type { StudioFlow } from '../types';
 
 const inlineRunner = async (req: Parameters<typeof executeCodePreview>[0]) => executeCodePreview(req);
 
+function assertValidParityFlow(flow: StudioFlow): void {
+  const validation = validateFlowDefinition(flow as unknown as FlowDefinition);
+  const errors = validation.findings.filter(finding => finding.severity === 'error');
+  expect(errors, JSON.stringify(errors)).toHaveLength(0);
+  expect(validation.ok, JSON.stringify(validation.findings)).toBe(true);
+}
+
 describe('Code preview input parity (V20-P1-07 & V20-P2-03)', () => {
   it('V20-P1-07: omitted Code node input resolves to null matching worker code.rs, never silently injecting pinned trigger', async () => {
     const flow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'imported-code-omitted-input',
       title: 'Imported code node',
+      tenant: { connectProfileSlug: 'default' },
       trigger: { id: 'start', type: 'manual', title: 'Start' },
       nodes: [
         {
@@ -27,6 +36,7 @@ describe('Code preview input parity (V20-P1-07 & V20-P2-03)', () => {
           type: 'code',
           title: 'Extract ID',
           language: 'javascript',
+          sideEffects: 'none',
           code: 'export default function run(input) {\n  return input.id;\n}',
         },
       ],
@@ -35,6 +45,7 @@ describe('Code preview input parity (V20-P1-07 & V20-P2-03)', () => {
         start: { id: 'ord_991', total_price: '120.00' },
       },
     };
+    assertValidParityFlow(flow);
 
     const omittedState = resolveCodePreviewInput(flow, 'calc');
     expect(omittedState).toEqual({ kind: 'omitted', value: null });
@@ -56,6 +67,7 @@ describe('Code preview input parity (V20-P1-07 & V20-P2-03)', () => {
       ...flow,
       nodes: [{ ...flow.nodes[0]!, input: { $expr: 'trigger' } }],
     };
+    assertValidParityFlow(boundFlow);
     const boundState = resolveCodePreviewInput(boundFlow, 'calc');
     expect(boundState).toEqual({
       kind: 'bound_pinned',
@@ -78,24 +90,36 @@ describe('Code preview input parity (V20-P1-07 & V20-P2-03)', () => {
   });
 
   it('V20-P2-03: unpinned upstream Code binding flags null preview input, emits null-safe optional-chaining chips with zero TypeError, and evaluates real values once pinned', async () => {
+    const getOrderTool = exportTop25ConnectTools().find(tool => tool.name === 'shopify_get_order')!;
     const unpinnedFlow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'code-bound-unpinned-shopify',
       title: 'Unpinned Shopify lookup into Code',
+      tenant: { connectProfileSlug: 'default' },
       trigger: {
         id: 'start',
         type: 'webhook',
         provider: 'shopify',
+        secretRef: 'env:SHOPIFY_WEBHOOK_SECRET',
         eventTypes: ['orders/paid'],
         title: 'Order paid',
       },
       nodes: [
-        { id: 'fetch', type: 'connect_tool', tool: 'shopify_get_order', title: 'Fetch order' },
+        {
+          id: 'fetch',
+          type: 'connect_tool',
+          tool: 'shopify_get_order',
+          schemaHash: getOrderTool.schemaHash,
+          args: { order_id: { $expr: 'trigger.payload.id' } },
+          sideEffects: 'none',
+          title: 'Fetch order',
+        },
         {
           id: 'format',
           type: 'code',
           title: 'Format order',
           language: 'javascript',
+          sideEffects: 'none',
           input: { $expr: 'steps.fetch.output' },
           code: 'export default function run(input) {\n  return input?.order_id ?? null;\n}',
         },
@@ -105,6 +129,7 @@ describe('Code preview input parity (V20-P1-07 & V20-P2-03)', () => {
         { from: 'fetch', port: 'out', to: 'format' },
       ],
     };
+    assertValidParityFlow(unpinnedFlow);
 
     const unpinnedState = resolveCodePreviewInput(unpinnedFlow, 'format');
     expect(unpinnedState).toEqual({
@@ -205,6 +230,7 @@ describe('Code preview evaluates full kernel expression language (V21-P2-07)', (
         start: { id: 12 },
       },
     };
+    assertValidParityFlow(flow);
 
     const resolved = resolveCodePreviewInput(flow, 'format_invoice');
     expect(resolved).toEqual({
@@ -244,19 +270,28 @@ describe('Code preview evaluates full kernel expression language (V21-P2-07)', (
     });
   });
 
-  it('evaluates add(steps.fetch.output.total, 5) when fetch is pinned and reports bound_unpinned when fetch is unpinned', () => {
+  it('evaluates add(steps.fetch.output.total, 5) when fetch is pinned and reports bound_unpinned when fetch is unpinned', async () => {
     const baseFlow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'code-kernel-expr-add',
       title: 'Code kernel expression add',
+      tenant: { connectProfileSlug: 'default' },
       trigger: { id: 'start', type: 'manual', title: 'Start' },
       nodes: [
-        { id: 'fetch', type: 'http_request', method: 'GET', url: 'https://api.example.com/total', title: 'Fetch total' },
+        {
+          id: 'fetch',
+          type: 'http_request',
+          method: 'GET',
+          url: 'https://api.example.com/total',
+          sideEffects: 'none',
+          title: 'Fetch total',
+        },
         {
           id: 'calc',
           type: 'code',
           title: 'Add handling fee',
           language: 'javascript',
+          sideEffects: 'none',
           input: { $expr: 'add(steps.fetch.output.total, 5)' },
           code: 'export default function run(input) {\n  return input;\n}',
         },
@@ -266,6 +301,7 @@ describe('Code preview evaluates full kernel expression language (V21-P2-07)', (
         { from: 'fetch', port: 'out', to: 'calc' },
       ],
     };
+    assertValidParityFlow(baseFlow);
 
     expect(resolveCodePreviewInput(baseFlow, 'calc')).toEqual({
       kind: 'bound_unpinned',
@@ -280,95 +316,426 @@ describe('Code preview evaluates full kernel expression language (V21-P2-07)', (
         fetch: { total: 37 },
       },
     };
+    assertValidParityFlow(pinnedFlow);
     expect(resolveCodePreviewInput(pinnedFlow, 'calc')).toEqual({
       kind: 'bound_pinned',
       expr: 'add(steps.fetch.output.total, 5)',
       value: 42,
     });
+
+    const dryRun = await simulateFlowDryRun(pinnedFlow as unknown as FlowDefinition, {
+      strictKernelExpr: true,
+    });
+    expect(dryRun.ok, JSON.stringify(dryRun)).toBe(true);
+    expect(dryRun.steps.find(step => step.nodeId === 'calc')?.output).toBe(42);
   });
 
-  it('supports vars defaults, constant expressions, nested literal $expr, and reports parse/eval errors without falsely returning bound_unpinned', () => {
-    const flowWithVars: StudioFlow = {
+  it('validates parity fixtures cleanly for vars defaults, constant expressions, nested literal $expr, and reports parse/eval errors without falsely returning bound_unpinned', async () => {
+    const validParityFlow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'code-kernel-expr-vars',
-      title: 'Code kernel expression vars & errors',
+      title: 'Code kernel expression vars & parity',
+      tenant: { connectProfileSlug: 'default' },
       trigger: { id: 'start', type: 'manual', title: 'Start' },
-      vars: { prefix: 'ORD' },
       nodes: [
         {
           id: 'with_vars',
           type: 'code',
           language: 'javascript',
-          input: { $expr: 'concat(vars.prefix, "-", trigger.id)' },
+          sideEffects: 'none',
+          input: { $expr: 'concat(coalesce(vars.prefix, "ORD"), "-", trigger.id)' },
+          code: 'export default function run(input) {\n  return input;\n}',
         },
         {
           id: 'const_expr',
           type: 'code',
           language: 'javascript',
+          sideEffects: 'none',
           input: { $expr: 'concat("INV-", "99")' },
+          code: 'export default function run(input) {\n  return input;\n}',
         },
         {
           id: 'nested_literal',
           type: 'code',
           language: 'javascript',
+          sideEffects: 'none',
           input: { code: { $expr: 'concat("INV-", trigger.id)' }, fixed: true },
-        },
-        {
-          id: 'syntax_err',
-          type: 'code',
-          language: 'javascript',
-          input: { $expr: 'concat("INV-", trigger.id' },
-        },
-        {
-          id: 'eval_err',
-          type: 'code',
-          language: 'javascript',
-          input: { $expr: 'add(trigger.badNum, 5)' },
+          code: 'export default function run(input) {\n  return input;\n}',
         },
       ],
       edges: [
         { from: 'start', port: 'out', to: 'with_vars' },
-        { from: 'start', port: 'out', to: 'const_expr' },
-        { from: 'start', port: 'out', to: 'nested_literal' },
-        { from: 'start', port: 'out', to: 'syntax_err' },
-        { from: 'start', port: 'out', to: 'eval_err' },
+        { from: 'with_vars', port: 'out', to: 'const_expr' },
+        { from: 'const_expr', port: 'out', to: 'nested_literal' },
       ],
       pinData: {
-        start: { id: 12, badNum: 'not-a-number' },
+        start: { id: 12 },
       },
     };
+    assertValidParityFlow(validParityFlow);
 
-    expect(resolveCodePreviewInput(flowWithVars, 'with_vars')).toEqual({
+    expect(resolveCodePreviewInput(validParityFlow, 'with_vars')).toEqual({
       kind: 'bound_pinned',
-      expr: 'concat(vars.prefix, "-", trigger.id)',
+      expr: 'concat(coalesce(vars.prefix, "ORD"), "-", trigger.id)',
       value: 'ORD-12',
     });
 
-    expect(resolveCodePreviewInput(flowWithVars, 'const_expr')).toEqual({
+    expect(resolveCodePreviewInput(validParityFlow, 'const_expr')).toEqual({
       kind: 'bound_pinned',
       expr: 'concat("INV-", "99")',
       value: 'INV-99',
     });
 
-    expect(resolveCodePreviewInput(flowWithVars, 'nested_literal')).toEqual({
+    expect(resolveCodePreviewInput(validParityFlow, 'nested_literal')).toEqual({
       kind: 'literal',
       value: { code: 'INV-12', fixed: true },
     });
 
-    const syntaxResult = resolveCodePreviewInput(flowWithVars, 'syntax_err');
-    expect(syntaxResult.kind).not.toBe('bound_unpinned');
-    expect(syntaxResult.kind).toBe('bound_pinned');
-    expect(syntaxResult.value).toBeNull();
-    if (syntaxResult.kind === 'bound_pinned') {
-      expect(syntaxResult.error).toMatch(/invalid expression/i);
-    }
+    const dryRun = await simulateFlowDryRun(validParityFlow as unknown as FlowDefinition, {
+      strictKernelExpr: true,
+      triggerPayload: { id: 12 },
+    });
+    expect(dryRun.ok, JSON.stringify(dryRun)).toBe(true);
+    expect(dryRun.steps.find(step => step.nodeId === 'with_vars')?.output).toBe('ORD-12');
+    expect(dryRun.steps.find(step => step.nodeId === 'const_expr')?.output).toBe('INV-99');
+    expect(dryRun.steps.find(step => step.nodeId === 'nested_literal')?.output).toEqual({
+      code: 'INV-12',
+      fixed: true,
+    });
 
-    const evalResult = resolveCodePreviewInput(flowWithVars, 'eval_err');
+    const evalErrorFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'code-kernel-expr-eval-err',
+      title: 'Code kernel expression eval error',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        {
+          id: 'eval_err',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'add(trigger.badNum, 5)' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'eval_err' }],
+      pinData: {
+        start: { badNum: 'not-a-number' },
+      },
+    };
+    assertValidParityFlow(evalErrorFlow);
+
+    const evalResult = resolveCodePreviewInput(evalErrorFlow, 'eval_err');
     expect(evalResult.kind).not.toBe('bound_unpinned');
     expect(evalResult.kind).toBe('bound_pinned');
     expect(evalResult.value).toBeNull();
     if (evalResult.kind === 'bound_pinned') {
       expect(evalResult.error).toMatch(/finite numbers/i);
     }
+
+    const syntaxErrorDraftFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'code-kernel-expr-syntax-err',
+      title: 'Code kernel expression syntax error draft',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        {
+          id: 'syntax_err',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'concat("INV-", trigger.id' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'syntax_err' }],
+      pinData: {
+        start: { id: 12 },
+      },
+    };
+    const syntaxResult = resolveCodePreviewInput(syntaxErrorDraftFlow, 'syntax_err');
+    expect(syntaxResult.kind).not.toBe('bound_unpinned');
+    expect(syntaxResult.kind).toBe('bound_pinned');
+    expect(syntaxResult.value).toBeNull();
+    if (syntaxResult.kind === 'bound_pinned') {
+      expect(syntaxResult.error).toMatch(/invalid expression/i);
+    }
+  });
+});
+
+describe('V22-P2-07 nested-loop Code preview preserves outer-to-inner loop context', () => {
+  const triggerSample = { groups: [{ lines: [{ price: 6 }] }] };
+
+  it('resolves edge-defined nested for_each loops (outer -> inner -> code) to 7 matching strict dry run', async () => {
+    const edgeNestedFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'nested-loop-edge-code-preview',
+      title: 'Nested edge-defined for_each Code preview',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        {
+          id: 'outer',
+          type: 'for_each',
+          title: 'Each group',
+          items: { $expr: 'trigger.groups' },
+        },
+        {
+          id: 'inner',
+          type: 'for_each',
+          title: 'Each line',
+          items: { $expr: 'loop.item.lines' },
+        },
+        {
+          id: 'calc',
+          type: 'code',
+          title: 'Add unit fee',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'add(loop.item.price, 1)' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'outer' },
+        { from: 'outer', port: 'item', to: 'inner' },
+        { from: 'inner', port: 'item', to: 'calc' },
+      ],
+      pinData: {
+        start: triggerSample,
+      },
+    };
+    assertValidParityFlow(edgeNestedFlow);
+
+    const preview = resolveCodePreviewInput(edgeNestedFlow, 'calc');
+    expect(preview).toEqual({
+      kind: 'bound_pinned',
+      expr: 'add(loop.item.price, 1)',
+      value: 7,
+    });
+    expect(buildPreviewInput(edgeNestedFlow, 'calc')).toBe(7);
+
+    const dryRun = await simulateFlowDryRun(edgeNestedFlow as unknown as FlowDefinition, {
+      strictKernelExpr: true,
+      triggerPayload: triggerSample,
+    });
+    expect(dryRun.ok, JSON.stringify(dryRun)).toBe(true);
+    expect(dryRun.steps.find(step => step.nodeId === 'calc')?.output).toBe(7);
+  });
+
+  it('resolves inline for_each.body nested loops (graph-form and array-form) to 7 matching strict dry run', async () => {
+    const inlineGraphNestedFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'nested-loop-inline-graph-preview',
+      title: 'Nested inline graph for_each Code preview',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        {
+          id: 'outer',
+          type: 'for_each',
+          title: 'Each group',
+          items: { $expr: 'trigger.groups' },
+          body: {
+            nodes: [
+              {
+                id: 'inner',
+                type: 'for_each',
+                title: 'Each line',
+                items: { $expr: 'loop.item.lines' },
+                body: {
+                  nodes: [
+                    {
+                      id: 'calc',
+                      type: 'code',
+                      title: 'Add unit fee',
+                      language: 'javascript',
+                      sideEffects: 'none',
+                      input: { $expr: 'add(loop.item.price, 1)' },
+                      code: 'export default function run(input) {\n  return input;\n}',
+                    },
+                  ],
+                  edges: [],
+                },
+              },
+            ],
+            edges: [],
+          },
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'outer' }],
+      pinData: {
+        start: triggerSample,
+      },
+    };
+    assertValidParityFlow(inlineGraphNestedFlow);
+
+    expect(resolveCodePreviewInput(inlineGraphNestedFlow, 'calc')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'add(loop.item.price, 1)',
+      value: 7,
+    });
+
+    const inlineGraphDryRun = await simulateFlowDryRun(inlineGraphNestedFlow as unknown as FlowDefinition, {
+      strictKernelExpr: true,
+      triggerPayload: triggerSample,
+    });
+    expect(inlineGraphDryRun.ok, JSON.stringify(inlineGraphDryRun)).toBe(true);
+    expect(inlineGraphDryRun.steps.find(step => step.nodeId === 'calc')?.output).toBe(7);
+
+    const inlineArrayNestedFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'nested-loop-inline-array-preview',
+      title: 'Nested inline array for_each Code preview',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        {
+          id: 'outer',
+          type: 'for_each',
+          title: 'Each group',
+          items: { $expr: 'trigger.groups' },
+          body: [
+            {
+              id: 'inner',
+              type: 'for_each',
+              title: 'Each line',
+              items: { $expr: 'loop.item.lines' },
+              body: [
+                {
+                  id: 'calc',
+                  type: 'code',
+                  title: 'Add unit fee',
+                  language: 'javascript',
+                  sideEffects: 'none',
+                  input: { $expr: 'add(loop.item.price, 1)' },
+                  code: 'export default function run(input) {\n  return input;\n}',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'outer' }],
+      pinData: {
+        start: triggerSample,
+      },
+    };
+    assertValidParityFlow(inlineArrayNestedFlow);
+
+    expect(resolveCodePreviewInput(inlineArrayNestedFlow, 'calc')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'add(loop.item.price, 1)',
+      value: 7,
+    });
+
+    const inlineArrayDryRun = await simulateFlowDryRun(inlineArrayNestedFlow as unknown as FlowDefinition, {
+      strictKernelExpr: true,
+      triggerPayload: triggerSample,
+    });
+    expect(inlineArrayDryRun.ok, JSON.stringify(inlineArrayDryRun)).toBe(true);
+    expect(inlineArrayDryRun.steps.find(step => step.nodeId === 'calc')?.output).toBe(7);
+  });
+
+  it('never leaks outer loop.item when an inner loop has no items and preserves upstream pinned steps inside nested bodies', () => {
+    const emptyInnerFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'nested-loop-empty-inner',
+      title: 'Nested loop with empty inner array',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        { id: 'outer', type: 'for_each', items: { $expr: 'trigger.groups' } },
+        { id: 'inner', type: 'for_each', items: { $expr: 'loop.item.lines' } },
+        {
+          id: 'calc',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'add(loop.item.price, 1)' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'outer' },
+        { from: 'outer', port: 'item', to: 'inner' },
+        { from: 'inner', port: 'item', to: 'calc' },
+      ],
+      pinData: {
+        start: { groups: [{ price: 99, lines: [] }] },
+      },
+    };
+    assertValidParityFlow(emptyInnerFlow);
+
+    expect(resolveCodePreviewInput(emptyInnerFlow, 'calc')).toEqual({
+      kind: 'bound_unpinned',
+      expr: 'add(loop.item.price, 1)',
+      value: null,
+      sourceId: 'inner',
+    });
+
+    const { pinData: _omitted, ...unpinnedFlow } = emptyInnerFlow;
+    assertValidParityFlow(unpinnedFlow);
+    expect(resolveCodePreviewInput(unpinnedFlow, 'calc')).toEqual({
+      kind: 'bound_unpinned',
+      expr: 'add(loop.item.price, 1)',
+      value: null,
+      sourceId: 'start',
+    });
+
+    const withUpstreamStepInInlineLoop: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'nested-loop-upstream-step',
+      title: 'Nested inline loop reading upstream pinned step',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        {
+          id: 'fetch_fee',
+          type: 'http_request',
+          method: 'GET',
+          url: 'https://api.example.com/fee',
+          sideEffects: 'none',
+        },
+        {
+          id: 'outer',
+          type: 'for_each',
+          items: { $expr: 'trigger.groups' },
+          body: [
+            {
+              id: 'inner',
+              type: 'for_each',
+              items: { $expr: 'loop.item.lines' },
+              body: [
+                {
+                  id: 'calc',
+                  type: 'code',
+                  language: 'javascript',
+                  sideEffects: 'none',
+                  input: { $expr: 'add(loop.item.price, steps.fetch_fee.output.fee)' },
+                  code: 'export default function run(input) {\n  return input;\n}',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'fetch_fee' },
+        { from: 'fetch_fee', port: 'out', to: 'outer' },
+      ],
+      pinData: {
+        start: triggerSample,
+        fetch_fee: { fee: 4 },
+      },
+    };
+    assertValidParityFlow(withUpstreamStepInInlineLoop);
+    expect(resolveCodePreviewInput(withUpstreamStepInInlineLoop, 'calc')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'add(loop.item.price, steps.fetch_fee.output.fee)',
+      value: 10,
+    });
   });
 });

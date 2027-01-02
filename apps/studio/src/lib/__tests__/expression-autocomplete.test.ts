@@ -1462,7 +1462,7 @@ describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root en
     expect(customPaths).not.toContain('trigger.shopDomain');
   });
 
-  it('excludes arbitrary root keys outside the production webhook envelope from pinned trigger samples while keeping trigger.payload.* fields', () => {
+  it('excludes root keys never supplied by the production webhook API (headers, rawTopic, event_id, topic, and Shopify-only keys on non-Shopify providers) while keeping trigger.payload.* fields', () => {
     const shopifyPinnedWithBogusRoot: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'shopify-pinned-bogus-root',
@@ -1475,6 +1475,12 @@ describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root en
           bogusRoot: 1,
           nestedBogus: { leak: 'no' },
           headers: { 'x-shopify-topic': 'orders/paid' },
+          rawTopic: 'orders/paid',
+          event_id: 'evt_legacy_1',
+          topic: 'orders/paid',
+          shopDomain: 'demo-shop.myshopify.com',
+          apiVersion: '2025-01',
+          triggeredAt: '2026-12-30T10:00:00Z',
           payload: { id: 42, custom_flag: true },
         },
       },
@@ -1487,12 +1493,21 @@ describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root en
     expect(shopifyPaths).not.toContain('trigger.nestedBogus');
     expect(shopifyPaths).not.toContain('trigger.nestedBogus.leak');
     expect(shopifyPaths).not.toContain('trigger.payload.bogusRoot');
-    expect(shopifyPaths).toContain('trigger.headers');
+    expect(shopifyPaths).not.toContain('trigger.headers');
+    expect(shopifyPaths).not.toContain('trigger.rawTopic');
+    expect(shopifyPaths).not.toContain('trigger.event_id');
+    expect(shopifyPaths).not.toContain('trigger.topic');
+    expect(shopifyPaths).toContain('trigger.shopDomain');
+    expect(shopifyPaths).toContain('trigger.apiVersion');
+    expect(shopifyPaths).toContain('trigger.triggeredAt');
     expect(shopifyPaths).toContain('trigger.payload.id');
     expect(shopifyPaths).toContain('trigger.payload.custom_flag');
     const pinnedId = shopifySuggestions.find(item => item.path === 'trigger.payload.id');
     expect(pinnedId?.fromPinData).toBe(true);
     expect(pinnedId?.preview).toBe('42');
+    const pinnedApiVersion = shopifySuggestions.find(item => item.path === 'trigger.apiVersion');
+    expect(pinnedApiVersion?.fromPinData).toBe(true);
+    expect(pinnedApiVersion?.preview).toBe('"2025-01"');
 
     const stripePinnedWithBogusRoot: StudioFlow = {
       schema: 'archway.flows.definition.v1',
@@ -1505,6 +1520,12 @@ describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root en
         start: {
           bogusRoot: 1,
           shopDomain: 'wrong-provider.myshopify.com',
+          apiVersion: '2025-01',
+          triggeredAt: '2026-12-30T10:00:00Z',
+          headers: { 'stripe-signature': 't=1,v1=abc' },
+          rawTopic: 'customer.subscription.deleted',
+          event_id: 'evt_legacy_stripe',
+          topic: 'customer.subscription.deleted',
           payload: { id: 42, data: { object: { id: 'sub_42', status: 'canceled' } } },
         },
       },
@@ -1514,8 +1535,55 @@ describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root en
       .map(item => item.path);
     expect(stripePaths).not.toContain('trigger.bogusRoot');
     expect(stripePaths).not.toContain('trigger.shopDomain');
+    expect(stripePaths).not.toContain('trigger.apiVersion');
+    expect(stripePaths).not.toContain('trigger.triggeredAt');
+    expect(stripePaths).not.toContain('trigger.headers');
+    expect(stripePaths).not.toContain('trigger.rawTopic');
+    expect(stripePaths).not.toContain('trigger.event_id');
+    expect(stripePaths).not.toContain('trigger.topic');
+    expect(stripePaths).toContain('trigger.provider');
+    expect(stripePaths).toContain('trigger.eventType');
+    expect(stripePaths).toContain('trigger.deliveryId');
+    expect(stripePaths).toContain('trigger.receivedAt');
+    expect(stripePaths).toContain('trigger.verified');
     expect(stripePaths).toContain('trigger.payload.id');
     expect(stripePaths).toContain('trigger.payload.data.object.id');
+
+    const hubspotPinnedWithNonApiKeys: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'hubspot-pinned-envelope',
+      title: 'HubSpot pinned sample excludes deliveryId and non-API keys',
+      trigger: { id: 'start', type: 'webhook', provider: 'hubspot', eventType: 'deal.propertyChange' },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: {
+          provider: 'hubspot',
+          eventType: 'deal.propertyChange',
+          deliveryId: 'not-emitted-by-hubspot',
+          shopDomain: 'wrong.myshopify.com',
+          apiVersion: '2025-01',
+          triggeredAt: '2026-12-30T10:00:00Z',
+          headers: { 'x-hubspot-signature-v3': 'sig' },
+          rawTopic: 'deal.propertyChange',
+          event_id: 'evt_hs_1',
+          topic: 'deal.propertyChange',
+          payload: { items: [{ objectId: 91234 }] },
+        },
+      },
+    };
+    const hubspotPaths = collectExpressionSuggestions(hubspotPinnedWithNonApiKeys, 'next')
+      .filter(item => item.source === 'trigger')
+      .map(item => item.path);
+    expect(hubspotPaths).not.toContain('trigger.deliveryId');
+    expect(hubspotPaths).not.toContain('trigger.shopDomain');
+    expect(hubspotPaths).not.toContain('trigger.apiVersion');
+    expect(hubspotPaths).not.toContain('trigger.triggeredAt');
+    expect(hubspotPaths).not.toContain('trigger.headers');
+    expect(hubspotPaths).not.toContain('trigger.rawTopic');
+    expect(hubspotPaths).not.toContain('trigger.event_id');
+    expect(hubspotPaths).not.toContain('trigger.topic');
+    expect(hubspotPaths).toContain('trigger.payload.items');
 
     const rawPayloadPinFlow: StudioFlow = {
       schema: 'archway.flows.definition.v1',

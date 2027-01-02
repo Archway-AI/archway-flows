@@ -573,20 +573,41 @@ export function TemplateExpressionField({
 
     if (targetMode === 'template') {
       setMode('template');
-      if (mode === 'expr') {
-        if (drafts.templateDraftDirty && drafts.templateDraft !== undefined) {
-          const preserved = drafts.templateDraft;
-          const compiled = compileTemplateToFlowValue(preserved);
-          if (compiled.ok) {
-            setDraft(null);
-            setDraftError(null);
-            setDrafts(prev => ({ ...prev, templateDraftDirty: false }));
-          } else {
-            setDraft(preserved);
-            setDraftError(compiled.error);
+      if (drafts.templateDraftDirty && drafts.templateDraft !== undefined) {
+        const preserved = drafts.templateDraft;
+        const compiled = compileTemplateToFlowValue(preserved);
+        if (compiled.ok) {
+          setDraft(null);
+          setDraftError(null);
+          setDrafts(prev => ({
+            ...prev,
+            templateDraft: preserved,
+            templateDraftDirty: false,
+            literalSeededFromExpr: undefined,
+            ...(compiled.compiledExpr !== undefined ? { exprDraft: compiled.compiledExpr } : {}),
+          }));
+          commit(compiled.value);
+        } else {
+          setDraft(preserved);
+          setDraftError(compiled.error);
+          if (mode === 'literal') {
+            if (
+              drafts.literalSeededFromExpr &&
+              displayedText === drafts.literalSeededFromExpr.literalText
+            ) {
+              const restoredExpr = drafts.literalSeededFromExpr.expr;
+              setDrafts(prev => ({ ...prev, exprDraft: restoredExpr, literalSeededFromExpr: undefined }));
+              commit({ $expr: restoredExpr });
+            } else if (drafts.exprDraft !== undefined && exprVal === undefined) {
+              setDrafts(prev => ({ ...prev, literalSeededFromExpr: undefined }));
+              commit({ $expr: drafts.exprDraft });
+            }
           }
-          return;
         }
+        return;
+      }
+
+      if (mode === 'expr') {
         if (exprVal !== undefined) {
           const dec = decompileFlowValueToTemplate(value);
           if (dec.lossless) {
@@ -607,7 +628,12 @@ export function TemplateExpressionField({
       // literal -> template
       const candidate = typeof value === 'string' ? value : (drafts.templateDraft ?? '');
       if (candidate === '') {
-        setDrafts(prev => ({ ...prev, templateDraft: '', templateDraftDirty: false }));
+        setDrafts(prev => ({
+          ...prev,
+          templateDraft: '',
+          templateDraftDirty: false,
+          literalSeededFromExpr: undefined,
+        }));
         setDraft(null);
         setDraftError(null);
         commit(emptyValue);
@@ -619,13 +645,19 @@ export function TemplateExpressionField({
           ...prev,
           templateDraft: candidate,
           templateDraftDirty: false,
+          literalSeededFromExpr: undefined,
           ...(compiled.compiledExpr !== undefined ? { exprDraft: compiled.compiledExpr } : {}),
         }));
         setDraft(null);
         setDraftError(null);
         commit(compiled.value);
       } else {
-        setDrafts(prev => ({ ...prev, templateDraft: candidate, templateDraftDirty: true }));
+        setDrafts(prev => ({
+          ...prev,
+          templateDraft: candidate,
+          templateDraftDirty: true,
+          literalSeededFromExpr: undefined,
+        }));
         setDraft(candidate);
         setDraftError(compiled.error);
       }
@@ -691,6 +723,9 @@ export function TemplateExpressionField({
     }
     if (drafts.literalDraft !== undefined) {
       const preserved = drafts.literalDraft;
+      if (exprVal !== undefined) {
+        setDrafts(prev => ({ ...prev, exprDraft: exprVal }));
+      }
       commit(preserved === '' ? emptyValue : preserved);
       return;
     }

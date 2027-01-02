@@ -1,7 +1,6 @@
 import { evaluateKernelExpr, parseKernelExpr, type ParsedKernelExpr } from '@archwayai/flows-config';
 import { isCodeInputExpr } from './code-input-draft';
 import type { StudioFlow, StudioNode } from './types';
-import { upstreamIds } from './upstream-schema';
 
 export type CodeLanguage = 'javascript' | 'typescript';
 
@@ -906,7 +905,7 @@ type PreviewScopeData = {
   trigger: unknown;
   steps: Record<string, { output: unknown }>;
   vars: Record<string, unknown>;
-  loop?: { item: unknown; index: number };
+  loop?: { item: unknown; index: number; length: number };
 };
 
 type PreviewScope = {
@@ -922,29 +921,199 @@ type EvaluatedBoundExpr =
   | { readonly kind: 'unpinned'; readonly sourceId?: string }
   | { readonly kind: 'error'; readonly error: string };
 
-function findEnclosingEdgeLoop(flow: StudioFlow, nodeId: string): StudioNode | undefined {
-  const incoming = new Map<string, Array<{ from: string; port?: string }>>();
-  for (const edge of flow.edges) {
+interface ExpandedFlowGraph {
+  readonly nodes: readonly StudioNode[];
+  readonly nodeById: ReadonlyMap<string, StudioNode>;
+  readonly edges: ReadonlyArray<{ readonly from: string; readonly port: string; readonly to: string }>;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isStudioNodeLike(value: unknown): value is StudioNode {
+  return isPlainObject(value) && typeof value.id === 'string' && typeof value.type === 'string';
+}
+
+function expandFlowGraph(flow: StudioFlow): ExpandedFlowGraph {
+  const nodes: StudioNode[] = [];
+  const nodeById = new Map<string, StudioNode>();
+  const edges: Array<{ from: string; port: string; to: string }> = flow.edges.map(edge => ({
+    from: edge.from,
+    port: edge.port,
+    to: edge.to,
+  }));
+
+  const visitNode = (node: StudioNode, depth: number): void => {
+    if (depth > 16) return;
+    nodes.push(node);
+    if (!nodeById.has(node.id)) nodeById.set(node.id, node);
+    if (node.type !== 'for_each' || node.body === undefined || node.body === null) return;
+
+    let bodyNodes: StudioNode[] = [];
+    let bodyEdges: Array<{ from: string; port: string; to: string }> = [];
+    let explicitEntry: string | undefined;
+
+    if (Array.isArray(node.body)) {
+      bodyNodes = node.body.filter(isStudioNodeLike);
+      for (let i = 1; i < bodyNodes.length; i += 1) {
+        bodyEdges.push({ from: bodyNodes[i - 1]!.id, port: 'out', to: bodyNodes[i]!.id });
+      }
+      explicitEntry = bodyNodes[0]?.id;
+    } else if (isPlainObject(node.body) && Array.isArray(node.body.nodes)) {
+      bodyNodes = node.body.nodes.filter(isStudioNodeLike);
+      if (Array.isArray(node.body.edges)) {
+        bodyEdges = node.body.edges
+          .filter(
+            (edge): edge is { from: string; port: string; to: string } =>
+              isPlainObject(edge) &&
+              typeof edge.from === 'string' &&
+              typeof edge.port === 'string' &&
+              typeof edge.to === 'string',
+          )
+          .map(edge => ({ from: edge.from, port: edge.port, to: edge.to }));
+      } else {
+        for (let i = 1; i < bodyNodes.length; i += 1) {
+          bodyEdges.push({ from: bodyNodes[i - 1]!.id, port: 'out', to: bodyNodes[i]!.id });
+        }
+      }
+      explicitEntry = typeof node.body.entry === 'string' ? node.body.entry : bodyNodes[0]?.id;
+    }
+
+    if (bodyNodes.length === 0) return;
+
+    const hasExplicitEntryEdge = bodyEdges.some(edge => edge.from === node.id);
+    if (hasExplicitEntryEdge) {
+      for (const edge of bodyEdges) {
+        if (edge.from === node.id) {
+          edges.push({ from: node.id, port: 'item', to: edge.to });
+        } else {
+          edges.push(edge);
+        }
+      }
+    } else {
+      if (explicitEntry && bodyNodes.some(child => child.id === explicitEntry)) {
+        edges.push({ from: node.id, port: 'item', to: explicitEntry });
+      }
+      edges.push(...bodyEdges);
+    }
+
+    for (const child of bodyNodes) {
+      visitNode(child, depth + 1);
+    }
+  };
+
+  for (const node of flow.nodes) {
+    visitNode(node, 0);
+  }
+
+  return { nodes, nodeById, edges };
+}
+
+function collectUpstreamIdsInGraph(graph: ExpandedFlowGraph, targetId: string): Set<string> {
+  const incoming = new Map<string, string[]>();
+  for (const edge of graph.edges) {
     const list = incoming.get(edge.to) ?? [];
-    list.push({ from: edge.from, port: edge.port });
+    list.push(edge.from);
     incoming.set(edge.to, list);
   }
-  const visited = new Set<string>([nodeId]);
-  const queue = [nodeId];
+  const seen = new Set<string>([targetId]);
+  const queue = [targetId];
   while (queue.length > 0) {
     const current = queue.shift()!;
-    for (const edge of incoming.get(current) ?? []) {
-      const pred = flow.nodes.find(entry => entry.id === edge.from);
-      if (pred?.type === 'for_each' && (edge.port === 'item' || edge.port === 'body')) {
-        return pred;
-      }
-      if (!visited.has(edge.from)) {
-        visited.add(edge.from);
-        queue.push(edge.from);
+    for (const prev of incoming.get(current) ?? []) {
+      if (!seen.has(prev)) {
+        seen.add(prev);
+        queue.push(prev);
       }
     }
   }
-  return undefined;
+  seen.delete(targetId);
+  return seen;
+}
+
+function findEnclosingLoopsInGraph(
+  flow: StudioFlow,
+  graph: ExpandedFlowGraph,
+  targetId: string,
+): StudioNode[] {
+  if (targetId === flow.trigger.id) return [];
+  const forEachNodes = graph.nodes.filter(node => node.type === 'for_each');
+  if (forEachNodes.length === 0) return [];
+
+  const outgoing = new Map<string, Array<{ from: string; port: string; to: string }>>();
+  const incoming = new Map<string, Array<{ from: string; port: string; to: string }>>();
+  for (const edge of graph.edges) {
+    const outList = outgoing.get(edge.from) ?? [];
+    outList.push(edge);
+    outgoing.set(edge.from, outList);
+    const inList = incoming.get(edge.to) ?? [];
+    inList.push(edge);
+    incoming.set(edge.to, inList);
+  }
+
+  const distToTarget = new Map<string, number>([[targetId, 0]]);
+  const revQueue = [targetId];
+  while (revQueue.length > 0) {
+    const current = revQueue.shift()!;
+    const dist = distToTarget.get(current)!;
+    for (const edge of incoming.get(current) ?? []) {
+      if (!distToTarget.has(edge.from)) {
+        distToTarget.set(edge.from, dist + 1);
+        revQueue.push(edge.from);
+      }
+    }
+  }
+
+  const enclosing: Array<{ node: StudioNode; fromBody: Set<string>; distance: number }> = [];
+  for (const loop of forEachNodes) {
+    if (loop.id === targetId) continue;
+    const itemTargets = (outgoing.get(loop.id) ?? [])
+      .filter(edge => edge.port === 'item' || edge.port === 'body')
+      .map(edge => edge.to);
+    if (itemTargets.length === 0) continue;
+
+    const fromBody = new Set<string>();
+    const queue = [...itemTargets];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (fromBody.has(current)) continue;
+      fromBody.add(current);
+      for (const edge of outgoing.get(current) ?? []) {
+        if (edge.to !== loop.id && !fromBody.has(edge.to)) queue.push(edge.to);
+      }
+    }
+    if (!fromBody.has(targetId)) continue;
+
+    const reachableWithoutBody = new Set<string>();
+    const bypassQueue = [flow.trigger.id];
+    while (bypassQueue.length > 0) {
+      const current = bypassQueue.shift()!;
+      if (reachableWithoutBody.has(current)) continue;
+      reachableWithoutBody.add(current);
+      for (const edge of outgoing.get(current) ?? []) {
+        if (edge.from === loop.id && (edge.port === 'item' || edge.port === 'body')) continue;
+        if (!reachableWithoutBody.has(edge.to)) bypassQueue.push(edge.to);
+      }
+    }
+    if (!reachableWithoutBody.has(targetId)) {
+      enclosing.push({
+        node: loop,
+        fromBody,
+        distance: distToTarget.get(loop.id) ?? Number.MAX_SAFE_INTEGER,
+      });
+    }
+  }
+
+  enclosing.sort((a, b) => {
+    const aContainsB = a.fromBody.has(b.node.id);
+    const bContainsA = b.fromBody.has(a.node.id);
+    if (aContainsB && !bContainsA) return -1;
+    if (bContainsA && !aContainsB) return 1;
+    return b.distance - a.distance;
+  });
+
+  return enclosing.map(entry => entry.node);
 }
 
 function findMissingPinnedSource(
@@ -1005,49 +1174,88 @@ function evaluateBoundExpr(expr: string, flow: StudioFlow, scope: PreviewScope):
   }
 }
 
-function buildPreviewScope(flow: StudioFlow, nodeId: string): PreviewScope {
+function buildPinnedStepsForNode(
+  flow: StudioFlow,
+  graph: ExpandedFlowGraph,
+  targetId: string,
+  excludedLoopIds: ReadonlySet<string>,
+): { steps: Record<string, { output: unknown }>; pinnedStepIds: Set<string> } {
   const pins = flow.pinData ?? {};
   const steps: Record<string, { output: unknown }> = {};
   const pinnedStepIds = new Set<string>();
-  for (const id of upstreamIds(flow, nodeId)) {
-    if (id === flow.trigger.id || !Object.hasOwn(pins, id)) continue;
+  for (const id of collectUpstreamIdsInGraph(graph, targetId)) {
+    if (id === flow.trigger.id || excludedLoopIds.has(id) || !Object.hasOwn(pins, id)) continue;
     steps[id] = { output: pins[id] };
     pinnedStepIds.add(id);
   }
-  const hasPinnedTrigger = Object.hasOwn(pins, flow.trigger.id);
-  const vars =
-    flow.vars && typeof flow.vars === 'object' && !Array.isArray(flow.vars)
-      ? (flow.vars as Record<string, unknown>)
-      : {};
-  const baseData: PreviewScopeData = {
-    trigger: hasPinnedTrigger ? pins[flow.trigger.id] : undefined,
-    steps,
-    vars,
-  };
+  return { steps, pinnedStepIds };
+}
 
+function buildPreviewScope(flow: StudioFlow, graph: ExpandedFlowGraph, nodeId: string): PreviewScope {
+  const pins = flow.pinData ?? {};
+  const hasPinnedTrigger = Object.hasOwn(pins, flow.trigger.id);
+  const triggerValue = hasPinnedTrigger ? pins[flow.trigger.id] : undefined;
+  const vars: Record<string, unknown> = {};
+
+  const enclosingLoops = findEnclosingLoopsInGraph(flow, graph, nodeId);
+  let currentLoop: { item: unknown; index: number; length: number } | undefined;
   let hasLoopSample = false;
   let loopSourceId: string | undefined;
-  const enclosingLoop = findEnclosingEdgeLoop(flow, nodeId);
-  if (enclosingLoop) {
-    loopSourceId = enclosingLoop.id;
-    const rawItems = enclosingLoop.items ?? enclosingLoop.collection ?? enclosingLoop.input;
+
+  const activeOuterLoopIds = new Set<string>();
+  for (const loopNode of enclosingLoops) {
+    const { steps: loopSteps, pinnedStepIds: loopPinnedStepIds } = buildPinnedStepsForNode(
+      flow,
+      graph,
+      loopNode.id,
+      activeOuterLoopIds,
+    );
+    const loopEvalScope: PreviewScope = {
+      data: {
+        trigger: triggerValue,
+        steps: loopSteps,
+        vars,
+        ...(currentLoop ? { loop: currentLoop } : {}),
+      },
+      hasPinnedTrigger,
+      pinnedStepIds: loopPinnedStepIds,
+      hasLoopSample,
+      ...(loopSourceId ? { loopSourceId } : {}),
+    };
+
+    const rawItems = loopNode.items ?? loopNode.collection ?? loopNode.input;
     let items: unknown = undefined;
+    let missingSourceId: string | undefined;
     if (Array.isArray(rawItems)) {
-      items = rawItems;
+      items = resolveInputValue(rawItems, flow, loopEvalScope, 0);
     } else if (isCodeInputExpr(rawItems)) {
-      const evaluated = evaluateBoundExpr(rawItems.$expr.trim(), flow, {
-        data: baseData,
-        hasPinnedTrigger,
-        pinnedStepIds,
-        hasLoopSample: false,
-      });
-      if (evaluated.kind === 'ok') items = evaluated.value;
+      const evaluated = evaluateBoundExpr(rawItems.$expr.trim(), flow, loopEvalScope);
+      if (evaluated.kind === 'ok') {
+        items = evaluated.value;
+      } else if (evaluated.kind === 'unpinned') {
+        missingSourceId = evaluated.sourceId;
+      }
     }
+
     if (Array.isArray(items) && items.length > 0) {
-      baseData.loop = { item: items[0], index: 0 };
+      currentLoop = { item: items[0], index: 0, length: items.length };
       hasLoopSample = true;
+      loopSourceId = loopNode.id;
+    } else {
+      currentLoop = undefined;
+      hasLoopSample = false;
+      loopSourceId = missingSourceId ?? loopNode.id;
     }
+    activeOuterLoopIds.add(loopNode.id);
   }
+
+  const { steps, pinnedStepIds } = buildPinnedStepsForNode(flow, graph, nodeId, activeOuterLoopIds);
+  const baseData: PreviewScopeData = {
+    trigger: triggerValue,
+    steps,
+    vars,
+    ...(currentLoop ? { loop: currentLoop } : {}),
+  };
 
   return {
     data: baseData,
@@ -1073,11 +1281,12 @@ function resolveInputValue(value: unknown, flow: StudioFlow, scope: PreviewScope
 }
 
 export function resolveCodePreviewInput(flow: StudioFlow, nodeId: string): CodePreviewInputState {
-  const node = flow.nodes.find(entry => entry.id === nodeId);
+  const graph = expandFlowGraph(flow);
+  const node = graph.nodeById.get(nodeId);
   if (!node || node.input === undefined) {
     return { kind: 'omitted', value: null };
   }
-  const scope = buildPreviewScope(flow, nodeId);
+  const scope = buildPreviewScope(flow, graph, nodeId);
   if (isCodeInputExpr(node.input)) {
     const expr = node.input.$expr.trim();
     const evaluated = evaluateBoundExpr(expr, flow, scope);
