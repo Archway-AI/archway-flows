@@ -21,42 +21,35 @@ function newestKernelSourceMtimeMs(dir) {
   return newest;
 }
 
-function readFreshPrebuiltWasm(candidatePaths) {
-  const kernelDir = resolve(repoRoot, 'crates/flows-kernel');
-  const newestSource = Math.max(
-    statSync(resolve(kernelDir, 'Cargo.toml')).mtimeMs,
-    newestKernelSourceMtimeMs(resolve(kernelDir, 'src')),
-  );
-  for (const wasmPath of candidatePaths) {
-    try {
-      if (!existsSync(wasmPath)) continue;
-      const stat = statSync(wasmPath);
-      if (process.env.FLOWS_USE_PREBUILT_WASM === '1' || stat.mtimeMs >= newestSource) {
-        return readFileSync(wasmPath);
-      }
-    } catch (error) {
-      if (error && error.code === 'ENOENT') continue;
-      throw error;
-    }
+function isFreshWasmArtifact(wasmPath) {
+  try {
+    if (!existsSync(wasmPath)) return false;
+    if (process.env.FLOWS_USE_PREBUILT_WASM === '1') return true;
+    const kernelDir = resolve(repoRoot, 'crates/flows-kernel');
+    const newestSource = Math.max(
+      statSync(resolve(kernelDir, 'Cargo.toml')).mtimeMs,
+      newestKernelSourceMtimeMs(resolve(kernelDir, 'src')),
+    );
+    return statSync(wasmPath).mtimeMs >= newestSource;
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return false;
+    throw error;
   }
-  return null;
 }
 
 function buildKernelWasm() {
   const targetWasmPath = resolve(repoRoot, process.env.CARGO_TARGET_DIR ?? 'target', wasmTarget, 'release/flows_kernel.wasm');
-  const distWasmPath = resolve(repoRoot, 'packages/kernel-wasm/dist/flows_kernel.wasm');
-  const cached = readFreshPrebuiltWasm([distWasmPath, targetWasmPath]);
-  if (cached) return cached;
-
   for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      execFileSync('cargo', ['build', '-p', 'flows-kernel', '--target', wasmTarget, '--release'], { cwd: repoRoot, stdio: 'pipe' });
-    } catch (error) {
-      if (error.code === 'ENOENT' && process.env.FLOWS_REQUIRE_WASM !== '1') return null;
-      throw error;
+    if (attempt > 0 || !isFreshWasmArtifact(targetWasmPath)) {
+      try {
+        execFileSync('cargo', ['build', '-p', 'flows-kernel', '--target', wasmTarget, '--release'], { cwd: repoRoot, stdio: 'pipe' });
+      } catch (error) {
+        if (error.code === 'ENOENT' && process.env.FLOWS_REQUIRE_WASM !== '1') return null;
+        throw error;
+      }
     }
     try {
-      return readFileSync(targetWasmPath);
+      return readFileSync(resolve(repoRoot, process.env.CARGO_TARGET_DIR ?? 'target', wasmTarget, 'release/flows_kernel.wasm'));
     } catch (error) {
       if (error && error.code === 'ENOENT' && attempt < 2) {
         Atomics.wait(sleepBuf, 0, 0, 150);
@@ -65,11 +58,12 @@ function buildKernelWasm() {
       throw error;
     }
   }
-  return readFileSync(targetWasmPath);
+  return null;
 }
 
-const wasmBytes = buildKernelWasm();
-export const kernel = wasmBytes ? await initKernel(wasmBytes) : null;
+const distWasmPath = resolve(repoRoot, 'packages/kernel-wasm/dist/flows_kernel.wasm');
+const wasmBytes = isFreshWasmArtifact(distWasmPath) ? undefined : buildKernelWasm();
+export const kernel = wasmBytes === null ? null : await initKernel(wasmBytes);
 
 export const flow = (trigger, nodes) => ({
   schema: 'archway.flows.definition.v1',
