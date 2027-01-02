@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -817,56 +818,74 @@ async function main() {
   };
   const dockerCheck = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' });
   const hasDockerCompose = dockerCheck.status === 0;
-  const dummyComposeEnv = {
-    ...process.env,
-    ARCHWAY_FLOWS_TOKEN: 'docs-check-token',
+  const composePlaceholders = {
+    POSTGRES_ADMIN_PASSWORD: 'docs-check-pg-admin-password',
+    FLOWS_APP_PASSWORD: 'docs-check-flows-app-password',
     ARCHWAY_FLOWS_INTERNAL_SECRET: 'docs-check-internal-secret',
     ARCHWAY_FLOWS_BRIDGE_SECRET: 'docs-check-bridge-secret',
+    ARCHWAY_FLOWS_TOKEN: 'docs-check-flows-token',
     COMMERCE_MCP_TOKEN: 'docs-check-commerce-token',
-    POSTGRES_PASSWORD: 'docs-check-pg-password',
     ARCHWAY_FLOWS_AGENT_WORKER_URL: 'http://127.0.0.1:4106',
     ARCHWAY_AGENT_LLM_BASE_URL: 'https://api.openai.com/v1',
   };
-  for (const fileName of composeFiles) {
-    const composePath = path.join(ROOT, fileName);
-    if (!existsSync(composePath)) {
-      errors.push(`[agent-wiring-doc] ${DOC_REL_PATH}: referenced Compose file "${fileName}" does not exist.`);
-      continue;
-    }
-    const yamlText = readFileSync(composePath, 'utf8');
-    const flowsWorkerBlock = extractServiceBlock(yamlText, 'flows-worker');
-    const agentWorkerBlock = extractServiceBlock(yamlText, 'agent-worker');
-    if (!flowsWorkerBlock) {
-      errors.push(`[agent-wiring-doc] ${fileName}: missing "flows-worker" service required by documented agents profile.`);
-    } else if (!flowsWorkerBlock.includes('ARCHWAY_FLOWS_AGENT_WORKER_URL')) {
-      errors.push(`[agent-wiring-doc] ${fileName}: "flows-worker" service does not forward ARCHWAY_FLOWS_AGENT_WORKER_URL.`);
-    }
-    if (!agentWorkerBlock) {
-      errors.push(`[agent-wiring-doc] ${fileName}: missing "agent-worker" service required by documented agents profile.`);
-    } else {
-      if (!/profiles:\s*(?:\[\s*["']?agents["']?\s*\]|\r?\n\s*-\s*["']?agents["']?)/.test(agentWorkerBlock)) {
-        errors.push(`[agent-wiring-doc] ${fileName}: "agent-worker" service is not attached to the "agents" profile.`);
-      }
-      if (!agentWorkerBlock.includes('ARCHWAY_AGENT_LLM_BASE_URL')) {
-        errors.push(`[agent-wiring-doc] ${fileName}: "agent-worker" service does not declare ARCHWAY_AGENT_LLM_BASE_URL.`);
-      }
-    }
-    if (hasDockerCompose) {
-      const rendered = spawnSync(
-        'docker',
-        ['compose', '-f', composePath, '--profile', 'agents', 'config', '--services'],
-        { cwd: ROOT, env: dummyComposeEnv, encoding: 'utf8' },
+  const composeSandbox = hasDockerCompose ? mkdtempSync(path.join(tmpdir(), 'flows-docs-compose-')) : null;
+  const composeEnvFile = composeSandbox ? path.join(composeSandbox, '.env') : null;
+  try {
+    if (composeEnvFile) {
+      writeFileSync(
+        composeEnvFile,
+        Object.entries(composePlaceholders)
+          .map(([k, v]) => `${k}=${v}`)
+          .join('\n') + '\n',
+        'utf8',
       );
-      if (rendered.status !== 0) {
-        errors.push(`[agent-wiring-doc] docker compose -f ${fileName} --profile agents config --services failed: ${(rendered.stderr || rendered.stdout || '').trim()}`);
+    }
+    const cleanComposeEnv = { ...process.env, ...composePlaceholders };
+    for (const fileName of composeFiles) {
+      const composePath = path.join(ROOT, fileName);
+      if (!existsSync(composePath)) {
+        errors.push(`[agent-wiring-doc] ${DOC_REL_PATH}: referenced Compose file "${fileName}" does not exist.`);
+        continue;
+      }
+      const yamlText = readFileSync(composePath, 'utf8');
+      const flowsWorkerBlock = extractServiceBlock(yamlText, 'flows-worker');
+      const agentWorkerBlock = extractServiceBlock(yamlText, 'agent-worker');
+      if (!flowsWorkerBlock) {
+        errors.push(`[agent-wiring-doc] ${fileName}: missing "flows-worker" service required by documented agents profile.`);
+      } else if (!flowsWorkerBlock.includes('ARCHWAY_FLOWS_AGENT_WORKER_URL')) {
+        errors.push(`[agent-wiring-doc] ${fileName}: "flows-worker" service does not forward ARCHWAY_FLOWS_AGENT_WORKER_URL.`);
+      }
+      if (!agentWorkerBlock) {
+        errors.push(`[agent-wiring-doc] ${fileName}: missing "agent-worker" service required by documented agents profile.`);
       } else {
-        const services = new Set(rendered.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
-        for (const requiredService of ['flows-worker', 'agent-worker']) {
-          if (!services.has(requiredService)) {
-            errors.push(`[agent-wiring-doc] docker compose -f ${fileName} --profile agents config --services did not render "${requiredService}".`);
+        if (!/profiles:\s*(?:\[\s*["']?agents["']?\s*\]|\r?\n\s*-\s*["']?agents["']?)/.test(agentWorkerBlock)) {
+          errors.push(`[agent-wiring-doc] ${fileName}: "agent-worker" service is not attached to the "agents" profile.`);
+        }
+        if (!agentWorkerBlock.includes('ARCHWAY_AGENT_LLM_BASE_URL')) {
+          errors.push(`[agent-wiring-doc] ${fileName}: "agent-worker" service does not declare ARCHWAY_AGENT_LLM_BASE_URL.`);
+        }
+      }
+      if (hasDockerCompose && composeEnvFile) {
+        const rendered = spawnSync(
+          'docker',
+          ['compose', '--env-file', composeEnvFile, '-f', composePath, '--profile', 'agents', 'config', '--services'],
+          { cwd: ROOT, env: cleanComposeEnv, encoding: 'utf8' },
+        );
+        if (rendered.status !== 0) {
+          errors.push(`[agent-wiring-doc] docker compose -f ${fileName} --profile agents config --services failed: ${(rendered.stderr || rendered.stdout || '').trim()}`);
+        } else {
+          const services = new Set(rendered.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+          for (const requiredService of ['flows-worker', 'agent-worker']) {
+            if (!services.has(requiredService)) {
+              errors.push(`[agent-wiring-doc] docker compose -f ${fileName} --profile agents config --services did not render "${requiredService}".`);
+            }
           }
         }
       }
+    }
+  } finally {
+    if (composeSandbox) {
+      rmSync(composeSandbox, { recursive: true, force: true });
     }
   }
 
