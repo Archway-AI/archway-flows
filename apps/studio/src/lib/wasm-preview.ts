@@ -1,7 +1,6 @@
 'use client';
 
 import {
-  buildWebhookProviderSampleEnvelope,
   evaluateKernelExpr,
   evaluateKernelFilter,
   getWebhookProvider,
@@ -17,7 +16,11 @@ import {
   upstreamIds,
   validateExpressionPreview,
 } from './upstream-schema';
-import { normalizeExplicitProviderWebhookSample, normalizedWebhookProvider } from './webhook-envelope';
+import {
+  buildStudioWebhookSampleEnvelope,
+  normalizeExplicitProviderWebhookSample,
+  normalizedWebhookProvider,
+} from './webhook-envelope';
 
 const MAX_WASM_INPUT_BYTES = 16 * 1024 * 1024;
 
@@ -488,7 +491,7 @@ export function buildPreviewContext(
     const providerId = normalizedWebhookProvider(flow.trigger);
     const providerMeta = providerId ? getWebhookProvider(providerId) : undefined;
     triggerPayload = providerMeta
-      ? buildWebhookProviderSampleEnvelope(providerMeta)
+      ? buildStudioWebhookSampleEnvelope(providerMeta)
       : { body: {}, headers: {}, query: {} };
     sources[flow.trigger.id] = 'schema';
   } else {

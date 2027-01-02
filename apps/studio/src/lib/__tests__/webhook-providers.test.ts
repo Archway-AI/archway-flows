@@ -6,7 +6,7 @@ import {
 } from '@archwayai/flows-config';
 import { computeUpstreamPaths } from '../upstream-schema';
 import { validateStudioFlow } from '../validation';
-import { buildPreviewContext } from '../wasm-preview';
+import { buildPreviewContext, previewExpression } from '../wasm-preview';
 import { applyTriggerUpdate, replaceTriggerType } from '../../components/FlowsStudioWorkspace';
 import type { StudioFlow } from '../types';
 
@@ -43,9 +43,55 @@ describe('Provider webhook Studio integration', () => {
     expect(byPath.get('trigger.provider')?.type).toBe('string');
     expect(byPath.get('trigger.eventType')?.type).toBe('string');
     expect(byPath.get('trigger.deliveryId')?.type).toBe('string');
+    expect(byPath.get('trigger.shopDomain')?.type).toBe('string');
+    expect(byPath.get('trigger.apiVersion')?.type).toBe('string');
+    expect(byPath.get('trigger.triggeredAt')?.type).toBe('string');
     expect(byPath.get('trigger.verified')?.type).toBe('boolean');
     expect(byPath.get('trigger.payload.name')?.sampleValue).toBe('#1042');
     expect(byPath.get('trigger.payload.total_price')?.sampleValue).toBe('249.00');
+  });
+
+  it('normalizes raw HubSpot objects/arrays and raw Shopify objects in wasm-preview context and exposes Shopify unpinned metadata', () => {
+    const unpinnedShopify = buildPreviewContext(makeWebhookFlow({ provider: 'shopify' }), 'step_noop', []);
+    const unpinnedTrigger = unpinnedShopify.context.trigger as Record<string, unknown>;
+    expect(typeof unpinnedTrigger.shopDomain).toBe('string');
+    expect(typeof unpinnedTrigger.apiVersion).toBe('string');
+    expect(typeof unpinnedTrigger.triggeredAt).toBe('string');
+
+    const rawHubspotObjCtx = buildPreviewContext(
+      makeWebhookFlow({ provider: 'hubspot' }, { trig: { eventType: 'contact.creation', objectId: 27 } }),
+      'step_noop',
+      [],
+    );
+    const objIdPreview = previewExpression('trigger.payload.objectId', rawHubspotObjCtx.context, []);
+    expect(objIdPreview.ok).toBe(true);
+    if (objIdPreview.ok) expect(objIdPreview.value).toBe(27);
+
+    const rawHubspotArrCtx = buildPreviewContext(
+      makeWebhookFlow({ provider: 'hubspot' }, { trig: [{ subscriptionType: 'contact.creation', objectId: 27 }] }),
+      'step_noop',
+      [],
+    );
+    const arrFirstPreview = previewExpression('at(trigger.payload.items, 0)', rawHubspotArrCtx.context, []);
+    expect(arrFirstPreview.ok).toBe(true);
+    if (arrFirstPreview.ok) {
+      expect((arrFirstPreview.value as { objectId: number }).objectId).toBe(27);
+    }
+    const arrEventTypePreview = previewExpression('trigger.eventType', rawHubspotArrCtx.context, []);
+    expect(arrEventTypePreview.ok).toBe(true);
+    if (arrEventTypePreview.ok) expect(arrEventTypePreview.value).toBe('contact.creation');
+
+    const rawShopifyObjCtx = buildPreviewContext(
+      makeWebhookFlow({ provider: 'shopify' }, { trig: { verified: true, id: 123, total_price: '99.00' } }),
+      'step_noop',
+      [],
+    );
+    const shopifyIdPreview = previewExpression('trigger.payload.id', rawShopifyObjCtx.context, []);
+    expect(shopifyIdPreview.ok).toBe(true);
+    if (shopifyIdPreview.ok) expect(shopifyIdPreview.value).toBe(123);
+    const shopifyTotalPreview = previewExpression('trigger.payload.total_price', rawShopifyObjCtx.context, []);
+    expect(shopifyTotalPreview.ok).toBe(true);
+    if (shopifyTotalPreview.ok) expect(shopifyTotalPreview.value).toBe('99.00');
   });
 
   it('builds unpinned preview context matching provider envelope and HubSpot batch shape', () => {

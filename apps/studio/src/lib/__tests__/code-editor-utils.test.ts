@@ -799,4 +799,126 @@ describe('V22-P2-07 nested-loop Code preview preserves outer-to-inner loop conte
       },
     });
   });
+
+  it('V24-P2-08: preserves raw HubSpot/Shopify pins with overlapping marker keys and wraps HubSpot arrays in Code preview', () => {
+    const rawHubspotObjectFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'hubspot-raw-object-code-preview',
+      title: 'HubSpot raw object code preview',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'webhook', provider: 'hubspot', eventTypes: ['contact.creation'] },
+      nodes: [
+        {
+          id: 'inspect',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload.objectId' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'inspect' }],
+      pinData: {
+        start: { eventType: 'contact.creation', objectId: 27 },
+      },
+    };
+    expect(resolveCodePreviewInput(rawHubspotObjectFlow, 'inspect')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.objectId',
+      value: 27,
+    });
+
+    const rawHubspotArrayFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'hubspot-raw-array-code-preview',
+      title: 'HubSpot raw array code preview',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'webhook', provider: 'hubspot', eventTypes: ['contact.creation'] },
+      nodes: [
+        {
+          id: 'inspect_items',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload.items' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+        {
+          id: 'each_event',
+          type: 'for_each',
+          items: { $expr: 'trigger.payload.items' },
+          body: [
+            {
+              id: 'inspect_item',
+              type: 'code',
+              language: 'javascript',
+              sideEffects: 'none',
+              input: { $expr: 'loop.item.objectId' },
+              code: 'export default function run(input) {\n  return input;\n}',
+            },
+          ],
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'inspect_items' },
+        { from: 'start', port: 'out', to: 'each_event' },
+      ],
+      pinData: {
+        start: [{ subscriptionType: 'contact.creation', objectId: 27 }],
+      },
+    };
+    expect(resolveCodePreviewInput(rawHubspotArrayFlow, 'inspect_items')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.items',
+      value: [{ subscriptionType: 'contact.creation', objectId: 27 }],
+    });
+    expect(resolveCodePreviewInput(rawHubspotArrayFlow, 'inspect_item')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'loop.item.objectId',
+      value: 27,
+    });
+
+    const rawShopifyObjectFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'shopify-raw-object-code-preview',
+      title: 'Shopify raw object code preview',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventTypes: ['orders/paid'] },
+      nodes: [
+        {
+          id: 'inspect_id',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload.id' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+        {
+          id: 'inspect_price',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload.total_price' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'inspect_id' },
+        { from: 'start', port: 'out', to: 'inspect_price' },
+      ],
+      pinData: {
+        start: { verified: true, id: 123, total_price: '99.00' },
+      },
+    };
+    expect(resolveCodePreviewInput(rawShopifyObjectFlow, 'inspect_id')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.id',
+      value: 123,
+    });
+    expect(resolveCodePreviewInput(rawShopifyObjectFlow, 'inspect_price')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.total_price',
+      value: '99.00',
+    });
+  });
 });

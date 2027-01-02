@@ -8,7 +8,7 @@ import {
 import { exportTop25ConnectTools, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import type { ExtensionManifest, StudioEdge, StudioFlow, StudioNode } from './types';
 import {
-  allowedWebhookEnvelopeKeys,
+  getWebhookEnvelopeFieldSpecs,
   normalizeExplicitProviderWebhookSample,
   normalizedWebhookProvider,
 } from './webhook-envelope';
@@ -965,11 +965,17 @@ function resolveLoopSampleItems(
     let fromPin = false;
     if (lastExprRef) {
       if (lastExprRef === 'trigger') {
-        const rawPinned = flow.pinData?.[flow.trigger.id];
+        const rawPinned =
+          flow.pinData && Object.hasOwn(flow.pinData, flow.trigger.id)
+            ? flow.pinData[flow.trigger.id]
+            : undefined;
         resolved = rawPinned !== undefined ? normalizeExplicitProviderWebhookSample(flow.trigger, rawPinned) : undefined;
         fromPin = resolved !== undefined;
       } else if (lastExprRef.startsWith('trigger.')) {
-        const rawPinned = flow.pinData?.[flow.trigger.id];
+        const rawPinned =
+          flow.pinData && Object.hasOwn(flow.pinData, flow.trigger.id)
+            ? flow.pinData[flow.trigger.id]
+            : undefined;
         const pinned = rawPinned !== undefined ? normalizeExplicitProviderWebhookSample(flow.trigger, rawPinned) : undefined;
         if (pinned !== undefined) {
           resolved = readNestedValue(pinned, lastExprRef.slice('trigger.'.length));
@@ -1170,19 +1176,12 @@ export function collectExpressionSuggestions(
 
   if (flow.trigger.type === 'webhook') {
     if (isExplicitWebhookProvider) {
-      const allowedRootKeys = allowedWebhookEnvelopeKeys(providerMeta ?? providerId);
       addFieldSpecs(
-        [
-          { relPath: 'provider', type: 'string', detail: 'Webhook provider' },
-          { relPath: 'eventType', type: 'string', detail: 'Webhook event type' },
-          ...(allowedRootKeys.has('deliveryId') ? [{ relPath: 'deliveryId', type: 'string', detail: 'Delivery ID' }] : []),
-          ...(allowedRootKeys.has('shopDomain')
-            ? [{ relPath: 'shopDomain', type: 'string', detail: 'Shopify shop domain' }]
-            : []),
-          { relPath: 'receivedAt', type: 'string', detail: 'Receipt timestamp' },
-          { relPath: 'verified', type: 'boolean', detail: 'Signature verified' },
-          { relPath: 'payload', type: 'object', detail: 'Provider payload' },
-        ],
+        getWebhookEnvelopeFieldSpecs(providerMeta ?? providerId).map(spec => ({
+          relPath: spec.key,
+          type: spec.type,
+          detail: spec.detail,
+        })),
         'trigger',
         { source: 'trigger', sourceLabel: webhookSourceLabel, sampleRoot: pinnedTrigger, fromPinData: hasPinnedTrigger },
       );

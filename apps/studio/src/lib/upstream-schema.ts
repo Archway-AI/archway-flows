@@ -15,7 +15,7 @@ import type {
   StudioRunStep,
 } from './types';
 import {
-  allowedWebhookEnvelopeKeys,
+  getWebhookEnvelopeFieldSpecs,
   normalizeExplicitProviderWebhookSample,
   normalizedWebhookProvider,
 } from './webhook-envelope';
@@ -787,23 +787,14 @@ export function computeUpstreamPaths(
       const providerId = normalizedWebhookProvider(flow.trigger);
       const providerMeta = providerId ? getWebhookProvider(providerId) : undefined;
       if (providerId) {
-        const allowedKeys = allowedWebhookEnvelopeKeys(providerMeta ?? providerId);
+        const envelopeFields = getWebhookEnvelopeFieldSpecs(providerMeta ?? providerId);
         const webhookLabel = providerMeta ? `${providerMeta.name} webhook` : triggerLabel;
-        const envelopeFields: ReadonlyArray<readonly [string, string]> = [
-          ['provider', 'string'],
-          ['eventType', 'string'],
-          ...(allowedKeys.has('deliveryId') ? ([['deliveryId', 'string']] as const) : []),
-          ...(allowedKeys.has('shopDomain') ? ([['shopDomain', 'string']] as const) : []),
-          ['receivedAt', 'string'],
-          ['verified', 'boolean'],
-          ['payload', 'object'],
-        ];
-        for (const [key, fieldType] of envelopeFields) {
-          const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, key) : undefined;
-          add(`trigger.${key}`, 'typed', fieldType, undefined, {
+        for (const spec of envelopeFields) {
+          const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, spec.key) : undefined;
+          add(`trigger.${spec.key}`, 'typed', spec.type, spec.detail, {
             sourceId: flow.trigger.id,
             sourceLabel: webhookLabel,
-            fieldLabel: key,
+            fieldLabel: spec.key,
             ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
           });
         }
