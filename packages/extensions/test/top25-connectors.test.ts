@@ -12,6 +12,7 @@ import { validateFlow } from '@archwayai/flows-kernel-wasm';
 import {
   ESTATE_EXTENSION_MANIFESTS,
   FLOW_TEMPLATES,
+  MAX_OPAQUE_CURSOR_BYTES,
   TOP25_CONNECTOR_PACK,
   TOP25_STARTER_TEMPLATES,
   computeToolDigest,
@@ -383,4 +384,62 @@ test('Top-25 shopify_list_orders closed schema validates imported financial_stat
   const wasm = await validateFlow(imported.definition);
   assert.deepEqual(wasm.errors, [], JSON.stringify(wasm.errors));
   assert.equal(wasm.valid, true);
+});
+
+test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share MAX_OPAQUE_CURSOR_BYTES (4096) and salesforce_search_contacts allows email: null', () => {
+  assert.equal(MAX_OPAQUE_CURSOR_BYTES, 4096);
+  const byName = new Map(exportTop25ConnectTools().map(t => [t.name, t]));
+
+  const paginatedCursorContracts: ReadonlyArray<readonly [string, string, string]> = [
+    ['shopify_list_orders', 'cursor', 'next_cursor'],
+    ['stripe_list_disputes', 'starting_after', 'next_cursor'],
+    ['slack_list_channel_messages', 'cursor', 'next_cursor'],
+    ['gorgias_list_open_tickets', 'cursor', 'next_cursor'],
+    ['zendesk_list_tickets', 'cursor', 'next_cursor'],
+    ['linear_list_triage_issues', 'after', 'next_cursor'],
+    ['github_list_pull_requests', 'cursor', 'next_cursor'],
+    ['hubspot_search_contacts', 'cursor', 'next_cursor'],
+    ['hubspot_list_deals', 'cursor', 'next_cursor'],
+    ['postgres_query_readonly', 'cursor', 'next_cursor'],
+    ['airtable_list_records', 'offset', 'next_offset'],
+    ['notion_query_database', 'start_cursor', 'next_cursor'],
+    ['jira_search_issues', 'next_page_token', 'next_page_token'],
+    ['salesforce_search_contacts', 'cursor', 'next_cursor'],
+    ['salesforce_list_opportunities', 'cursor', 'next_cursor'],
+    ['shipstation_list_awaiting_shipments', 'cursor', 'next_cursor'],
+    ['http_webhook_fetch_feed', 'cursor', 'next_cursor'],
+  ];
+
+  for (const [toolName, inputField, outputField] of paginatedCursorContracts) {
+    const tool = byName.get(toolName);
+    assert.ok(tool, `missing tool ${toolName}`);
+    const inputProps = (tool.inputSchema.properties ?? {}) as Record<string, { maxLength?: number }>;
+    const outputProps = (tool.outputSchema?.properties ?? {}) as Record<string, { maxLength?: number }>;
+    assert.equal(
+      inputProps[inputField]?.maxLength,
+      MAX_OPAQUE_CURSOR_BYTES,
+      `${toolName}.inputSchema.${inputField}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
+    );
+    assert.equal(
+      outputProps[outputField]?.maxLength,
+      MAX_OPAQUE_CURSOR_BYTES,
+      `${toolName}.outputSchema.${outputField}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
+    );
+  }
+
+  const sfContacts = byName.get('salesforce_search_contacts')!;
+  assert.equal(validateJsonSchema(sfContacts.outputSchema), true);
+  assert.equal(
+    matchesJsonSchema(
+      {
+        contacts: [
+          { contact_id: '003000000000001AAA', account_id: '001000000000001AAA', email: null, name: 'No Email' },
+          { contact_id: '003000000000002AAA', account_id: '001000000000001AAA', email: 'ada@acme.test', name: 'Ada' },
+        ],
+        next_cursor: '003000000000002AAA',
+      },
+      sfContacts.outputSchema!,
+    ),
+    true,
+  );
 });

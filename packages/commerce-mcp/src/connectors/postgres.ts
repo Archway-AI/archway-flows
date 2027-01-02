@@ -1,5 +1,5 @@
 import pg from 'pg';
-import { MAX_OPAQUE_CURSOR_LENGTH } from '../http-client.js';
+import { assertOpaqueCursorInputLength, assertOpaqueCursorLength } from '../http-client.js';
 import { CommerceMcpError, type PostgresProviderConfig, type ToolCallContext } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
@@ -314,29 +314,131 @@ export async function executeReadOnlySql(
 
   const stmtTimeoutMs = Math.max(100, Math.min(Math.trunc(ctx.timeoutMs), 120_000));
   let client: pg.PoolClient;
+  let connectSettled = false;
+  let connectAborted = false;
+  let lateClientDestroyed = false;
+  const destroyLateClientOnce = (c: pg.PoolClient): void => {
+    if (lateClientDestroyed) return;
+    lateClientDestroyed = true;
+    try {
+      c.release(true);
+    } catch {
+      // Ignore release errors on teardown
+    }
+  };
+
   try {
-    client = await pool.connect();
-  } catch {
+    client = await new Promise<pg.PoolClient>((resolve, reject) => {
+      let connectPromise: Promise<pg.PoolClient>;
+      try {
+        connectPromise = pool.connect();
+      } catch {
+        reject(
+          new CommerceMcpError('UPSTREAM_NETWORK_ERROR', 'postgres failed to connect to configured read-only database', {
+            provider: 'postgres',
+          }),
+        );
+        return;
+      }
+
+      const onAbort = (): void => {
+        if (connectSettled) return;
+        connectSettled = true;
+        connectAborted = true;
+        reject(new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted while connecting', {
+          provider: 'postgres',
+        }));
+      };
+
+      if (ctx.signal.aborted) {
+        onAbort();
+      } else {
+        ctx.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      connectPromise.then(
+        connectedClient => {
+          ctx.signal.removeEventListener('abort', onAbort);
+          if (connectSettled || connectAborted || ctx.signal.aborted) {
+            connectSettled = true;
+            connectAborted = true;
+            destroyLateClientOnce(connectedClient);
+            reject(new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted while connecting', {
+              provider: 'postgres',
+            }));
+            return;
+          }
+          connectSettled = true;
+          resolve(connectedClient);
+        },
+        () => {
+          ctx.signal.removeEventListener('abort', onAbort);
+          if (connectSettled) return;
+          connectSettled = true;
+          if (connectAborted || ctx.signal.aborted) {
+            reject(new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted while connecting', {
+              provider: 'postgres',
+            }));
+            return;
+          }
+          reject(
+            new CommerceMcpError('UPSTREAM_NETWORK_ERROR', 'postgres failed to connect to configured read-only database', {
+              provider: 'postgres',
+            }),
+          );
+        },
+      );
+    });
+  } catch (error) {
+    if (error instanceof CommerceMcpError) throw error;
     throw new CommerceMcpError('UPSTREAM_NETWORK_ERROR', 'postgres failed to connect to configured read-only database', {
       provider: 'postgres',
     });
   }
 
-  let abortListener: (() => void) | undefined;
-  try {
-    await client.query('BEGIN TRANSACTION READ ONLY');
-    await client.query(`SET LOCAL statement_timeout = ${stmtTimeoutMs}`);
+  if (ctx.signal.aborted) {
+    client.release(true);
+    throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted before execution', {
+      provider: 'postgres',
+    });
+  }
 
-    const queryPromise = client.query(validatedSql, [...params]);
+  const runAbortableQuery = async <R extends pg.QueryResultRow = Record<string, unknown>>(
+    text: string,
+    values?: unknown[],
+  ): Promise<pg.QueryResult<R>> => {
+    if (ctx.signal.aborted) {
+      throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted', { provider: 'postgres' });
+    }
+    const queryPromise = values !== undefined
+      ? client.query<R>(text, values)
+      : client.query<R>(text);
     // Avoid unhandled rejection if the signal aborts and the client is destroyed mid-query.
     queryPromise.catch(() => {});
-    const result = await new Promise<pg.QueryResult<Record<string, unknown>>>((resolve, reject) => {
-      abortListener = () => {
+    return await new Promise<pg.QueryResult<R>>((resolve, reject) => {
+      const onAbort = (): void => {
         reject(new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted', { provider: 'postgres' }));
       };
-      ctx.signal.addEventListener('abort', abortListener, { once: true });
-      queryPromise.then(resolve, reject);
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+      queryPromise.then(
+        res => {
+          ctx.signal.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+        err => {
+          ctx.signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
     });
+  };
+
+  let inTransaction = false;
+  try {
+    await runAbortableQuery('BEGIN TRANSACTION READ ONLY');
+    inTransaction = true;
+    await runAbortableQuery(`SET LOCAL statement_timeout = ${stmtTimeoutMs}`);
+    const result = await runAbortableQuery<Record<string, unknown>>(validatedSql, [...params]);
 
     const rows = Array.isArray(result.rows) ? result.rows : [];
     const approxBytes = Buffer.byteLength(JSON.stringify(rows), 'utf8');
@@ -365,11 +467,8 @@ export async function executeReadOnlySql(
       { provider: 'postgres' },
     );
   } finally {
-    if (abortListener) {
-      ctx.signal.removeEventListener('abort', abortListener);
-    }
     let destroyClient: boolean = ctx.signal.aborted;
-    if (!destroyClient) {
+    if (!destroyClient && inTransaction) {
       try {
         await client.query('ROLLBACK');
       } catch {
@@ -413,6 +512,9 @@ export function createPostgresHandlers(
     async postgres_query_readonly(args, ctx) {
       const viewName = String(args.view_name).trim();
       const cursor = typeof args.cursor === 'string' && args.cursor.length > 0 ? args.cursor : null;
+      if (cursor !== null) {
+        assertOpaqueCursorInputLength('postgres', 'cursor', cursor);
+      }
       const requestedLimit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? args.limit
         : 50;
@@ -430,25 +532,27 @@ export function createPostgresHandlers(
       const configuredViewSql = cfg.views && Object.hasOwn(cfg.views, viewName) ? cfg.views[viewName] : undefined;
       if (configuredViewSql !== undefined) {
         const innerSql = assertReadOnlySelectSql(configuredViewSql);
-        sql = `SELECT * FROM (\n${innerSql}\n) AS _archway_ro_view WHERE ($1::text IS NULL OR _archway_ro_view.id::text > $1::text) ORDER BY _archway_ro_view.id::text ASC LIMIT $2`;
+        sql = `SELECT _archway_ro_view.*, (_archway_ro_view.id)::text AS __archway_cursor_id FROM (\n${innerSql}\n) AS _archway_ro_view WHERE ($1::text IS NULL OR (_archway_ro_view.id)::text > $1::text) ORDER BY (_archway_ro_view.id)::text ASC LIMIT $2`;
       } else {
         const quoted = quoteSafeViewIdentifier(viewName);
-        sql = `SELECT * FROM ${quoted} WHERE ($1::text IS NULL OR id::text > $1::text) ORDER BY id::text ASC LIMIT $2`;
+        sql = `SELECT _archway_ro_view.*, (_archway_ro_view.id)::text AS __archway_cursor_id FROM ${quoted} AS _archway_ro_view WHERE ($1::text IS NULL OR (_archway_ro_view.id)::text > $1::text) ORDER BY (_archway_ro_view.id)::text ASC LIMIT $2`;
       }
 
       const rawRows = await executeReadOnlySql(pool, sql, [cursor, effectiveLimit + 1], ctx);
       const hasMore = rawRows.length > effectiveLimit;
       const pageRows = hasMore ? rawRows.slice(0, effectiveLimit) : rawRows;
 
-      const rows = pageRows.map(row => {
-        if (row.id === undefined || row.id === null) {
+      const rows = pageRows.map(rawRow => {
+        const { __archway_cursor_id: cursorIdRaw, ...row } = rawRow;
+        const resolvedRawId = Object.hasOwn(rawRow, '__archway_cursor_id') ? cursorIdRaw : row.id;
+        if (resolvedRawId === undefined || resolvedRawId === null) {
           throw new CommerceMcpError(
             'UPSTREAM_ERROR',
             `postgres view "${viewName}" returned a row missing a non-empty "id" column`,
             { provider: 'postgres' },
           );
         }
-        const id = String(row.id);
+        const id = String(resolvedRawId);
         if (id.length === 0) {
           throw new CommerceMcpError(
             'UPSTREAM_ERROR',
@@ -456,13 +560,7 @@ export function createPostgresHandlers(
             { provider: 'postgres' },
           );
         }
-        if (id.length > MAX_OPAQUE_CURSOR_LENGTH) {
-          throw new CommerceMcpError(
-            'UPSTREAM_ERROR',
-            `postgres view "${viewName}" returned an id exceeding maximum length of ${MAX_OPAQUE_CURSOR_LENGTH} characters`,
-            { provider: 'postgres' },
-          );
-        }
+        assertOpaqueCursorLength('postgres', 'id', id);
         const updatedAt = formatUpdatedAt(row.updated_at);
         return {
           id,

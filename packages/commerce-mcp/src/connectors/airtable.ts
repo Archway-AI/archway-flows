@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorInputLength,
   assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
@@ -28,7 +29,7 @@ export function createAirtableHandlers(cfg: AirtableProviderConfig): Record<stri
       const tableName = encodeSafePathSegment('airtable', 'table_name', args.table_name);
       const url = new URL(`${cfg.baseUrl}/v0/${baseId}/${tableName}`);
       if (typeof args.offset === 'string' && args.offset.trim().length > 0) {
-        url.searchParams.set('offset', args.offset);
+        url.searchParams.set('offset', assertOpaqueCursorInputLength('airtable', 'offset', args.offset)!);
       }
       assertUrlWithinBase('airtable', cfg.baseUrl, url);
 

@@ -212,21 +212,25 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
       const pageRawRecords = rawRecords.length > limit ? rawRecords.slice(0, limit) : rawRecords;
       const nextCursor = resolveKeysetNextCursor(pageRawRecords, hasMore, ['Id', 'contact_id'], response.status);
 
-      const contacts = pageRawRecords
-        .map(row => {
-          const contactId = nonEmptyStr(row.Id) ?? nonEmptyStr(row.contact_id);
-          const email = nonEmptyStr(row.Email) ?? nonEmptyStr(row.email);
-          if (!contactId || !email) return null;
-          const accountId = nonEmptyStr(row.AccountId) ?? nonEmptyStr(row.account_id);
-          const name = nonEmptyStr(row.Name) ?? nonEmptyStr(row.name);
-          return {
-            contact_id: contactId.slice(0, 64),
-            ...(accountId ? { account_id: accountId.slice(0, 64) } : {}),
-            email: email.slice(0, 254),
-            ...(name ? { name: name.slice(0, 200) } : {}),
-          };
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null);
+      const contacts = pageRawRecords.map(row => {
+        const contactId = nonEmptyStr(row.Id) ?? nonEmptyStr(row.contact_id);
+        if (!contactId) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            'salesforce search contacts returned a record missing Id',
+            { provider: 'salesforce', status: response.status },
+          );
+        }
+        const email = nonEmptyStr(row.Email) ?? nonEmptyStr(row.email);
+        const accountId = nonEmptyStr(row.AccountId) ?? nonEmptyStr(row.account_id);
+        const name = nonEmptyStr(row.Name) ?? nonEmptyStr(row.name);
+        return {
+          contact_id: contactId.slice(0, 64),
+          ...(accountId ? { account_id: accountId.slice(0, 64) } : {}),
+          email: email ? email.slice(0, 254) : null,
+          ...(name ? { name: name.slice(0, 200) } : {}),
+        };
+      });
 
       return {
         contacts,

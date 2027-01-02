@@ -1,5 +1,10 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
+import {
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
+  assertUpstreamOk,
+  boundedHttpFetch,
+} from '../http-client.js';
 import { CommerceMcpError, type StripeProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
@@ -41,7 +46,9 @@ export function createStripeHandlers(cfg: StripeProviderConfig): Record<string, 
 
     async stripe_list_disputes(args, ctx) {
       const qs = new URLSearchParams();
-      if (typeof args.starting_after === 'string' && args.starting_after) qs.set('starting_after', args.starting_after);
+      if (typeof args.starting_after === 'string' && args.starting_after) {
+        qs.set('starting_after', assertOpaqueCursorInputLength('stripe', 'starting_after', args.starting_after)!);
+      }
       if (typeof args.limit === 'number' && Number.isInteger(args.limit)) {
         qs.set('limit', String(Math.min(Math.max(args.limit, 1), 100)));
       }
@@ -64,9 +71,10 @@ export function createStripeHandlers(cfg: StripeProviderConfig): Record<string, 
           reason: String(row.reason ?? 'general'),
           status: String(row.status ?? 'needs_response'),
         }));
-      const nextCursor = list.has_more === true && disputes.length > 0
+      const rawNextCursor = list.has_more === true && disputes.length > 0
         ? disputes[disputes.length - 1]!.dispute_id
         : undefined;
+      const nextCursor = assertOpaqueCursorLength('stripe', 'next_cursor', rawNextCursor, response.status);
       return { disputes, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },
 

@@ -1,8 +1,43 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertUpstreamOk, boundedHttpFetch, sleepWithAbortSignal } from '../http-client.js';
+import {
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
+  assertUpstreamOk,
+  boundedHttpFetch,
+  sleepWithAbortSignal,
+} from '../http-client.js';
 import { CommerceMcpError, type ShopifyProviderConfig, type ToolCallContext } from '../types.js';
 
 export type ToolHandler = (args: Record<string, unknown>, ctx: ToolCallContext) => Promise<Record<string, unknown>>;
+
+interface ShopifyDeadlineContext extends ToolCallContext {
+  readonly deadlineMs: number;
+}
+
+function withShopifyToolDeadline(
+  ctx: ToolCallContext,
+  nowMs: () => number,
+): ShopifyDeadlineContext {
+  const existing = (ctx as Partial<ShopifyDeadlineContext>).deadlineMs;
+  if (typeof existing === 'number' && Number.isFinite(existing)) {
+    return ctx as ShopifyDeadlineContext;
+  }
+  return {
+    ...ctx,
+    deadlineMs: nowMs() + ctx.timeoutMs,
+  };
+}
+
+function getRemainingBudgetMs(
+  ctx: ToolCallContext,
+  nowMs: () => number,
+): number {
+  const deadlineMs = (ctx as Partial<ShopifyDeadlineContext>).deadlineMs;
+  if (typeof deadlineMs === 'number' && Number.isFinite(deadlineMs)) {
+    return deadlineMs - nowMs();
+  }
+  return ctx.timeoutMs;
+}
 
 function toShopifyGid(
   resource:
@@ -769,49 +804,92 @@ function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenMana
   return {
     supportsRefresh: true,
     async getToken(ctx, options = {}) {
-      const currentTime = nowMs();
-      if (!options.forceRefresh && cached && currentTime < cached.refreshAtMs) {
-        return cached.token;
-      }
-      if (
-        options.forceRefresh &&
-        options.failedToken &&
-        cached &&
-        cached.token !== options.failedToken &&
-        currentTime < cached.refreshAtMs
-      ) {
-        return cached.token;
-      }
-      if (ctx.timeoutMs <= 0 || ctx.signal.aborted) {
-        throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify oauth token acquisition timed out', {
-          provider: 'shopify',
-        });
-      }
-      if (!inFlight) {
-        inFlight = exchangeToken(ctx).finally(() => {
-          inFlight = undefined;
-        });
-      }
-      const pending = inFlight;
-      const resolved = await new Promise<CachedShopifyToken>((resolve, reject) => {
-        const onAbort = (): void => {
-          reject(new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify oauth token acquisition aborted', {
+      const deadlineCtx = withShopifyToolDeadline(ctx, nowMs);
+      while (true) {
+        const currentTime = nowMs();
+        if (!options.forceRefresh && cached && currentTime < cached.refreshAtMs) {
+          return cached.token;
+        }
+        if (
+          options.forceRefresh &&
+          options.failedToken &&
+          cached &&
+          cached.token !== options.failedToken &&
+          currentTime < cached.refreshAtMs
+        ) {
+          return cached.token;
+        }
+        const remainingWaitMs = getRemainingBudgetMs(deadlineCtx, nowMs);
+        if (remainingWaitMs <= 0 || deadlineCtx.signal.aborted) {
+          throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify oauth token acquisition timed out', {
             provider: 'shopify',
-          }));
-        };
-        ctx.signal.addEventListener('abort', onAbort, { once: true });
-        pending.then(
-          val => {
-            ctx.signal.removeEventListener('abort', onAbort);
-            resolve(val);
-          },
-          err => {
-            ctx.signal.removeEventListener('abort', onAbort);
-            reject(err);
-          },
-        );
-      });
-      return resolved.token;
+          });
+        }
+        const joinedExisting = Boolean(inFlight);
+        if (!inFlight) {
+          inFlight = exchangeToken({ ...deadlineCtx, timeoutMs: remainingWaitMs }).finally(() => {
+            inFlight = undefined;
+          });
+        }
+        const pending = inFlight;
+        try {
+          const resolved = await new Promise<CachedShopifyToken>((resolve, reject) => {
+            let settled = false;
+            const cleanup = (): void => {
+              clearTimeout(timer);
+              deadlineCtx.signal.removeEventListener('abort', onAbort);
+            };
+            const onTimeoutOrAbort = (message: string): void => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              reject(new CommerceMcpError('UPSTREAM_TIMEOUT', message, { provider: 'shopify' }));
+            };
+            const onAbort = (): void => onTimeoutOrAbort('shopify oauth token acquisition aborted');
+            const timer = setTimeout(
+              () => onTimeoutOrAbort('shopify oauth token acquisition timed out'),
+              remainingWaitMs,
+            );
+            if (typeof timer.unref === 'function') timer.unref();
+            deadlineCtx.signal.addEventListener('abort', onAbort, { once: true });
+            pending.then(
+              val => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                if (getRemainingBudgetMs(deadlineCtx, nowMs) <= 0 || deadlineCtx.signal.aborted) {
+                  reject(
+                    new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify oauth token acquisition timed out', {
+                      provider: 'shopify',
+                    }),
+                  );
+                  return;
+                }
+                resolve(val);
+              },
+              err => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(err);
+              },
+            );
+          });
+          return resolved.token;
+        } catch (err) {
+          if (
+            joinedExisting &&
+            err instanceof CommerceMcpError &&
+            err.code === 'UPSTREAM_TIMEOUT' &&
+            !deadlineCtx.signal.aborted &&
+            getRemainingBudgetMs(deadlineCtx, nowMs) > 0 &&
+            inFlight !== pending
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
     },
   };
 }
@@ -836,47 +914,99 @@ function hasNoResolvedGraphqlData(data: unknown): boolean {
   return false;
 }
 
-function hasExecutedGraphqlCost(payload: Record<string, unknown>): boolean {
-  const cost = isObject(payload.extensions) && isObject(payload.extensions.cost)
-    ? payload.extensions.cost
-    : undefined;
-  return typeof cost?.actualQueryCost === 'number' && cost.actualQueryCost > 0;
+interface ShopifyThrottleCostParams {
+  readonly requestedQueryCost: number;
+  readonly currentlyAvailable: number;
+  readonly restoreRate: number;
+}
+
+export interface ShopifyGraphqlCostEvidence {
+  readonly hasExecutionEvidence: boolean;
+  readonly throttleCost?: ShopifyThrottleCostParams;
+}
+
+function inspectCostContainer(
+  extensions: unknown,
+  acc: { hasExecutionEvidence: boolean; throttleCost?: ShopifyThrottleCostParams },
+): void {
+  if (!isObject(extensions) || !Object.hasOwn(extensions, 'cost')) return;
+  const rawCost = extensions.cost;
+  if (rawCost === undefined || rawCost === null) return;
+  if (!isObject(rawCost)) {
+    acc.hasExecutionEvidence = true;
+    return;
+  }
+  if (Object.hasOwn(rawCost, 'actualQueryCost')) {
+    const actual = rawCost.actualQueryCost;
+    if (actual !== undefined && actual !== null && actual !== 0) {
+      acc.hasExecutionEvidence = true;
+    }
+  }
+  if (!acc.throttleCost && isObject(rawCost.throttleStatus)) {
+    const requested =
+      typeof rawCost.requestedQueryCost === 'number' && Number.isFinite(rawCost.requestedQueryCost)
+        ? rawCost.requestedQueryCost
+        : undefined;
+    const available =
+      typeof rawCost.throttleStatus.currentlyAvailable === 'number' &&
+      Number.isFinite(rawCost.throttleStatus.currentlyAvailable)
+        ? rawCost.throttleStatus.currentlyAvailable
+        : undefined;
+    const restoreRate =
+      typeof rawCost.throttleStatus.restoreRate === 'number' &&
+      Number.isFinite(rawCost.throttleStatus.restoreRate) &&
+      rawCost.throttleStatus.restoreRate > 0
+        ? rawCost.throttleStatus.restoreRate
+        : undefined;
+    if (requested !== undefined && available !== undefined && restoreRate !== undefined) {
+      acc.throttleCost = {
+        requestedQueryCost: requested,
+        currentlyAvailable: available,
+        restoreRate,
+      };
+    }
+  }
+}
+
+export function parseShopifyGraphqlCostEvidence(
+  payload: Record<string, unknown>,
+): ShopifyGraphqlCostEvidence {
+  const acc: { hasExecutionEvidence: boolean; throttleCost?: ShopifyThrottleCostParams } = {
+    hasExecutionEvidence: false,
+  };
+  inspectCostContainer(payload.extensions, acc);
+  if (Array.isArray(payload.errors)) {
+    for (const err of payload.errors) {
+      if (isObject(err)) {
+        inspectCostContainer(err.extensions, acc);
+      }
+    }
+  }
+  return acc;
+}
+
+function computeShopifyThrottleWaitMsFromEvidence(
+  evidence: ShopifyGraphqlCostEvidence,
+  fallbackDelayMs = DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS,
+): number {
+  if (evidence.throttleCost) {
+    const deficit = Math.max(
+      0,
+      evidence.throttleCost.requestedQueryCost - evidence.throttleCost.currentlyAvailable,
+    );
+    return Math.ceil((deficit / evidence.throttleCost.restoreRate) * 1000);
+  }
+  return fallbackDelayMs;
 }
 
 export function computeShopifyThrottleWaitMs(
   payload: Record<string, unknown>,
   fallbackDelayMs = DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS,
 ): number {
-  const topCost = isObject(payload.extensions) && isObject(payload.extensions.cost)
-    ? payload.extensions.cost
-    : undefined;
-  let errorCost: Record<string, unknown> | undefined;
-  if (!topCost && Array.isArray(payload.errors)) {
-    for (const err of payload.errors) {
-      if (isObject(err) && isObject(err.extensions) && isObject(err.extensions.cost)) {
-        errorCost = err.extensions.cost;
-        break;
-      }
-    }
-  }
-  const cost = topCost ?? errorCost;
-  const throttleStatus = cost && isObject(cost.throttleStatus) ? cost.throttleStatus : undefined;
-  if (cost && throttleStatus) {
-    const requested = typeof cost.requestedQueryCost === 'number' && Number.isFinite(cost.requestedQueryCost)
-      ? cost.requestedQueryCost
-      : undefined;
-    const available = typeof throttleStatus.currentlyAvailable === 'number' && Number.isFinite(throttleStatus.currentlyAvailable)
-      ? throttleStatus.currentlyAvailable
-      : undefined;
-    const restoreRate = typeof throttleStatus.restoreRate === 'number' && Number.isFinite(throttleStatus.restoreRate) && throttleStatus.restoreRate > 0
-      ? throttleStatus.restoreRate
-      : undefined;
-    if (requested !== undefined && available !== undefined && restoreRate !== undefined) {
-      const deficit = Math.max(0, requested - available);
-      return Math.ceil((deficit / restoreRate) * 1000);
-    }
-  }
-  return fallbackDelayMs;
+  return computeShopifyThrottleWaitMsFromEvidence(
+    parseShopifyGraphqlCostEvidence(payload),
+    fallbackDelayMs,
+  );
 }
 
 async function shopifyGraphql(
@@ -892,7 +1022,8 @@ async function shopifyGraphql(
   const nowMs = cfg.nowMs ?? (() => Date.now());
   const sleep = cfg.sleepMs ?? ((ms: number, signal: AbortSignal) => sleepWithAbortSignal(ms, signal, 'shopify', 'GraphQL throttle backoff'));
   const maxAttempts = Math.max(1, Math.min(Math.trunc(cfg.maxThrottleAttempts ?? DEFAULT_SHOPIFY_THROTTLE_ATTEMPTS), 5));
-  const deadlineMs = nowMs() + ctx.timeoutMs;
+  const deadlineCtx = withShopifyToolDeadline(ctx, nowMs);
+  const deadlineMs = deadlineCtx.deadlineMs;
 
   const sendOnce = (accessToken: string, remainingTimeoutMs: number) =>
     boundedHttpFetch(
@@ -908,18 +1039,18 @@ async function shopifyGraphql(
         body: JSON.stringify({ query, variables }),
         retry: { safeToRetry: false, nowMs },
       },
-      { ...ctx, timeoutMs: remainingTimeoutMs },
+      { ...deadlineCtx, timeoutMs: remainingTimeoutMs },
     );
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const remainingBeforeAuth = deadlineMs - nowMs();
-    if (remainingBeforeAuth <= 0 || ctx.signal.aborted) {
+    if (remainingBeforeAuth <= 0 || deadlineCtx.signal.aborted) {
       throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
     }
 
-    let token = await tokenManager.getToken({ ...ctx, timeoutMs: remainingBeforeAuth });
+    let token = await tokenManager.getToken({ ...deadlineCtx, timeoutMs: remainingBeforeAuth });
     const remainingBeforeSend = deadlineMs - nowMs();
-    if (remainingBeforeSend <= 0 || ctx.signal.aborted) {
+    if (remainingBeforeSend <= 0 || deadlineCtx.signal.aborted) {
       throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
     }
 
@@ -928,15 +1059,15 @@ async function shopifyGraphql(
       response = await sendOnce(token, remainingBeforeSend);
       if (response.status === 401 && tokenManager.supportsRefresh) {
         const remainingBeforeRefresh = deadlineMs - nowMs();
-        if (remainingBeforeRefresh <= 0 || ctx.signal.aborted) {
+        if (remainingBeforeRefresh <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
         }
         token = await tokenManager.getToken(
-          { ...ctx, timeoutMs: remainingBeforeRefresh },
+          { ...deadlineCtx, timeoutMs: remainingBeforeRefresh },
           { forceRefresh: true, failedToken: token },
         );
         const remainingAfterRefresh = deadlineMs - nowMs();
-        if (remainingAfterRefresh <= 0 || ctx.signal.aborted) {
+        if (remainingAfterRefresh <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
         }
         response = await sendOnce(token, remainingAfterRefresh);
@@ -950,11 +1081,11 @@ async function shopifyGraphql(
       ) {
         const waitMs = error.retryAfterMs ?? DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS * (2 ** (attempt - 1));
         const budgetLeft = deadlineMs - nowMs();
-        if (budgetLeft <= 0 || ctx.signal.aborted) {
+        if (budgetLeft <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
         }
         if (waitMs < budgetLeft) {
-          const waitSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(budgetLeft)]);
+          const waitSignal = AbortSignal.any([deadlineCtx.signal, AbortSignal.timeout(budgetLeft)]);
           await sleep(waitMs, waitSignal);
           continue;
         }
@@ -971,21 +1102,22 @@ async function shopifyGraphql(
     }
     const gqlErrors = response.json.errors;
     if (Array.isArray(gqlErrors) && gqlErrors.length > 0) {
+      const costEvidence = parseShopifyGraphqlCostEvidence(response.json);
       const isPreExecutionThrottle =
         gqlErrors.every(isStrictPreExecutionThrottleError) &&
         hasNoResolvedGraphqlData(response.json.data) &&
-        !hasExecutedGraphqlCost(response.json);
+        !costEvidence.hasExecutionEvidence;
       if (isPreExecutionThrottle) {
-        const waitMs = computeShopifyThrottleWaitMs(
-          response.json,
+        const waitMs = computeShopifyThrottleWaitMsFromEvidence(
+          costEvidence,
           DEFAULT_SHOPIFY_THROTTLE_FALLBACK_MS * (2 ** (attempt - 1)),
         );
         const budgetLeft = deadlineMs - nowMs();
-        if (budgetLeft <= 0 || ctx.signal.aborted) {
+        if (budgetLeft <= 0 || deadlineCtx.signal.aborted) {
           throw new CommerceMcpError('UPSTREAM_TIMEOUT', `shopify ${action} timed out`, { provider: 'shopify' });
         }
         if (attempt < maxAttempts && waitMs < budgetLeft) {
-          const waitSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(budgetLeft)]);
+          const waitSignal = AbortSignal.any([deadlineCtx.signal, AbortSignal.timeout(budgetLeft)]);
           await sleep(waitMs, waitSignal);
           continue;
         }
@@ -1009,6 +1141,7 @@ async function shopifyGraphql(
 }
 
 export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string, ToolHandler> {
+  const nowMs = cfg.nowMs ?? (() => Date.now());
   const tokenManager = createShopifyTokenManager(cfg);
   const runGraphql = (
     query: string,
@@ -1017,7 +1150,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     action: string,
   ) => shopifyGraphql(cfg, tokenManager, query, variables, ctx, action);
 
-  return {
+  const handlers: Record<string, ToolHandler> = {
     async shopify_get_order(args, ctx) {
       const gid = toShopifyGid('Order', String(args.order_id));
       const data = await runGraphql(
@@ -1267,7 +1400,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
     async shopify_list_orders(args, ctx) {
       const first = parseBoundedIntArg(args.limit, 'limit', 25, 1, 250);
-      const after = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
+      const after = typeof args.cursor === 'string' && args.cursor.trim()
+        ? assertOpaqueCursorInputLength('shopify', 'cursor', args.cursor.trim())
+        : undefined;
       const filterParts: string[] = [];
       if (typeof args.query === 'string' && args.query.trim()) {
         filterParts.push(args.query.trim());
@@ -1323,9 +1458,10 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           };
         });
       const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
-      const nextCursor = pageInfo.hasNextPage === true && typeof pageInfo.endCursor === 'string' && pageInfo.endCursor
+      const rawNextCursor = pageInfo.hasNextPage === true && typeof pageInfo.endCursor === 'string' && pageInfo.endCursor
         ? pageInfo.endCursor
         : undefined;
+      const nextCursor = assertOpaqueCursorLength('shopify', 'next_cursor', rawNextCursor);
       return { orders, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },
 
@@ -1502,8 +1638,22 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
       if (!jobDone && jobId) {
         const pollDelayMs = cfg.jobPollDelayMs ?? 250;
+        const sleepPoll = cfg.sleepMs ?? sleepWithSignal;
         for (let attempt = 0; attempt < 3 && !jobDone; attempt += 1) {
-          await sleepWithSignal(pollDelayMs, ctx.signal);
+          const remainingBeforeSleep = getRemainingBudgetMs(ctx, nowMs);
+          if (remainingBeforeSleep <= 0 || ctx.signal.aborted || pollDelayMs >= remainingBeforeSleep) {
+            throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify shopify_cancel_order timed out while polling job', {
+              provider: 'shopify',
+            });
+          }
+          const sleepSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(remainingBeforeSleep)]);
+          await sleepPoll(pollDelayMs, sleepSignal);
+          const remainingBeforePoll = getRemainingBudgetMs(ctx, nowMs);
+          if (remainingBeforePoll <= 0 || ctx.signal.aborted) {
+            throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify shopify_cancel_order timed out while polling job', {
+              provider: 'shopify',
+            });
+          }
           const jobData = await runGraphql(
             `query GetCancelJob($id: ID!) {
               job(id: $id) { id done }
@@ -2660,4 +2810,10 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       };
     },
   };
+
+  const deadlineWrapped: Record<string, ToolHandler> = {};
+  for (const [toolName, handler] of Object.entries(handlers)) {
+    deadlineWrapped[toolName] = (args, ctx) => handler(args, withShopifyToolDeadline(ctx, nowMs));
+  }
+  return deadlineWrapped;
 }

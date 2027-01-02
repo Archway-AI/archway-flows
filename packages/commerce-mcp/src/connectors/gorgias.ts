@@ -1,5 +1,10 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
+import {
+  assertOpaqueCursorInputLength,
+  assertOpaqueCursorLength,
+  assertUpstreamOk,
+  boundedHttpFetch,
+} from '../http-client.js';
 import { CommerceMcpError, type GorgiasProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
@@ -40,7 +45,9 @@ export function createGorgiasHandlers(cfg: GorgiasProviderConfig): Record<string
 
     async gorgias_list_open_tickets(args, ctx) {
       const qs = new URLSearchParams({ status: 'open' });
-      if (typeof args.cursor === 'string' && args.cursor) qs.set('cursor', args.cursor);
+      if (typeof args.cursor === 'string' && args.cursor) {
+        qs.set('cursor', assertOpaqueCursorInputLength('gorgias', 'cursor', args.cursor)!);
+      }
       if (typeof args.limit === 'number' && Number.isInteger(args.limit)) {
         qs.set('limit', String(Math.min(Math.max(args.limit, 1), 100)));
       }
@@ -64,7 +71,8 @@ export function createGorgiasHandlers(cfg: GorgiasProviderConfig): Record<string
         ...(typeof row.priority === 'string' && row.priority ? { priority: row.priority } : {}),
       }));
       const meta = isObject(response.json.meta) ? response.json.meta : {};
-      const nextCursor = typeof meta.next_cursor === 'string' && meta.next_cursor ? meta.next_cursor : undefined;
+      const rawNextCursor = typeof meta.next_cursor === 'string' && meta.next_cursor ? meta.next_cursor : undefined;
+      const nextCursor = assertOpaqueCursorLength('gorgias', 'next_cursor', rawNextCursor, response.status);
       return { tickets, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
     },
 
