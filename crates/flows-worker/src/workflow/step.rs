@@ -36,6 +36,8 @@ pub(super) const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const GOVERNED_TERMINAL_V1_PATCH: &str = "flows-governed-terminal-failure-v1";
 pub(super) const ERROR_DETAIL_V1_PATCH: &str = "flows-error-detail-v1";
 pub(super) const CONNECT_SIMULATED_META_V1_PATCH: &str = "flows-connect-simulated-meta-v1";
+pub(crate) const STEP_LIVE_ATTESTED_V1_PATCH: &str = "step_live_attested_v1";
+pub(super) const MAX_STEP_BATCH_BYTES: usize = 192 * 1024;
 pub(super) const PARTIAL_FAILURE: &str = "GOVERNED_MUTATION_PARTIAL_FAILURE";
 pub(super) const GOVERNED_TERMINAL: [&str; 7] = [
     "WARRANT_BINDING_MISMATCH",
@@ -340,6 +342,7 @@ impl<'a> Step<'a> {
         output: &Value,
         error: Option<&str>,
         include_error_detail: impl FnOnce() -> bool,
+        emit_live_attested: impl FnOnce() -> bool,
     ) -> StepResult<Value> {
         let digest = |domain, value| -> StepResult<String> {
             canonical_digest(domain, value).map_err(|_| "INVALID_STEP_DATA")
@@ -374,6 +377,7 @@ impl<'a> Step<'a> {
             && status == "succeeded"
             && error.is_none()
             && !self.skipped
+            && emit_live_attested()
         {
             body["live_attested"] = Value::Bool(true);
         }
@@ -402,9 +406,14 @@ impl<'a> Step<'a> {
         if self.run.record_steps == Some(false) {
             return Ok(());
         }
-        let mut body = self.build_record_body(status, run_status, output, error, || {
-            ctx.patched(ERROR_DETAIL_V1_PATCH)
-        })?;
+        let mut body = self.build_record_body(
+            status,
+            run_status,
+            output,
+            error,
+            || ctx.patched(ERROR_DETAIL_V1_PATCH),
+            || ctx.patched(STEP_LIVE_ATTESTED_V1_PATCH),
+        )?;
         let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
         let run_terminal = matches!(run_status, "succeeded" | "failed" | "cancelled");
         if ctx.patched(STEP_TIMING_V1_PATCH) {
@@ -451,7 +460,6 @@ impl<'a> Step<'a> {
                 .await
                 .map_err(|_| "STEP_RECORD_FAILED");
         }
-        const MAX_STEP_BATCH_BYTES: usize = 192 * 1024;
         let bytes =
             super::data::json_size(&body, MAX_STEP_BATCH_BYTES)?.unwrap_or(MAX_STEP_BATCH_BYTES);
         if self.buffer.bytes + bytes > MAX_STEP_BATCH_BYTES {
@@ -474,9 +482,14 @@ impl<'a> Step<'a> {
         output: &Value,
         error: Option<&str>,
     ) -> StepResult<()> {
-        let mut body = self.build_record_body(status, run_status, output, error, || {
-            ctx.patched(ERROR_DETAIL_V1_PATCH)
-        })?;
+        let mut body = self.build_record_body(
+            status,
+            run_status,
+            output,
+            error,
+            || ctx.patched(ERROR_DETAIL_V1_PATCH),
+            || ctx.patched(STEP_LIVE_ATTESTED_V1_PATCH),
+        )?;
         let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
         fields.insert("attempt".into(), json!(attempt));
         let run_terminal = matches!(run_status, "succeeded" | "failed" | "cancelled");

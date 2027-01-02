@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server';
 import { DELETE as proxyDelete, GET as proxyGet, POST as proxyPost } from '../../app/api/flows/[...path]/route';
 import { apiStep, createApiDataSource, FlowsApiClient, FlowsApiError } from '../api-client';
 import { buildReconciliationQueue } from '../reconciliation-queue';
-import { classifyRunProvenance, isStepSimulated, readRunReconciliationSummary } from '../run-provenance';
+import { classifyRunProvenance, extractOperationReceipt, isStepSimulated, readRunReconciliationSummary } from '../run-provenance';
 import type { StudioFlow, StudioRun, StudioRunStep } from '../types';
 
 describe('buildReconciliationQueue', () => {
@@ -2738,6 +2738,54 @@ describe('buildReconciliationQueue', () => {
       expect(emptyLoopClassified.mode).toBe('none');
       expect(emptyLoopClassified.unattestedExternalStepCount).toBe(0);
       expect(emptyLoopClassified.confirmsZeroLiveWrites).toBe(false);
+
+      // 5. V22-P1-02: Governed demo write with BOTH authoritative worker `simulated: true` AND `local_rcpt_*` / `actionId`
+      // MUST classify as simulated / fully_simulated with confirmsZeroLiveWrites === true (never live!).
+      const governedDemoFromApi = apiStep({
+        id: 's_gov_demo',
+        node_id: 'write_ext',
+        type: 'connect_tool',
+        status: 'succeeded',
+        provenance: 'simulated',
+        simulated: true,
+        ledger_action_id: 'act_demo_hold_1',
+        ledger_receipt_id: 'local_rcpt_demo_hold_1',
+        output_json: { hold_id: 'demo_hold_1', status: 'held' },
+      });
+      expect(isStepSimulated(governedDemoFromApi)).toBe(true);
+      expect(extractOperationReceipt(governedDemoFromApi)).toBeNull();
+      const governedDemoClassified = classifyRunProvenance(
+        { dryRun: false, has_simulated_steps: true },
+        [governedDemoFromApi],
+        directDef,
+      );
+      expect(governedDemoClassified.mode).toBe('fully_simulated');
+      expect(governedDemoClassified.simulatedStepCount).toBe(1);
+      expect(governedDemoClassified.liveStepCount).toBe(0);
+      expect(governedDemoClassified.confirmsZeroLiveWrites).toBe(true);
+
+      // Also verify explicit worker `simulated: true` + `local_rcpt_*` when `provenance` field is omitted.
+      const governedDemoUnannotated: StudioRunStep = {
+        id: 's_gov_demo_raw',
+        nodeId: 'write_ext',
+        type: 'connect_tool',
+        status: 'succeeded',
+        simulated: true,
+        actionId: 'act_demo_hold_2',
+        receiptId: 'local_rcpt_demo_hold_2',
+        output: { hold_id: 'demo_hold_2' },
+      };
+      expect(isStepSimulated(governedDemoUnannotated)).toBe(true);
+      expect(extractOperationReceipt(governedDemoUnannotated)).toBeNull();
+      const governedDemoRawClassified = classifyRunProvenance(
+        { dryRun: false, has_simulated_steps: true },
+        [governedDemoUnannotated],
+        directDef,
+      );
+      expect(governedDemoRawClassified.mode).toBe('fully_simulated');
+      expect(governedDemoRawClassified.simulatedStepCount).toBe(1);
+      expect(governedDemoRawClassified.liveStepCount).toBe(0);
+      expect(governedDemoRawClassified.confirmsZeroLiveWrites).toBe(true);
     });
   });
 });

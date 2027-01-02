@@ -3526,6 +3526,16 @@ test('worker step callbacks persist simulated: true provenance and expose simula
           kv.set(kvKey(ns, key), { step_ids: merged });
           return { rows: [] };
         }
+        if (sql.includes('SELECT namespace, value_json FROM fl_state_kv WHERE org_id = $1 AND key = $2 AND namespace IN ($3, $4, $5)')) {
+          const key = String(params[1]);
+          const namespaces = [String(params[2]), String(params[3]), String(params[4])];
+          const matched: Array<{ namespace: string; value_json: Json }> = [];
+          for (const ns of namespaces) {
+            const val = kv.get(kvKey(ns, key));
+            if (val) matched.push({ namespace: ns, value_json: val });
+          }
+          return { rows: matched };
+        }
         if (sql.includes('SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2')) {
           const val = kv.get(kvKey(String(params[0]), String(params[1])));
           return { rows: val ? [{ value_json: val }] : [] };

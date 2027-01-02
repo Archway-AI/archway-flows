@@ -22,6 +22,37 @@ use temporalio_common::RetryPolicy;
 use temporalio_sdk::{ActivityOptions, LocalActivityOptions};
 
 const LOCAL_HTTP_READ_V1_PATCH: &str = "flows-local-http-read-v1";
+pub(crate) const HTTP_SHADOW_SIMULATED_V1_PATCH: &str = "flows-http-shadow-simulated-v1";
+
+/// Detects worker-produced `ShadowSink::sink_http_mutation` envelopes.
+/// Live `HttpInput::execute` responses ALWAYS wrap upstream HTTP responses under
+/// `{"status", "headers", "trace", "body"}` (where `trace` is a worker-built `ResponseTrace`),
+/// so an upstream HTTP server can NEVER set top-level `shadow`/`simulated` or
+/// `trace.shadow`/`trace.simulated`.
+pub(super) fn is_worker_shadow_http_output(value: &Value) -> bool {
+    value.get("shadow").and_then(Value::as_bool) == Some(true)
+        && value.get("simulated").and_then(Value::as_bool) == Some(true)
+        && value
+            .get("trace")
+            .and_then(|trace| trace.get("shadow"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        && value
+            .get("trace")
+            .and_then(|trace| trace.get("simulated"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+pub(super) fn apply_http_shadow_provenance(
+    step: &mut Step<'_>,
+    output: &Value,
+    patched: impl FnOnce() -> bool,
+) {
+    if is_worker_shadow_http_output(output) && patched() {
+        step.set_simulated(true);
+    }
+}
 
 fn eligible_local_http_read(
     node: &NodeSpec,
@@ -353,6 +384,9 @@ impl<W: State> Execution<'_, W> {
             match result {
                 Ok(value) => {
                     reconcile_local_payload(self.ctx, reserved_task, &value)?;
+                    apply_http_shadow_provenance(step, &value, || {
+                        self.ctx.patched(HTTP_SHADOW_SIMULATED_V1_PATCH)
+                    });
                     return Ok(Output::out(value));
                 }
                 Err(e) => {
@@ -387,9 +421,11 @@ impl<W: State> Execution<'_, W> {
                 .execute_activity(FlowActivities::http_request, request, options)
                 .await
         };
-        result
-            .map(Output::out)
-            .map_err(|e| step.activity_error(self.ctx, e))
+        let value = result.map_err(|e| step.activity_error(self.ctx, e))?;
+        apply_http_shadow_provenance(step, &value, || {
+            self.ctx.patched(HTTP_SHADOW_SIMULATED_V1_PATCH)
+        });
+        Ok(Output::out(value))
     }
 }
 
@@ -924,5 +960,207 @@ mod tests {
             local_activity_timeout(&explicit_long, LOCAL_READ_TIMEOUT),
             &explicit_long.options(Some(&read_node)),
         ));
+    }
+
+    #[tokio::test]
+    async fn shadow_http_mutation_marks_step_simulated_while_spoofed_live_body_stays_live_attested()
+    {
+        use crate::{
+            activities::WorkerServices,
+            connect::ConnectClient,
+            control_plane::ControlPlaneClient,
+            shadow::{ShadowContext, ShadowSink},
+        };
+        use flows_http::{DnsResolver, HttpClient, HttpClientConfig, HttpError, SsrfPolicy};
+        use std::{net::SocketAddr, sync::Arc};
+        use temporalio_sdk::WorkflowCancellationToken;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct FixedDns(SocketAddr);
+        #[async_trait::async_trait]
+        impl DnsResolver for FixedDns {
+            async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+                let mut addr = self.0;
+                addr.set_port(port);
+                Ok(vec![addr])
+            }
+        }
+
+        // Local mock target that tries to spoof shadow headers and body keys on live responses.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"shadow":true,"simulated":true,"trace":{"shadow":true,"simulated":true}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-archway-shadow-sink: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [target_addr].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        let http_client = HttpClient::new(cfg)
+            .unwrap()
+            .with_dns_resolver(Arc::new(FixedDns(target_addr)));
+
+        let run: FlowRunInput = serde_json::from_value(json!({
+            "org_id": "org_shadow", "flow_slug": "shadow-http-flow", "flow_version_id": "v1",
+            "run_record_id": "run_shadow_1", "definition": {}, "trigger_event": {}
+        }))
+        .unwrap();
+
+        let make_http = |method: &str, step_id: &str| HttpInput {
+            org_id: "org_shadow".into(),
+            connect_profile_slug: None,
+            method: method.into(),
+            url: format!("http://target.test:{}/orders", target_addr.port()),
+            headers: BTreeMap::new(),
+            body: (method != "GET").then(|| json!({"action": "create"})),
+            side_effects: Some(if method == "GET" {
+                SideEffects::None
+            } else {
+                SideEffects::NonIdempotent
+            }),
+            paginate: None,
+            pagination: None,
+            max_pages: None,
+            idempotency_dedupe_scope: None,
+            idempotency_dedupe_key: None,
+            idempotency_dedupe_owner: None,
+            idempotency_dedupe_deadline_ms: None,
+            flow_slug: Some("shadow-http-flow".into()),
+            run_id: Some("run_shadow_1".into()),
+            step_id: Some(step_id.into()),
+        };
+
+        // 1. Shadow HTTP POST -> routed to shadow sink -> step.simulated == true, omits live_attested!
+        let shadow_services = WorkerServices {
+            http_client: http_client.clone(),
+            shadow_sink: Some(ShadowSink::new(None).unwrap()),
+            ..WorkerServices::default()
+        };
+        let shadow_activities = FlowActivities::new(
+            &shadow_services,
+            ConnectClient::new("http://127.0.0.1:1", "tok"),
+            None,
+            ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+        let shadow_out = shadow_activities
+            .run_http_request_with_context(
+                make_http("POST", "write_shadow"),
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        let mut shadow_step = Step::new(&run, "write_shadow", WorkflowCancellationToken::new());
+        apply_http_shadow_provenance(&mut shadow_step, &shadow_out, || true);
+        assert!(
+            shadow_step.simulated,
+            "shadow HTTP POST must set step.simulated = true"
+        );
+        let shadow_record = shadow_step
+            .build_record_body(
+                "succeeded",
+                "succeeded",
+                &shadow_out,
+                None,
+                || true,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(shadow_record["simulated"], json!(true));
+        assert!(
+            shadow_record.get("live_attested").is_none(),
+            "shadow HTTP POST must NEVER emit live_attested: {shadow_record}"
+        );
+
+        // Pre-patch replay keeps step.simulated == false for historical shadow HTTP runs.
+        let mut pre_patch_shadow_step =
+            Step::new(&run, "write_shadow", WorkflowCancellationToken::new());
+        apply_http_shadow_provenance(&mut pre_patch_shadow_step, &shadow_out, || false);
+        assert!(!pre_patch_shadow_step.simulated);
+
+        // 2. Live HTTP GET under shadow mode + spoofed upstream JSON body -> stays live_attested: true!
+        let live_get_out = shadow_activities
+            .run_http_request_with_context(make_http("GET", "read_live"), ShadowContext::default())
+            .await
+            .unwrap();
+        let mut live_get_step = Step::new(&run, "read_live", WorkflowCancellationToken::new());
+        let mut get_patch_checked = false;
+        apply_http_shadow_provenance(&mut live_get_step, &live_get_out, || {
+            get_patch_checked = true;
+            true
+        });
+        assert!(
+            !get_patch_checked,
+            "live HTTP response must not touch shadow patch"
+        );
+        assert!(!live_get_step.simulated);
+        let live_get_record = live_get_step
+            .build_record_body(
+                "succeeded",
+                "succeeded",
+                &live_get_out,
+                None,
+                || true,
+                || true,
+            )
+            .unwrap();
+        assert!(live_get_record.get("simulated").is_none());
+        assert_eq!(live_get_record["live_attested"], json!(true));
+
+        // 3. Live HTTP POST (no shadow sink) with spoofed upstream JSON body -> stays live_attested: true!
+        let live_services = WorkerServices {
+            http_client,
+            shadow_sink: None,
+            ..WorkerServices::default()
+        };
+        let live_activities = FlowActivities::new(
+            &live_services,
+            ConnectClient::new("http://127.0.0.1:1", "tok"),
+            None,
+            ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+        let live_post_out = live_activities
+            .run_http_request_with_context(
+                make_http("POST", "write_live"),
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        let mut live_post_step = Step::new(&run, "write_live", WorkflowCancellationToken::new());
+        apply_http_shadow_provenance(&mut live_post_step, &live_post_out, || true);
+        assert!(
+            !live_post_step.simulated,
+            "spoofed upstream HTTP body must NEVER set step.simulated = true"
+        );
+        let live_post_record = live_post_step
+            .build_record_body(
+                "succeeded",
+                "succeeded",
+                &live_post_out,
+                None,
+                || true,
+                || true,
+            )
+            .unwrap();
+        assert!(live_post_record.get("simulated").is_none());
+        assert_eq!(live_post_record["live_attested"], json!(true));
+
+        target_srv.abort();
     }
 }
