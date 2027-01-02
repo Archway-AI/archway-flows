@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use axum::{
     Router,
     body::Bytes,
@@ -20,10 +21,14 @@ use axum::{
 };
 use connect::Connect;
 use flows_worker::{
+    activities::{
+        AGENT_LOOP_MODE, AGENT_LOOP_TRANSCRIPT_DOMAIN, AgentExecError, AgentExecutor,
+        AgentLoopToolCall, AgentRunRequest, AgentRunResult,
+    },
     bridge::{WorkerConfig, WorkerServices, start_worker_and_bridge},
     connect::{ConnectEndpoint, ConnectEndpointResolver},
     control_plane::{sign_internal_request, unix_secs_now, verify_internal_signature},
-    ledger::derive_standalone_approval_secret,
+    ledger::{derive_standalone_approval_secret, verify_warrant_token},
     workflow::FlowRun,
 };
 use ledger::Ledger;
@@ -900,6 +905,398 @@ async fn ungoverned_connect_tool_simulated_meta_propagation_e2e() -> Result<()> 
         .pop()
         .expect("single replay result");
     assert_eq!(live_replay.replay_failure, None);
+
+    worker.shutdown().await?;
+    cp_handle.abort();
+    Ok(())
+}
+
+fn extract_guide_workflow_by_slug(slug: &str) -> Value {
+    let guide_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/AGENT-FIRST-GUIDE.md");
+    let markdown = std::fs::read_to_string(&guide_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", guide_path.display()));
+    let mut in_json = false;
+    let mut buf = String::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if !in_json && trimmed == "```json" {
+            in_json = true;
+            buf.clear();
+            continue;
+        }
+        if in_json && trimmed == "```" {
+            in_json = false;
+            if let Ok(parsed) = serde_json::from_str::<Value>(&buf)
+                && parsed.get("slug").and_then(Value::as_str) == Some(slug)
+            {
+                return parsed;
+            }
+            continue;
+        }
+        if in_json {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    panic!("workflow slug '{slug}' not found in docs/AGENT-FIRST-GUIDE.md");
+}
+
+struct RecordingGuideAgent {
+    seen: Arc<Mutex<Vec<AgentRunRequest>>>,
+}
+
+#[async_trait]
+impl AgentExecutor for RecordingGuideAgent {
+    async fn run(
+        &self,
+        request: AgentRunRequest,
+    ) -> std::result::Result<AgentRunResult, AgentExecError> {
+        self.seen.lock().unwrap().push(request.clone());
+        if request.mode.as_deref() == Some(AGENT_LOOP_MODE) {
+            let warrant = request
+                .resolved_warrants
+                .as_ref()
+                .and_then(|map| map.get("shopify_capture_payment"))
+                .expect("agent_loop request must carry resolved shopify_capture_payment warrant");
+            let capture_args = json!({
+                "order_id": "gid://shopify/Order/5678905099",
+                "amount": "920.00",
+                "currency": "USD"
+            });
+            let transcript = json!([
+                { "turn": 0, "role": "user" },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "toolCalls": [{
+                        "id": "call_capture_1",
+                        "name": "shopify_capture_payment",
+                        "arguments": capture_args
+                    }]
+                },
+                {
+                    "turn": 1,
+                    "role": "tool",
+                    "toolCallId": "call_capture_1",
+                    "tool": "shopify_capture_payment",
+                    "mutating": true,
+                    "isError": false
+                },
+                { "turn": 2, "role": "assistant" }
+            ]);
+            let transcript_sha256 = format!(
+                "sha256:{}",
+                flows_kernel::canonical::canonical_digest(
+                    AGENT_LOOP_TRANSCRIPT_DOMAIN,
+                    &transcript
+                )
+                .expect("canonical transcript digest")
+            );
+            return Ok(AgentRunResult {
+                ok: true,
+                output: Some(json!({
+                    "captured": true,
+                    "summary": "Captured 920.00 USD for #1042 via warranted agent_loop"
+                })),
+                code: None,
+                message: None,
+                usage: None,
+                tool_audit: None,
+                trace_id: None,
+                status: Some("completed".into()),
+                turns_used: Some(2),
+                total_tokens: Some(128),
+                tool_calls: Some(vec![AgentLoopToolCall {
+                    turn: 1,
+                    tool: "shopify_capture_payment".into(),
+                    mutating: true,
+                    ok: true,
+                    args_sha256: warrant.args_sha256.clone(),
+                    error_code: None,
+                    warrant_action_id: Some(warrant.action_id.clone()),
+                }]),
+                transcript: Some(transcript),
+                transcript_sha256: Some(transcript_sha256),
+                stop_reason: None,
+                uncertain_action_ids: None,
+                completed_action_ids: Some(vec![warrant.action_id.clone()]),
+            });
+        }
+
+        let _warrant = request
+            .warrant
+            .as_ref()
+            .expect("agent request must carry issued standalone warrant");
+        Ok(AgentRunResult {
+            ok: true,
+            output: Some(json!({
+                "captured": true,
+                "summary": "Captured 920.00 USD for #1042 via warranted agent"
+            })),
+            code: None,
+            message: None,
+            usage: None,
+            tool_audit: Some(json!([])),
+            trace_id: None,
+            status: None,
+            turns_used: None,
+            total_tokens: None,
+            tool_calls: None,
+            transcript: None,
+            transcript_sha256: None,
+            stop_reason: None,
+            uncertain_action_ids: None,
+            completed_action_ids: None,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guide_governed_agent_and_agent_loop_workflows_execute_end_to_end() -> Result<()> {
+    let agent_def = extract_guide_workflow_by_slug("shopify-warranted-agent-capture");
+    let loop_def = extract_guide_workflow_by_slug("shopify-warranted-agent-loop-capture");
+
+    let agent_validation = flows_kernel::validate_flow_value(&agent_def);
+    assert!(
+        agent_validation.valid && agent_validation.errors.is_empty(),
+        "shopify-warranted-agent-capture must validate cleanly: {agent_validation:?}"
+    );
+    let loop_validation = flows_kernel::validate_flow_value(&loop_def);
+    assert!(
+        loop_validation.valid && loop_validation.errors.is_empty(),
+        "shopify-warranted-agent-loop-capture must validate cleanly: {loop_validation:?}"
+    );
+
+    let (_temporal, temporal_address) = Temporal::start().await?;
+    let (control_plane_url, records, cp_handle) = start_control_plane().await?;
+    let connect = Connect::start(ORG).await;
+    let resolver = ConnectEndpointResolver::single_tenant_dev(ConnectEndpoint {
+        url: connect.url.clone(),
+        bearer: connect::BEARER.into(),
+    })
+    .with_loopback_endpoints(true);
+    let seen_requests: Arc<Mutex<Vec<AgentRunRequest>>> = Arc::default();
+    let run_tag = uuid::Uuid::new_v4().simple().to_string();
+    let worker = start_worker_and_bridge(WorkerConfig {
+        services: WorkerServices {
+            standalone_approval_secret: Some(derive_standalone_approval_secret(INTERNAL)),
+            agent_executor: Some(Arc::new(RecordingGuideAgent {
+                seen: seen_requests.clone(),
+            })),
+            ..WorkerServices::default()
+        },
+        temporal_address,
+        namespace: "default".into(),
+        task_queue: format!("guide-governed-e2e-{run_tag}"),
+        bind: "127.0.0.1:0".parse()?,
+        bridge_secret: BRIDGE.into(),
+        control_plane_url,
+        internal_secret: INTERNAL.into(),
+        connect_url: connect.url.clone(),
+        connect_token: connect::BEARER.into(),
+        connect_resolver: Some(resolver),
+        ledger_url: String::new(),
+        ledger_token: String::new(),
+        poll_interval_sec: None,
+        activity_timeout_sec: Some(30),
+    })
+    .await?;
+
+    let http = reqwest::Client::new();
+    let sample_event = json!({
+        "eventType": "orders/create",
+        "payload": {
+            "id": 5678905099_i64,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#1042",
+            "total_price": "920.00",
+            "currency": "USD"
+        }
+    });
+    let replayer = WorkflowReplayer::new(
+        WorkflowReplayerOptions::new()
+            .register_workflow::<FlowRun>()?
+            .build(),
+    )?;
+
+    // 1. Execute verbatim shopify-warranted-agent-capture workflow
+    let agent_wf = format!("wf-guide-agent-{run_tag}");
+    post_bridge(
+        &http,
+        worker.addr,
+        "/workflows/start",
+        &json!({
+            "workflowId": agent_wf,
+            "orgId": ORG,
+            "flowSlug": "shopify-warranted-agent-capture",
+            "flowVersionId": "v1",
+            "runRecordId": "run-guide-agent-1",
+            "definition": agent_def,
+            "event": sample_event
+        }),
+    )
+    .await?;
+    let agent_action_id = wait_for_pending_action(&records, "approve_capture").await?;
+    assert!(
+        agent_action_id.starts_with("local_act_"),
+        "expected standalone local_act_*, got {agent_action_id}"
+    );
+    post_bridge(
+        &http,
+        worker.addr,
+        &format!("/workflows/{agent_wf}/signal/decision"),
+        &json!({
+            "orgId": ORG,
+            "actionId": agent_action_id,
+            "decision": "approved",
+            "warrant": null,
+            "reason": "operator approved agent capture"
+        }),
+    )
+    .await?;
+    let agent_handle = worker.client.get_workflow_handle::<FlowRun>(agent_wf);
+    let agent_result = timeout(DEADLINE, agent_handle.get_result(Default::default())).await??;
+    assert_eq!(agent_result["status"], "succeeded", "{agent_result}");
+    assert_eq!(agent_result["output"]["captured"], json!(true));
+
+    {
+        let requests = seen_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+        assert_eq!(req.mode, None);
+        assert_eq!(
+            req.input.as_ref().and_then(|v| v.get("orderId")),
+            Some(&json!("gid://shopify/Order/5678905099"))
+        );
+        let warrant = req.warrant.as_ref().expect("warrant passed to agent");
+        assert_eq!(warrant.action_id, agent_action_id);
+        assert_eq!(warrant.tool, "shopify_capture_payment");
+        assert_eq!(warrant.org_id, ORG);
+        assert!(warrant.warrant_token.starts_with("war_v1."));
+        assert!(
+            warrant.claims.is_none(),
+            "claims must be stripped before dispatch"
+        );
+        let now_iso = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let verified = verify_warrant_token(
+            &warrant.warrant_token,
+            &derive_standalone_approval_secret(INTERNAL),
+            &now_iso,
+            Some(ORG),
+            Some("archway-flows-standalone"),
+            None,
+        )
+        .expect("agent standalone warrant must verify with shared HMAC secret");
+        assert_eq!(verified.action_id, agent_action_id);
+    }
+
+    let agent_replay = replayer
+        .replay_workflows([agent_handle.fetch_history(Default::default())])
+        .await?
+        .pop()
+        .expect("single replay result");
+    assert_eq!(agent_replay.replay_failure, None);
+    assert!(!format!("{:?}", agent_replay.history.events()).contains("war_v1."));
+
+    // 2. Execute verbatim shopify-warranted-agent-loop-capture workflow
+    records.lock().unwrap().clear();
+    let loop_wf = format!("wf-guide-agent-loop-{run_tag}");
+    post_bridge(
+        &http,
+        worker.addr,
+        "/workflows/start",
+        &json!({
+            "workflowId": loop_wf,
+            "orgId": ORG,
+            "flowSlug": "shopify-warranted-agent-loop-capture",
+            "flowVersionId": "v1",
+            "runRecordId": "run-guide-agent-loop-1",
+            "definition": loop_def,
+            "event": sample_event
+        }),
+    )
+    .await?;
+    let loop_action_id = wait_for_pending_action(&records, "approve_capture").await?;
+    assert!(
+        loop_action_id.starts_with("local_act_"),
+        "expected standalone local_act_*, got {loop_action_id}"
+    );
+    post_bridge(
+        &http,
+        worker.addr,
+        &format!("/workflows/{loop_wf}/signal/decision"),
+        &json!({
+            "orgId": ORG,
+            "actionId": loop_action_id,
+            "decision": "approved",
+            "warrant": null,
+            "reason": "operator approved agent_loop capture"
+        }),
+    )
+    .await?;
+    let loop_handle = worker.client.get_workflow_handle::<FlowRun>(loop_wf);
+    let loop_result = timeout(DEADLINE, loop_handle.get_result(Default::default())).await??;
+    assert_eq!(loop_result["status"], "succeeded", "{loop_result}");
+    assert_eq!(loop_result["output"]["status"], json!("completed"));
+    assert_eq!(loop_result["output"]["output"]["captured"], json!(true));
+
+    {
+        let requests = seen_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let req = &requests[1];
+        assert_eq!(req.mode.as_deref(), Some(AGENT_LOOP_MODE));
+        assert_eq!(req.idempotency_key.as_deref(), Some("capture:5678905099"));
+        let resolved = req
+            .resolved_warrants
+            .as_ref()
+            .and_then(|w| w.get("shopify_capture_payment"))
+            .expect("resolved warrant for shopify_capture_payment");
+        assert_eq!(resolved.action_id, loop_action_id);
+        assert_eq!(resolved.org_id, ORG);
+        assert_eq!(resolved.tool, "shopify_capture_payment");
+        assert!(resolved.warrant_token.starts_with("war_v1."));
+        assert!(
+            resolved.claims.is_none(),
+            "claims must be stripped before dispatch"
+        );
+        let now_iso = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let verified = verify_warrant_token(
+            &resolved.warrant_token,
+            &derive_standalone_approval_secret(INTERNAL),
+            &now_iso,
+            Some(ORG),
+            Some("archway-flows-standalone"),
+            None,
+        )
+        .expect("agent_loop standalone warrant must verify with shared HMAC secret");
+        assert_eq!(verified.action_id, loop_action_id);
+        let expected_canonical = flows_kernel::canonical::canonicalize_json(&json!({
+            "order_id": "gid://shopify/Order/5678905099",
+            "amount": "920.00",
+            "currency": "USD"
+        }))
+        .unwrap();
+        let expected_args_sha256 = format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                expected_canonical.as_bytes()
+            ))
+        );
+        assert_eq!(resolved.args_sha256, expected_args_sha256);
+    }
+
+    let loop_replay = replayer
+        .replay_workflows([loop_handle.fetch_history(Default::default())])
+        .await?
+        .pop()
+        .expect("single replay result");
+    assert_eq!(loop_replay.replay_failure, None);
+    assert!(!format!("{:?}", loop_replay.history.events()).contains("war_v1."));
 
     worker.shutdown().await?;
     cp_handle.abort();

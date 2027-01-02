@@ -46,6 +46,12 @@ pub fn dispatch_validate_flow_with_schemas(input: &Value) -> Value {
                     "allowLegacyPatterns is reserved for workflow replay and unavailable here.",
                 );
             }
+            if options.allow_legacy_approvals {
+                return error(
+                    "INVALID_INPUT",
+                    "allowLegacyApprovals is reserved for workflow replay and unavailable here.",
+                );
+            }
             options
         }
     };

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -314,6 +315,9 @@ function buildAgentWorkerHttpRequest(flow, node, evaluatedInput, internalSecret,
         },
         internalSecret,
       );
+      const evaluatedGovernedArgs = isPlainObject(approval?.governedArgs)
+        ? evaluateTemplateValue(approval.governedArgs, SAMPLE_TRIGGER_CONTEXT)
+        : { order_id: String(evaluatedInput.orderId ?? 'gid://shopify/Order/5678905099') };
       resolvedWarrants[tool] = {
         actionId,
         warrantToken,
@@ -321,7 +325,7 @@ function buildAgentWorkerHttpRequest(flow, node, evaluatedInput, internalSecret,
         tool,
         expiresAt,
         schemaHash: binding.schemaHash,
-        argsSha256: `sha256:${sha256Hex(canonicalizeJson({ order_id: String(evaluatedInput.orderId ?? 'gid://shopify/Order/5678905099') }))}`,
+        argsSha256: `sha256:${sha256Hex(canonicalizeJson(evaluatedGovernedArgs))}`,
       };
     }
   }
@@ -492,6 +496,69 @@ function validateAgentWorkerRuntimeContract(flow, blockLine, httpContractTargets
     if (!isPlainObject(node)) continue;
     if (node.type === 'approval' && typeof node.governedTool === 'string' && typeof node.governedSchemaHash === 'string') {
       verifyBuiltinPin(node.governedTool, node.governedSchemaHash, `approval node "${node.id}"`);
+      if (node.target === undefined) {
+        errors.push(`[approval-runtime] ${DOC_REL_PATH}:${blockLine}: approval node "${node.id}" must declare a non-empty target.`);
+      } else {
+        const evaluatedTarget = evaluateTemplateValue(node.target, SAMPLE_TRIGGER_CONTEXT);
+        if (typeof evaluatedTarget !== 'string' || evaluatedTarget.trim().length === 0) {
+          errors.push(`[approval-runtime] ${DOC_REL_PATH}:${blockLine}: approval node "${node.id}" target evaluated to empty/non-string value.`);
+        }
+      }
+      if (!isPlainObject(node.governedArgs) || Object.keys(node.governedArgs).length === 0) {
+        errors.push(`[approval-runtime] ${DOC_REL_PATH}:${blockLine}: approval node "${node.id}" must declare a non-empty governedArgs object.`);
+      } else {
+        const evaluatedArgs = evaluateTemplateValue(node.governedArgs, SAMPLE_TRIGGER_CONTEXT);
+        const toolSpec = BUILTIN_TOOLS_BY_NAME.get(node.governedTool);
+        if (toolSpec) {
+          const toolHash = computeToolDigest({
+            name: toolSpec.name,
+            inputSchema: toolSpec.inputSchema,
+            outputSchema: toolSpec.outputSchema,
+            annotations: toolSpec.annotations,
+          });
+          const probe = validateFlowDefinition(
+            {
+              schema: 'archway.flows.definition.v1',
+              slug: 'docs-governed-args-probe',
+              title: 'Docs governedArgs probe',
+              tenant: { connectProfileSlug: 'store-primary' },
+              trigger: { id: 'start', type: 'manual' },
+              nodes: [
+                {
+                  id: 'probe_tool',
+                  type: 'connect_tool',
+                  tool: toolSpec.name,
+                  schemaHash: toolHash,
+                  sideEffects: 'non_idempotent',
+                  idempotencyKey: { $expr: 'trigger.id' },
+                  args: evaluatedArgs,
+                },
+              ],
+              edges: [{ from: 'start', port: 'out', to: 'probe_tool' }],
+            },
+            {
+              strict: true,
+              toolSchemas: new Map([
+                [
+                  toolSpec.name,
+                  {
+                    name: toolSpec.name,
+                    schemaHash: toolHash,
+                    inputSchema: toolSpec.inputSchema,
+                    outputSchema: toolSpec.outputSchema,
+                    annotations: toolSpec.annotations,
+                  },
+                ],
+              ]),
+            },
+          );
+          if (!probe.ok) {
+            errors.push(
+              `[approval-runtime] ${DOC_REL_PATH}:${blockLine}: approval node "${node.id}" evaluated governedArgs ${JSON.stringify(evaluatedArgs)} do not match ${node.governedTool} inputSchema: ${probe.findings.map((f) => f.message).join('; ')}`,
+            );
+          }
+        }
+      }
     } else if (node.type === 'agent') {
       const instr = node.instructions;
       const validInstr =
@@ -710,14 +777,96 @@ async function main() {
     await verifyAgentWorkerHttpContract(httpContractTargets);
   }
 
-  // 2. Verify accurate agent-worker HTTP execution wiring documentation
+  // 2. Verify accurate agent-worker HTTP execution wiring & Compose profile documentation
   for (const needle of [
     'ARCHWAY_FLOWS_AGENT_WORKER_URL=http://127.0.0.1:4106',
-    'docker compose --profile agents up -d',
+    'ARCHWAY_AGENT_LLM_BASE_URL=',
     'ARCHWAY_FLOWS_STANDALONE_APPROVALS=1',
   ]) {
     if (!markdown.includes(needle)) {
       errors.push(`[agent-wiring-doc] ${DOC_REL_PATH}: missing required agent-worker wiring reference "${needle}".`);
+    }
+  }
+  if (/docker\s+compose\s+--profile\s+agents\b/.test(markdown)) {
+    errors.push(
+      `[agent-wiring-doc] ${DOC_REL_PATH}: found bare "docker compose --profile agents" without an explicit -f <compose-file>; default docker-compose.yml only defines postgres and temporal.`,
+    );
+  }
+  const composeFiles = new Set();
+  for (const match of markdown.matchAll(/docker\s+compose\s+-f\s+([A-Za-z0-9_.-]+)\s+--profile\s+agents\b/g)) {
+    composeFiles.add(match[1]);
+  }
+  for (const requiredFile of ['compose.quickstart.yml', 'docker-compose.prebuilt.yml']) {
+    if (!composeFiles.has(requiredFile)) {
+      errors.push(
+        `[agent-wiring-doc] ${DOC_REL_PATH}: missing documented Compose command using "docker compose -f ${requiredFile} --profile agents ...".`,
+      );
+    }
+  }
+  const extractServiceBlock = (yamlText, serviceName) => {
+    const lines = yamlText.split(/\r?\n/);
+    const startIdx = lines.findIndex((line) => line === `  ${serviceName}:`);
+    if (startIdx === -1) return '';
+    const block = [];
+    for (let i = startIdx + 1; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^[a-zA-Z0-9_-]+:/.test(line) || /^  [a-zA-Z0-9_-]+:/.test(line)) break;
+      block.push(line);
+    }
+    return block.join('\n');
+  };
+  const dockerCheck = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' });
+  const hasDockerCompose = dockerCheck.status === 0;
+  const dummyComposeEnv = {
+    ...process.env,
+    ARCHWAY_FLOWS_TOKEN: 'docs-check-token',
+    ARCHWAY_FLOWS_INTERNAL_SECRET: 'docs-check-internal-secret',
+    ARCHWAY_FLOWS_BRIDGE_SECRET: 'docs-check-bridge-secret',
+    COMMERCE_MCP_TOKEN: 'docs-check-commerce-token',
+    POSTGRES_PASSWORD: 'docs-check-pg-password',
+    ARCHWAY_FLOWS_AGENT_WORKER_URL: 'http://127.0.0.1:4106',
+    ARCHWAY_AGENT_LLM_BASE_URL: 'https://api.openai.com/v1',
+  };
+  for (const fileName of composeFiles) {
+    const composePath = path.join(ROOT, fileName);
+    if (!existsSync(composePath)) {
+      errors.push(`[agent-wiring-doc] ${DOC_REL_PATH}: referenced Compose file "${fileName}" does not exist.`);
+      continue;
+    }
+    const yamlText = readFileSync(composePath, 'utf8');
+    const flowsWorkerBlock = extractServiceBlock(yamlText, 'flows-worker');
+    const agentWorkerBlock = extractServiceBlock(yamlText, 'agent-worker');
+    if (!flowsWorkerBlock) {
+      errors.push(`[agent-wiring-doc] ${fileName}: missing "flows-worker" service required by documented agents profile.`);
+    } else if (!flowsWorkerBlock.includes('ARCHWAY_FLOWS_AGENT_WORKER_URL')) {
+      errors.push(`[agent-wiring-doc] ${fileName}: "flows-worker" service does not forward ARCHWAY_FLOWS_AGENT_WORKER_URL.`);
+    }
+    if (!agentWorkerBlock) {
+      errors.push(`[agent-wiring-doc] ${fileName}: missing "agent-worker" service required by documented agents profile.`);
+    } else {
+      if (!/profiles:\s*(?:\[\s*["']?agents["']?\s*\]|\r?\n\s*-\s*["']?agents["']?)/.test(agentWorkerBlock)) {
+        errors.push(`[agent-wiring-doc] ${fileName}: "agent-worker" service is not attached to the "agents" profile.`);
+      }
+      if (!agentWorkerBlock.includes('ARCHWAY_AGENT_LLM_BASE_URL')) {
+        errors.push(`[agent-wiring-doc] ${fileName}: "agent-worker" service does not declare ARCHWAY_AGENT_LLM_BASE_URL.`);
+      }
+    }
+    if (hasDockerCompose) {
+      const rendered = spawnSync(
+        'docker',
+        ['compose', '-f', composePath, '--profile', 'agents', 'config', '--services'],
+        { cwd: ROOT, env: dummyComposeEnv, encoding: 'utf8' },
+      );
+      if (rendered.status !== 0) {
+        errors.push(`[agent-wiring-doc] docker compose -f ${fileName} --profile agents config --services failed: ${(rendered.stderr || rendered.stdout || '').trim()}`);
+      } else {
+        const services = new Set(rendered.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+        for (const requiredService of ['flows-worker', 'agent-worker']) {
+          if (!services.has(requiredService)) {
+            errors.push(`[agent-wiring-doc] docker compose -f ${fileName} --profile agents config --services did not render "${requiredService}".`);
+          }
+        }
+      }
     }
   }
 

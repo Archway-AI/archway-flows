@@ -5,7 +5,8 @@ mod wave4;
 use crate::{canonical, expr, filter, ir::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -16,6 +17,7 @@ pub struct ValidateOptions {
     pub allow_legacy_http: bool,
     pub allow_legacy_wave4: bool,
     pub allow_legacy_patterns: bool,
+    pub allow_legacy_approvals: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -278,6 +280,7 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
     let mut count = 0;
     while let Some((group, path, edges)) = pending.pop() {
         let approvals = approval_nodes(group);
+        let warranted_approvals = warranted_approval_ids(group);
         let scopes = item_loop_scopes(group, edges);
         count += group.len();
         if count > 200 {
@@ -346,6 +349,9 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                     check_condition(&node["condition"], &format!("{base}.condition"), id, report)
                 }
                 Some("code") => check_code(node, &base, id, options, report),
+                Some("approval") => {
+                    check_approval(node, &base, id, &warranted_approvals, options, report)
+                }
                 Some("agent_loop") => check_agent_loop(
                     node,
                     &base,
@@ -650,7 +656,14 @@ fn approvals_in_scope<'a>(
         .collect()
 }
 
-fn warrant_ref_approval<'a>(reference: &Value, approvals: &ApprovalNodes<'a>) -> Option<&'a Value> {
+fn valid_approval_target(value: &Value) -> bool {
+    match value {
+        Value::String(s) => !s.trim().is_empty(),
+        _ => is_expression(value),
+    }
+}
+
+fn approval_warrant_ref_id(reference: &Value) -> Option<&str> {
     if !is_expression(reference) {
         return None;
     }
@@ -658,7 +671,127 @@ fn warrant_ref_approval<'a>(reference: &Value, approvals: &ApprovalNodes<'a>) ->
         .as_str()
         .and_then(|source| source.strip_prefix("steps."))
         .and_then(|rest| rest.strip_suffix(".output.warrant"))
-        .and_then(|step| approvals.get(step).copied())
+}
+
+fn approval_bound_string<'a>(approval: &'a Value, name: &str, aliases: &[&str]) -> Option<&'a str> {
+    if let Some(s) = approval.get(name).and_then(Value::as_str) {
+        return Some(s);
+    }
+    let input = approval.get("input").and_then(Value::as_object)?;
+    if let Some(s) = input.get(name).and_then(Value::as_str) {
+        return Some(s);
+    }
+    for alias in aliases {
+        if let Some(s) = input.get(*alias).and_then(Value::as_str) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn approval_has_governed_args(approval: &Value) -> bool {
+    let candidate = approval.get("governedArgs").or_else(|| {
+        let input = approval.get("input").and_then(Value::as_object)?;
+        input
+            .get("governedArgs")
+            .or_else(|| input.get("_governed_args"))
+    });
+    candidate.and_then(Value::as_object).is_some_and(|map| {
+        !map.is_empty() && !map.contains_key("$expr") && !map.contains_key("$secretRef")
+    })
+}
+
+fn warranted_approval_ids(nodes: &[Value]) -> BTreeSet<&str> {
+    let mut ids = BTreeSet::new();
+    for node in nodes {
+        match node["type"].as_str() {
+            Some("agent")
+                if node.get("allowGovernedWrites").and_then(Value::as_bool) == Some(true) =>
+            {
+                if let Some(id) = node.get("warrantRef").and_then(approval_warrant_ref_id) {
+                    ids.insert(id);
+                }
+            }
+            Some("agent_loop")
+                if node.get("mutationPolicy").and_then(Value::as_str)
+                    == Some("warrant_required") =>
+            {
+                if let Some(warrants) = node.get("warrants").and_then(Value::as_object) {
+                    for warrant in warrants.values() {
+                        if let Some(id) =
+                            warrant.get("warrantRef").and_then(approval_warrant_ref_id)
+                        {
+                            ids.insert(id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn check_approval(
+    node: &Value,
+    base: &str,
+    id: Option<&str>,
+    warranted_approvals: &BTreeSet<&str>,
+    options: ValidateOptions,
+    report: &mut ValidationReport,
+) {
+    if options.allow_legacy_approvals {
+        return;
+    }
+    let is_warranted_agent_gate = id.is_some_and(|step| warranted_approvals.contains(step));
+    let has_ledger_action_key = node.get("ledgerAction").is_some();
+    let has_governed_tool_key = !options.allow_legacy_http && node.get("governedTool").is_some();
+
+    match node.get("ledgerAction") {
+        Some(Value::String(action)) if !action.trim().is_empty() => {}
+        Some(_) => {
+            report.error(
+                "INVALID_APPROVAL",
+                &format!("{base}.ledgerAction"),
+                id,
+                "Approval ledgerAction must be a non-empty string.",
+            );
+        }
+        None if is_warranted_agent_gate => {
+            report.error(
+                "INVALID_APPROVAL",
+                &format!("{base}.ledgerAction"),
+                id,
+                "Approval node governing an agent requires a non-empty ledgerAction.",
+            );
+        }
+        None => {}
+    }
+
+    match node.get("target") {
+        Some(target) if valid_approval_target(target) => {}
+        Some(_) => {
+            report.error(
+                "INVALID_APPROVAL",
+                &format!("{base}.target"),
+                id,
+                "Approval target must be a non-empty string or valid $expr.",
+            );
+        }
+        None if has_ledger_action_key || has_governed_tool_key || is_warranted_agent_gate => {
+            report.error(
+                "INVALID_APPROVAL",
+                &format!("{base}.target"),
+                id,
+                "Approval node requires a non-empty string or $expr target.",
+            );
+        }
+        None => {}
+    }
+}
+
+fn warrant_ref_approval<'a>(reference: &Value, approvals: &ApprovalNodes<'a>) -> Option<&'a Value> {
+    approval_warrant_ref_id(reference).and_then(|step| approvals.get(step).copied())
 }
 
 fn agent_loop_warrants(value: &Value, tools: &BTreeSet<&str>, approvals: &ApprovalNodes) -> bool {
@@ -680,24 +813,48 @@ fn agent_loop_warrants(value: &Value, tools: &BTreeSet<&str>, approvals: &Approv
     })
 }
 
-fn warrant_binding_conflict(value: &Value, approvals: &ApprovalNodes) -> bool {
+fn warrant_binding_conflict(
+    value: &Value,
+    approvals: &ApprovalNodes,
+    allow_legacy_approvals: bool,
+) -> bool {
     value.as_object().is_some_and(|warrants| {
         warrants.iter().any(|(tool, warrant)| {
             warrant
                 .get("warrantRef")
                 .and_then(|reference| warrant_ref_approval(reference, approvals))
                 .is_some_and(|approval| {
-                    approval
-                        .get("governedTool")
-                        .and_then(Value::as_str)
-                        .is_some_and(|governed| governed != tool)
-                        || approval
-                            .get("governedSchemaHash")
-                            .and_then(Value::as_str)
-                            .is_some_and(|governed| {
+                    let governed_tool = approval_bound_string(
+                        approval,
+                        "governedTool",
+                        &["tool", "_governed_tool"],
+                    );
+                    let governed_hash = approval_bound_string(
+                        approval,
+                        "governedSchemaHash",
+                        &["schemaHash", "_governed_schema_hash"],
+                    );
+                    if allow_legacy_approvals {
+                        governed_tool.is_some_and(|governed| governed != tool)
+                            || governed_hash.is_some_and(|governed| {
                                 warrant.get("schemaHash").and_then(Value::as_str) != Some(governed)
                             })
+                    } else {
+                        governed_tool != Some(tool.as_str())
+                            || governed_hash != warrant.get("schemaHash").and_then(Value::as_str)
+                    }
                 })
+        })
+    })
+}
+
+fn warrant_missing_governed_args(value: &Value, approvals: &ApprovalNodes) -> bool {
+    value.as_object().is_some_and(|warrants| {
+        warrants.values().any(|warrant| {
+            warrant
+                .get("warrantRef")
+                .and_then(|reference| warrant_ref_approval(reference, approvals))
+                .is_some_and(|approval| !approval_has_governed_args(approval))
         })
     })
 }
@@ -821,13 +978,21 @@ fn check_agent_loop(
                     "warrants",
                     "Expected an approval warrantRef such as steps.<approvalId>.output.warrant and a pinned sha256 schemaHash for each warranted allowed tool.",
                 );
-            } else if node
-                .get("warrants")
-                .is_some_and(|w| warrant_binding_conflict(w, approvals))
-            {
+            } else if node.get("warrants").is_some_and(|w| {
+                warrant_binding_conflict(w, approvals, options.allow_legacy_approvals)
+            }) {
                 reject(
                     "warrants",
                     "Warranted tool and schemaHash must match the approval governedTool and governedSchemaHash it references.",
+                );
+            } else if !options.allow_legacy_approvals
+                && node
+                    .get("warrants")
+                    .is_some_and(|w| warrant_missing_governed_args(w, approvals))
+            {
+                reject(
+                    "warrants",
+                    "An approval gating a warrant_required agent_loop must declare a non-empty governedArgs object.",
                 );
             }
             if side_effects != Some("non_idempotent") {
@@ -1336,7 +1501,7 @@ fn check_schema_pattern(
     allow_legacy_patterns: bool,
 ) -> Result<(), SchemaPatternReason> {
     check_schema_pattern_structure(pattern, allow_legacy_patterns)?;
-    if compile_schema_pattern(pattern).is_none() {
+    if !with_compiled_schema_pattern(pattern, |re| re.is_some()) {
         return Err(SchemaPatternReason::Invalid);
     }
     Ok(())
@@ -1344,10 +1509,261 @@ fn check_schema_pattern(
 
 const MAX_STATIC_PATTERN_STRING_CHARS: i64 = 4096;
 const SCHEMA_REGEX_SIZE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+const SCHEMA_REGEX_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Exact 25-code-point ECMAScript WhiteSpace | LineTerminator set (excludes U+0085 NEL).
+const JS_WHITESPACE_CLASS: &str = r"[\t\n\x0B\x0C\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
+const JS_NON_WHITESPACE_CLASS: &str = r"[^\t\n\x0B\x0C\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
+
+thread_local! {
+    static SCHEMA_REGEX_CACHE: RefCell<HashMap<String, Option<regex::Regex>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn is_ecma_general_category(name: &str) -> bool {
+    matches!(
+        name,
+        "L" | "Letter"
+            | "LC"
+            | "Cased_Letter"
+            | "Lu"
+            | "Uppercase_Letter"
+            | "Ll"
+            | "Lowercase_Letter"
+            | "Lt"
+            | "Titlecase_Letter"
+            | "Lm"
+            | "Modifier_Letter"
+            | "Lo"
+            | "Other_Letter"
+            | "M"
+            | "Mark"
+            | "Mn"
+            | "Nonspacing_Mark"
+            | "Mc"
+            | "Spacing_Mark"
+            | "Me"
+            | "Enclosing_Mark"
+            | "N"
+            | "Number"
+            | "Nd"
+            | "Decimal_Number"
+            | "Nl"
+            | "Letter_Number"
+            | "No"
+            | "Other_Number"
+            | "P"
+            | "Punctuation"
+            | "Pc"
+            | "Connector_Punctuation"
+            | "Pd"
+            | "Dash_Punctuation"
+            | "Ps"
+            | "Open_Punctuation"
+            | "Pe"
+            | "Close_Punctuation"
+            | "Pi"
+            | "Initial_Punctuation"
+            | "Pf"
+            | "Final_Punctuation"
+            | "Po"
+            | "Other_Punctuation"
+            | "S"
+            | "Symbol"
+            | "Sm"
+            | "Math_Symbol"
+            | "Sc"
+            | "Currency_Symbol"
+            | "Sk"
+            | "Modifier_Symbol"
+            | "So"
+            | "Other_Symbol"
+            | "Z"
+            | "Separator"
+            | "Zs"
+            | "Space_Separator"
+            | "Zl"
+            | "Line_Separator"
+            | "Zp"
+            | "Paragraph_Separator"
+            | "C"
+            | "Other"
+            | "Cc"
+            | "Control"
+            | "Cf"
+            | "Format"
+            | "Co"
+            | "Private_Use"
+            | "Cn"
+            | "Unassigned"
+    )
+}
+
+fn is_ecma_binary_property(name: &str) -> bool {
+    matches!(
+        name,
+        "ASCII"
+            | "ASCII_Hex_Digit"
+            | "AHex"
+            | "Alphabetic"
+            | "Alpha"
+            | "Any"
+            | "Assigned"
+            | "Bidi_Control"
+            | "Bidi_C"
+            | "Bidi_Mirrored"
+            | "Bidi_M"
+            | "Case_Ignorable"
+            | "CI"
+            | "Cased"
+            | "Changes_When_Casefolded"
+            | "CWCF"
+            | "Changes_When_Casemapped"
+            | "CWCM"
+            | "Changes_When_Lowercased"
+            | "CWL"
+            | "Changes_When_Titlecased"
+            | "CWT"
+            | "Changes_When_Uppercased"
+            | "CWU"
+            | "Dash"
+            | "Default_Ignorable_Code_Point"
+            | "DI"
+            | "Deprecated"
+            | "Dep"
+            | "Diacritic"
+            | "Dia"
+            | "Emoji"
+            | "Emoji_Component"
+            | "EComp"
+            | "Emoji_Modifier"
+            | "EMod"
+            | "Emoji_Modifier_Base"
+            | "EBase"
+            | "Emoji_Presentation"
+            | "EPres"
+            | "Extended_Pictographic"
+            | "ExtPict"
+            | "Extender"
+            | "Ext"
+            | "Grapheme_Base"
+            | "Gr_Base"
+            | "Grapheme_Extend"
+            | "Gr_Ext"
+            | "Hex_Digit"
+            | "Hex"
+            | "IDS_Binary_Operator"
+            | "IDSB"
+            | "IDS_Trinary_Operator"
+            | "IDST"
+            | "ID_Continue"
+            | "IDC"
+            | "ID_Start"
+            | "IDS"
+            | "Ideographic"
+            | "Ideo"
+            | "Join_Control"
+            | "Join_C"
+            | "Logical_Order_Exception"
+            | "LOE"
+            | "Lowercase"
+            | "Lower"
+            | "Math"
+            | "Noncharacter_Code_Point"
+            | "NChar"
+            | "Pattern_Syntax"
+            | "Pat_Syn"
+            | "Pattern_White_Space"
+            | "Pat_WS"
+            | "Quotation_Mark"
+            | "QMark"
+            | "Radical"
+            | "Regional_Indicator"
+            | "RI"
+            | "Sentence_Terminal"
+            | "STerm"
+            | "Soft_Dotted"
+            | "SD"
+            | "Terminal_Punctuation"
+            | "Term"
+            | "Unified_Ideograph"
+            | "UIdeo"
+            | "Uppercase"
+            | "Upper"
+            | "Variation_Selector"
+            | "VS"
+            | "White_Space"
+            | "WSpace"
+            | "space"
+            | "XID_Continue"
+            | "XIDC"
+            | "XID_Start"
+            | "XIDS"
+    )
+}
+
+fn push_ecma_unicode_property(
+    kind: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) -> Result<(), ()> {
+    if chars.next() != Some('{') {
+        return Err(());
+    }
+    let mut spec = String::new();
+    let mut closed = false;
+    for ch in chars.by_ref() {
+        if ch == '}' {
+            closed = true;
+            break;
+        }
+        if !ch.is_ascii_alphanumeric() && ch != '_' && ch != '=' {
+            return Err(());
+        }
+        spec.push(ch);
+    }
+    if !closed || spec.is_empty() {
+        return Err(());
+    }
+    if let Some((prop, value)) = spec.split_once('=') {
+        if value.is_empty() || value.contains('=') {
+            return Err(());
+        }
+        match prop {
+            "General_Category" | "gc" => {
+                if !is_ecma_general_category(value) {
+                    return Err(());
+                }
+            }
+            "Script" | "sc" | "Script_Extensions" | "scx" => {
+                // ECMAScript script values are Title_Case / 4-letter ISO 15924 (always start uppercase).
+                let mut parts = value.split('_');
+                let valid_casing = parts.all(|part| {
+                    let mut c = part.chars();
+                    c.next().is_some_and(|first| first.is_ascii_uppercase())
+                        && c.all(|rest| rest.is_ascii_lowercase())
+                });
+                if !valid_casing {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
+        }
+    } else if !is_ecma_general_category(&spec) && !is_ecma_binary_property(&spec) {
+        return Err(());
+    }
+    out.push('\\');
+    out.push(kind);
+    out.push('{');
+    out.push_str(&spec);
+    out.push('}');
+    Ok(())
+}
 
 /// Normalizes a safe ECMAScript `'u'`-flag schema regex to equivalent Rust `regex` syntax:
 /// - `\d`/`\D`/`\w`/`\W` stay ASCII (`[0-9]`, `[A-Za-z0-9_]`), matching JS RegExp `'u'` mode
-/// - `\s`/`\S` include U+FEFF (BOM), matching JS WhiteSpace
+/// - `\s`/`\S` expand to the exact 25-code-point ECMAScript WhiteSpace | LineTerminator class (excluding U+0085)
+/// - `\p{...}`/`\P{...}` enforce exact ECMAScript `'u'` property syntax & case-sensitive names
 /// - `.` excludes `\r`, `\u2028`, and `\u2029` in addition to `\n`
 /// - `\0` (when not followed by a digit) translates to `\x00`
 /// - `\b`/`\B` use ASCII word boundaries
@@ -1373,8 +1789,9 @@ fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> {
                     'D' => out.push_str("[^0-9]"),
                     'w' => out.push_str("[A-Za-z0-9_]"),
                     'W' => out.push_str("[^A-Za-z0-9_]"),
-                    's' => out.push_str(r"[\s\u{FEFF}]"),
-                    'S' => out.push_str(r"[^\s\u{FEFF}]"),
+                    's' => out.push_str(JS_WHITESPACE_CLASS),
+                    'S' => out.push_str(JS_NON_WHITESPACE_CLASS),
+                    'p' | 'P' => push_ecma_unicode_property(next, &mut chars, &mut out)?,
                     '0' => {
                         if chars.peek().is_some_and(char::is_ascii_digit) {
                             return Err(());
@@ -1434,8 +1851,9 @@ fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> {
                     'D' => out.push_str("[^0-9]"),
                     'w' => out.push_str("[A-Za-z0-9_]"),
                     'W' => out.push_str("[^A-Za-z0-9_]"),
-                    's' => out.push_str(r"[\s\u{FEFF}]"),
-                    'S' => out.push_str(r"[^\s\u{FEFF}]"),
+                    's' => out.push_str(JS_WHITESPACE_CLASS),
+                    'S' => out.push_str(JS_NON_WHITESPACE_CLASS),
+                    'p' | 'P' => push_ecma_unicode_property(next, &mut chars, &mut out)?,
                     '0' => {
                         if chars.peek().is_some_and(char::is_ascii_digit) {
                             return Err(());
@@ -1477,13 +1895,28 @@ fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> {
     Ok(out)
 }
 
-fn compile_schema_pattern(pattern: &str) -> Option<regex::Regex> {
+fn compile_schema_pattern_uncached(pattern: &str) -> Option<regex::Regex> {
     let normalized = normalize_js_unicode_pattern(pattern).ok()?;
     regex::RegexBuilder::new(&normalized)
         .size_limit(SCHEMA_REGEX_SIZE_LIMIT_BYTES)
         .dfa_size_limit(SCHEMA_REGEX_SIZE_LIMIT_BYTES)
         .build()
         .ok()
+}
+
+fn with_compiled_schema_pattern<R>(pattern: &str, f: impl FnOnce(Option<&regex::Regex>) -> R) -> R {
+    SCHEMA_REGEX_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(entry) = map.get(pattern) {
+            return f(entry.as_ref());
+        }
+        let compiled = compile_schema_pattern_uncached(pattern);
+        if map.len() >= SCHEMA_REGEX_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        let entry = map.entry(pattern.to_owned()).or_insert(compiled);
+        f(entry.as_ref())
+    })
 }
 
 fn matches_static_string_constraints(
@@ -1518,10 +1951,7 @@ fn matches_static_string_constraints(
             if check_schema_pattern_structure(pat, true).is_err() {
                 return false;
             }
-            let Some(re) = compile_schema_pattern(pat) else {
-                return false;
-            };
-            if !re.is_match(value) {
+            if !with_compiled_schema_pattern(pat, |re| re.is_some_and(|r| r.is_match(value))) {
                 return false;
             }
         }
@@ -5608,5 +6038,84 @@ mod tests {
 
         assert!(check_schema_pattern("(?i)abc", true).is_err());
         assert!(check_schema_pattern("[unclosed", true).is_err());
+
+        // V25-P2-05: exact ECMAScript 'u' whitespace (excludes U+0085 NEL, includes NBSP/BOM/LS/PS)
+        let ws = json!({"type": "string", "pattern": r"^\s+$"});
+        let non_ws = json!({"type": "string", "pattern": r"^\S+$"});
+        let class_ws = json!({"type": "string", "pattern": r"^[\s]+$"});
+        let class_non_ws = json!({"type": "string", "pattern": r"^[^\s]+$"});
+        assert!(!matches_schema(&json!("\u{0085}"), &ws, 0));
+        assert!(matches_schema(&json!("\u{0085}"), &non_ws, 0));
+        assert!(!matches_schema(&json!("\u{0085}"), &class_ws, 0));
+        assert!(matches_schema(&json!("\u{0085}"), &class_non_ws, 0));
+        assert!(!matches_schema(&json!("\u{200B}"), &ws, 0));
+        assert!(matches_schema(&json!("\u{200B}"), &non_ws, 0));
+        for ch in [
+            " ", "\t", "\n", "\r", "\u{000B}", "\u{000C}", "\u{00A0}", "\u{1680}", "\u{2000}",
+            "\u{200A}", "\u{2028}", "\u{2029}", "\u{202F}", "\u{205F}", "\u{3000}", "\u{FEFF}",
+        ] {
+            assert!(
+                matches_schema(&json!(ch), &ws, 0),
+                "expected \\s to match {ch:?}"
+            );
+            assert!(
+                !matches_schema(&json!(ch), &non_ws, 0),
+                "expected \\S to reject {ch:?}"
+            );
+            assert!(
+                matches_schema(&json!(ch), &class_ws, 0),
+                "expected [\\s] to match {ch:?}"
+            );
+            assert!(
+                !matches_schema(&json!(ch), &class_non_ws, 0),
+                "expected [^\\s] to reject {ch:?}"
+            );
+        }
+
+        // V25-P2-05: Unicode general-category & script property escapes match ECMAScript 'u'
+        let letter_short = json!({"type": "string", "pattern": r"^\p{L}+$"});
+        let letter_long = json!({"type": "string", "pattern": r"^\p{Letter}+$"});
+        let number_short = json!({"type": "string", "pattern": r"^\p{N}+$"});
+        let script_latin = json!({"type": "string", "pattern": r"^\p{Script=Latin}+$"});
+        assert!(matches_schema(&json!("Café"), &letter_short, 0));
+        assert!(matches_schema(&json!("Hello"), &letter_long, 0));
+        assert!(!matches_schema(&json!("Hello1"), &letter_short, 0));
+        assert!(matches_schema(&json!("123١٢٣"), &number_short, 0));
+        assert!(matches_schema(&json!("Café"), &script_latin, 0));
+        assert!(!matches_schema(&json!("日本語"), &script_latin, 0));
+
+        // Rust-only property forms fail closed like JS RegExp(pat, 'u')
+        for invalid_prop in [
+            r"^\pL+$",
+            r"^\p{^L}+$",
+            r"^\p{letter}+$",
+            r"^\p{Latin}+$",
+            r"^\p{Script=latin}+$",
+        ] {
+            assert!(
+                check_schema_pattern(invalid_prop, true).is_err(),
+                "expected reject for {invalid_prop}"
+            );
+        }
+
+        // Bounded compiled-Regex cache stays capped at SCHEMA_REGEX_CACHE_MAX_ENTRIES and remains accurate
+        SCHEMA_REGEX_CACHE.with(|cache| cache.borrow_mut().clear());
+        for idx in 0..(SCHEMA_REGEX_CACHE_MAX_ENTRIES + 40) {
+            let pat = format!("^item_{idx}_[0-9]+$");
+            let schema = json!({"type": "string", "pattern": pat});
+            assert!(matches_schema(&json!(format!("item_{idx}_42")), &schema, 0));
+            assert!(!matches_schema(
+                &json!(format!("item_{idx}_bad")),
+                &schema,
+                0
+            ));
+        }
+        SCHEMA_REGEX_CACHE.with(|cache| {
+            let len = cache.borrow().len();
+            assert!(
+                len > 0 && len <= SCHEMA_REGEX_CACHE_MAX_ENTRIES,
+                "cache len={len}"
+            );
+        });
     }
 }

@@ -310,6 +310,7 @@ impl FlowRunInput {
             allow_legacy_http: !strict_http,
             allow_legacy_wave4,
             allow_legacy_patterns: true,
+            allow_legacy_approvals: true,
         };
         let report = if strict_http {
             validate_flow_with_schemas_and_subflows_opts(

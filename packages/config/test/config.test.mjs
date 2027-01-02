@@ -5772,3 +5772,81 @@ test('canonical parseIngressConfig and tenant org ID helpers enforce strict pari
     );
   }
 });
+
+test('TS validator rejects missing/empty approval target and missing/empty governedArgs on warranted agent_loop approvals (V25-P1-02)', () => {
+  const pin = `sha256:${'a'.repeat(64)}`;
+  const validApproval = {
+    id: 'approve_capture',
+    type: 'approval',
+    ledgerAction: 'shopify.order.capture_payment',
+    target: { $expr: 'str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))' },
+    governedTool: 'shopify_capture_payment',
+    governedSchemaHash: pin,
+    governedArgs: { order_id: { $expr: 'trigger.payload.id' }, amount: '920.00', currency: 'USD' },
+    expiresInSec: 3600,
+  };
+  const makeAgentLoopFlow = approval => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'v25-approval-contract-loop',
+    title: 'V25 Approval Contract Loop',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      approval,
+      {
+        id: 'triage',
+        type: 'agent_loop',
+        instructions: 'Capture approved payment.',
+        allowedTools: ['shopify_get_order', 'shopify_capture_payment'],
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        warrants: {
+          shopify_capture_payment: {
+            warrantRef: { $expr: 'steps.approve_capture.output.warrant' },
+            schemaHash: pin,
+          },
+        },
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        outputSchema: {
+          type: 'object',
+          properties: { captured: { type: 'boolean' } },
+          required: ['captured'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'approve_capture' },
+      { from: 'approve_capture', port: 'approved', to: 'triage' },
+    ],
+  });
+
+  assert.equal(validateFlowDefinition(makeAgentLoopFlow(validApproval), { strict: true }).ok, true);
+
+  const { target: _omitTarget, ...noTarget } = validApproval;
+  const noTargetRes = validateFlowDefinition(makeAgentLoopFlow(noTarget), { strict: true });
+  assert.equal(noTargetRes.ok, false);
+  assert.ok(noTargetRes.findings.some(f => f.rule === 'INVALID_APPROVAL' && f.path.endsWith('.target')));
+
+  for (const badTarget of ['', '   ', null, 123, {}]) {
+    const badRes = validateFlowDefinition(makeAgentLoopFlow({ ...validApproval, target: badTarget }), { strict: true });
+    assert.equal(badRes.ok, false, `expected reject for target=${JSON.stringify(badTarget)}`);
+    assert.ok(badRes.findings.some(f => f.rule === 'INVALID_APPROVAL' && f.path.endsWith('.target')));
+  }
+
+  const { governedArgs: _omitArgs, ...noArgs } = validApproval;
+  const noArgsRes = validateFlowDefinition(makeAgentLoopFlow(noArgs), { strict: true });
+  assert.equal(noArgsRes.ok, false);
+  assert.ok(noArgsRes.findings.some(f => f.rule === 'R08_AGENT_LOOP_BOUNDS' && f.path.endsWith('.warrants')));
+
+  const emptyArgsRes = validateFlowDefinition(makeAgentLoopFlow({ ...validApproval, governedArgs: {} }), { strict: true });
+  assert.equal(emptyArgsRes.ok, false);
+  assert.ok(emptyArgsRes.findings.some(f => f.rule === 'R08_AGENT_LOOP_BOUNDS' && f.path.endsWith('.warrants')));
+
+  // Legacy replay opt-out preserves compatibility for historical pinned definitions
+  assert.equal(validateFlowDefinition(makeAgentLoopFlow(noTarget), { strict: true, allowLegacyApprovals: true }).ok, true);
+  assert.equal(validateFlowDefinition(makeAgentLoopFlow(noArgs), { strict: true, allowLegacyApprovals: true }).ok, true);
+});

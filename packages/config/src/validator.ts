@@ -299,21 +299,79 @@ function agentLoopDynamicKey(value: unknown): boolean {
 
 export type ApprovalNodes = ReadonlyMap<string, Record<string, unknown>>;
 
+export interface AgentLoopValidationOptions extends SchemaPatternOptions {
+  readonly allowLegacyApprovals?: boolean;
+}
+
+function validApprovalTarget(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  const source = kernelExprSource(value);
+  if (source === null) return false;
+  try {
+    parseKernelExpr(source);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function approvalWarrantRefId(value: unknown): string | undefined {
+  return AGENT_LOOP_WARRANT_REF.exec(kernelExprSource(value) ?? '')?.[1];
+}
+
+function approvalBoundString(
+  approval: Record<string, unknown>,
+  name: string,
+  aliases: readonly string[],
+): string | undefined {
+  if (typeof approval[name] === 'string') return approval[name] as string;
+  const input = isPlainRecord(approval.input) ? approval.input : undefined;
+  if (!input) return undefined;
+  if (typeof input[name] === 'string') return input[name] as string;
+  for (const alias of aliases) {
+    if (typeof input[alias] === 'string') return input[alias] as string;
+  }
+  return undefined;
+}
+
+function approvalHasGovernedArgs(approval: Record<string, unknown>): boolean {
+  const input = isPlainRecord(approval.input) ? approval.input : undefined;
+  const candidate = approval.governedArgs ?? input?.governedArgs ?? input?._governed_args;
+  return isPlainRecord(candidate)
+    && Object.keys(candidate).length > 0
+    && !Object.hasOwn(candidate, '$expr')
+    && !Object.hasOwn(candidate, '$secretRef');
+}
+
 function warrantRefApproval(value: unknown, approvals: ApprovalNodes): Record<string, unknown> | undefined {
-  const step = AGENT_LOOP_WARRANT_REF.exec(kernelExprSource(value) ?? '')?.[1];
+  const step = approvalWarrantRefId(value);
   return step === undefined ? undefined : approvals.get(step);
 }
 
-function warrantBindingConflict(tool: string, warrant: Record<string, unknown>, approvals: ApprovalNodes): boolean {
+function warrantBindingConflict(
+  tool: string,
+  warrant: Record<string, unknown>,
+  approvals: ApprovalNodes,
+  allowLegacyApprovals = false,
+): boolean {
   const approval = warrantRefApproval(warrant.warrantRef, approvals);
   if (approval === undefined) return false;
-  const governedTool = approval.governedTool;
-  const governedSchemaHash = approval.governedSchemaHash;
-  return (typeof governedTool === 'string' && governedTool !== tool)
-    || (typeof governedSchemaHash === 'string' && governedSchemaHash !== warrant.schemaHash);
+  const governedTool = approvalBoundString(approval, 'governedTool', ['tool', '_governed_tool']);
+  const governedSchemaHash = approvalBoundString(approval, 'governedSchemaHash', ['schemaHash', '_governed_schema_hash']);
+  if (allowLegacyApprovals) {
+    return (governedTool !== undefined && governedTool !== tool)
+      || (governedSchemaHash !== undefined && governedSchemaHash !== warrant.schemaHash);
+  }
+  return governedTool !== tool || governedSchemaHash !== warrant.schemaHash;
 }
 
-export function agentLoopIssues(node: Record<string, unknown>, approvals: ApprovalNodes = new Map(), options: SchemaPatternOptions = {}): AgentLoopIssue[] {
+function warrantMissingGovernedArgs(warrant: Record<string, unknown>, approvals: ApprovalNodes): boolean {
+  const approval = warrantRefApproval(warrant.warrantRef, approvals);
+  if (approval === undefined) return false;
+  return !approvalHasGovernedArgs(approval);
+}
+
+export function agentLoopIssues(node: Record<string, unknown>, approvals: ApprovalNodes = new Map(), options: AgentLoopValidationOptions = {}): AgentLoopIssue[] {
   const issues: AgentLoopIssue[] = [];
   const reject = (field: string, message: string): void => { issues.push({ field, message }); };
   if (!agentLoopText(node.instructions, AGENT_LOOP_LIMITS.maxInstructionChars)) {
@@ -358,8 +416,10 @@ export function agentLoopIssues(node: Record<string, unknown>, approvals: Approv
       warrantRefApproval(warrant.warrantRef, approvals) !== undefined &&
       typeof warrant.schemaHash === 'string' && AGENT_LOOP_SCHEMA_HASH.test(warrant.schemaHash));
     if (!warrantsValid) reject('warrants', 'Expected an approval warrantRef such as steps.<approvalId>.output.warrant and a pinned sha256 schemaHash for each warranted allowed tool.');
-    else if (warrants.some(([tool, warrant]) => warrantBindingConflict(tool, warrant as Record<string, unknown>, approvals))) {
+    else if (warrants.some(([tool, warrant]) => warrantBindingConflict(tool, warrant as Record<string, unknown>, approvals, options.allowLegacyApprovals === true))) {
       reject('warrants', 'Warranted tool and schemaHash must match the approval governedTool and governedSchemaHash it references.');
+    } else if (options.allowLegacyApprovals !== true && warrants.some(([, warrant]) => warrantMissingGovernedArgs(warrant as Record<string, unknown>, approvals))) {
+      reject('warrants', 'An approval gating a warrant_required agent_loop must declare a non-empty governedArgs object.');
     }
     if (node.sideEffects !== 'non_idempotent') reject('sideEffects', 'A warrant_required agent loop must declare sideEffects non_idempotent.');
     if (!agentLoopDynamicKey(node.idempotencyKey)) reject('idempotencyKey', 'A warrant_required agent loop requires a dynamic $expr idempotencyKey.');
@@ -715,6 +775,7 @@ export interface PureTsValidatorOptions {
   readonly strict?: boolean;
   readonly legacyHttpCompat?: boolean;
   readonly allowLegacyPatterns?: boolean;
+  readonly allowLegacyApprovals?: boolean;
   readonly toolSchemas?: ReadonlyMap<string, ToolSchemaPinDescriptor>;
   readonly toolSchemasByProfile?: ReadonlyMap<string, ReadonlyMap<string, ToolSchemaPinDescriptor>>;
   readonly incompleteDiscoveryProfiles?: ReadonlySet<string>;
@@ -1933,9 +1994,9 @@ export class PureTsFlowValidator implements FlowValidatorPort {
                   childResult = undefined;
                 } else {
                   activeMemo.expansions += 1;
-                  const subflowValidator = this.options.allowLegacyPatterns
+                  const subflowValidator = this.options.allowLegacyPatterns && this.options.allowLegacyApprovals
                     ? this
-                    : new PureTsFlowValidator({ ...this.options, allowLegacyPatterns: true });
+                    : new PureTsFlowValidator({ ...this.options, allowLegacyPatterns: true, allowLegacyApprovals: true });
                   childResult = subflowValidator.validateFlow(snapshot, depth + 1, childCallerLoop, activeMemo);
                   activeMemo.cache.set(memoKey, childResult);
                 }
@@ -2421,6 +2482,37 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           }
         }
       }
+      if (n.type === 'approval' && this.options.allowLegacyApprovals !== true) {
+        const isWarrantedAgentGate = flow.nodes.some(candidate => {
+          if (candidate.type === 'agent' && candidate.allowGovernedWrites === true) {
+            return approvalWarrantRefId(candidate.warrantRef) === n.id;
+          }
+          if (candidate.type === 'agent_loop' && candidate.mutationPolicy === 'warrant_required' && isPlainRecord(candidate.warrants)) {
+            return Object.values(candidate.warrants).some(
+              warrant => isPlainRecord(warrant) && approvalWarrantRefId(warrant.warrantRef) === n.id,
+            );
+          }
+          return false;
+        });
+        const hasLedgerActionKey = Object.hasOwn(n, 'ledgerAction') && n.ledgerAction !== undefined;
+        const hasGovernedToolKey = !legacyCompat && Object.hasOwn(n, 'governedTool') && n.governedTool !== undefined;
+
+        if (hasLedgerActionKey) {
+          if (typeof n.ledgerAction !== 'string' || n.ledgerAction.trim().length === 0) {
+            add('INVALID_APPROVAL', `${path}.ledgerAction`, 'Approval ledgerAction must be a non-empty string.');
+          }
+        } else if (isWarrantedAgentGate) {
+          add('INVALID_APPROVAL', `${path}.ledgerAction`, 'Approval node governing an agent requires a non-empty ledgerAction.');
+        }
+
+        if (Object.hasOwn(n, 'target') && n.target !== undefined) {
+          if (!validApprovalTarget(n.target)) {
+            add('INVALID_APPROVAL', `${path}.target`, 'Approval target must be a non-empty string or valid $expr.');
+          }
+        } else if (hasLedgerActionKey || hasGovernedToolKey || isWarrantedAgentGate) {
+          add('INVALID_APPROVAL', `${path}.target`, 'Approval node requires a non-empty string or $expr target.');
+        }
+      }
       if (n.type === 'agent') {
         if (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema) || Object.keys(n.outputSchema).length === 0) {
           add('R08_AGENT_BOUNDS', path, 'Agent requires tool, step, timeout and output bounds');
@@ -2440,7 +2532,8 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         const inScope = flow.nodes.filter(candidate =>
           candidate.type === 'approval' && setsEqual(possibleLoopBindings.get(candidate.id) ?? new Set<string>(), loopScope));
         const approvals: ApprovalNodes = new Map(inScope.map(candidate => [candidate.id, candidate as Record<string, unknown>]));
-        for (const issue of agentLoopIssues(n, approvals, patternOpts)) add('R08_AGENT_LOOP_BOUNDS', `${path}.${issue.field}`, issue.message);
+        const loopOpts: AgentLoopValidationOptions = { ...patternOpts, allowLegacyApprovals: this.options.allowLegacyApprovals === true };
+        for (const issue of agentLoopIssues(n, approvals, loopOpts)) add('R08_AGENT_LOOP_BOUNDS', `${path}.${issue.field}`, issue.message);
       }
       if (n.type === 'llm') {
         for (const issue of llmNodeIssues(n, flow.tenant.connectProfileSlug, patternOpts)) {

@@ -991,6 +991,60 @@ impl FlowActivities {
             .ok_or_else(|| failure("LEDGER_UNCONFIGURED", true))
     }
 
+    pub(crate) async fn resolve_agent_warrant_token(
+        &self,
+        org_id: &str,
+        action_id: &str,
+        token_digest: &str,
+        claims: Option<&WarrantClaims>,
+    ) -> Result<String, ActivityError> {
+        if let Some(ledger) = &self.ledger {
+            return ledger
+                .resolve_warrant(org_id, action_id, token_digest)
+                .await
+                .map_err(|_| failure("WARRANT_INVALID", true));
+        }
+        let secret = self
+            .standalone_approval_secret
+            .as_deref()
+            .ok_or_else(|| failure("LEDGER_UNCONFIGURED", true))?;
+        if !action_id.starts_with(STANDALONE_ACTION_PREFIX) {
+            return Err(failure("WARRANT_INVALID", true));
+        }
+        let claims = claims.ok_or_else(|| failure("WARRANT_INVALID", true))?;
+        if claims.org_id != org_id {
+            return Err(failure("WARRANT_ORG_MISMATCH", true));
+        }
+        if claims.action_id != action_id || claims.agent_id != STANDALONE_WARRANT_AGENT_ID {
+            return Err(failure("WARRANT_INVALID", true));
+        }
+        let expected_token =
+            sign_warrant(claims, secret).map_err(|_| failure("WARRANT_INVALID", true))?;
+        let expected_digest = warrant_digest(&expected_token);
+        if !bool::from(expected_digest.as_bytes().ct_eq(token_digest.as_bytes())) {
+            return Err(failure("WARRANT_INVALID", true));
+        }
+        let now_rfc3339 = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|_| failure("WARRANT_INVALID", true))?;
+        let verified = verify_warrant_token(
+            &expected_token,
+            secret,
+            &now_rfc3339,
+            Some(org_id),
+            Some(STANDALONE_WARRANT_AGENT_ID),
+            Some(&claims.payload_sha256),
+        )
+        .map_err(|_| failure("WARRANT_INVALID", true))?;
+        if verified.action != claims.action
+            || verified.action_id != action_id
+            || verified.warrant_id != claims.warrant_id
+        {
+            return Err(failure("WARRANT_INVALID", true));
+        }
+        Ok(expected_token)
+    }
+
     async fn acquire_connector(
         &self,
         org: &str,

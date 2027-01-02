@@ -169,7 +169,12 @@ fn approval_checks_incoming_freshness_then_makes_state_stale() {
     let branch =
         json!({"id":"choose","type":"branch","condition":{"op":"eq","path":"trigger.x","value":1}});
     for field in ["target", "subject", "amountCents", "currency", "input"] {
-        let approval = json!({"id":"review","type":"approval",(field):[{"$expr":"trigger.properties.status"}]});
+        let field_val = if field == "target" {
+            json!({"$expr":"trigger.properties.status"})
+        } else {
+            json!([{"$expr":"trigger.properties.status"}])
+        };
+        let approval = json!({"id":"review","type":"approval",(field):field_val});
         expect_stale(&[approval.clone(), branch.clone()], &["choose"]);
         expect_stale(
             &[wait.clone(), approval, branch.clone()],

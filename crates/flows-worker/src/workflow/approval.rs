@@ -500,6 +500,10 @@ impl FlowRun {
                 tool: tool.clone(),
                 expires_at: claims.expires_at.clone(),
                 warrant_token: approved.token.clone(),
+                claims: claims
+                    .action_id
+                    .starts_with(STANDALONE_ACTION_PREFIX)
+                    .then(|| claims.clone()),
             };
             Ok((payload, approved.to_warrant()))
         })
@@ -551,6 +555,10 @@ impl FlowRun {
                             "sha256:{}",
                             hex::encode(Sha256::digest(args.as_bytes()))
                         ),
+                        claims: claims
+                            .action_id
+                            .starts_with(STANDALONE_ACTION_PREFIX)
+                            .then(|| claims.clone()),
                     };
                     Ok((payload, approved.to_warrant()))
                 })?;

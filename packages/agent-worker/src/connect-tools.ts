@@ -65,7 +65,15 @@ export interface ConnectMcpToolExecutorOptions {
 export class ConnectMcpToolExecutor implements AgentToolExecutor {
   readonly tracksPreDispatch = true;
   private readonly url: URL; private readonly cache = new Map<string, { expires: number; tools: ConnectMcpToolDescriptor[] }>();
-  constructor(private readonly options: ConnectMcpToolExecutorOptions) { this.url = safeUrl(options.baseUrl, options.allowInsecureLocalhostForTests, options.allowLoopbackHttp); this.url.pathname = '/api/mcp'; this.url.search = ''; this.url.hash = ''; }
+  constructor(private readonly options: ConnectMcpToolExecutorOptions) {
+    this.url = safeUrl(options.baseUrl, options.allowInsecureLocalhostForTests, options.allowLoopbackHttp);
+    const trimmedPath = this.url.pathname.replace(/\/+$/, '');
+    this.url.pathname = trimmedPath.endsWith('/api/mcp') || trimmedPath.endsWith('/mcp')
+      ? trimmedPath
+      : `${trimmedPath}${trimmedPath.endsWith('/api') ? '/mcp' : '/api/mcp'}`;
+    this.url.search = '';
+    this.url.hash = '';
+  }
   private async rpc(ctx: AgentToolContext, method: string, params: unknown, signal: AbortSignal, idempotencyKey?: string, beforeSend?: () => Promise<void>, onBeforeDispatch?: () => void): Promise<unknown> {
     const combined = this.options.requestTimeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(this.options.requestTimeoutMs)]);
     try {

@@ -103,6 +103,7 @@ async fn sync_impl(
     let validation_opts = flows_kernel::validate::ValidateOptions {
         allow_legacy_http: !use_v2_queue,
         allow_legacy_patterns: true,
+        allow_legacy_approvals: true,
         ..flows_kernel::validate::ValidateOptions::default()
     };
     let validation = if use_v2_queue {
@@ -232,6 +233,7 @@ async fn sync_impl(
             flows_kernel::validate::ValidateOptions {
                 allow_legacy_http: false,
                 allow_legacy_patterns: true,
+                allow_legacy_approvals: true,
                 ..flows_kernel::validate::ValidateOptions::default()
             },
         )
