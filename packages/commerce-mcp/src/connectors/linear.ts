@@ -104,7 +104,7 @@ export function createLinearHandlers(cfg: LinearProviderConfig): Record<string, 
 
     async linear_list_triage_issues(args, ctx) {
       const teamId = String(args.team_id).trim();
-      const after = typeof args.after === 'string' && args.after.trim().length > 0
+      const after = typeof args.after === 'string' && args.after.length > 0
         ? assertOpaqueCursorInputLength('linear', 'after', args.after)
         : undefined;
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)

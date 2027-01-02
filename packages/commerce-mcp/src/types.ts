@@ -58,6 +58,7 @@ export class CommerceMcpError extends Error {
   readonly provider?: ProviderName;
   readonly status?: number;
   readonly retryAfterMs?: number;
+  readonly responseJson?: unknown;
 
   constructor(
     code: CommerceMcpErrorCode,
@@ -66,6 +67,7 @@ export class CommerceMcpError extends Error {
       readonly provider?: ProviderName;
       readonly status?: number;
       readonly retryAfterMs?: number;
+      readonly responseJson?: unknown;
     },
   ) {
     super(message);
@@ -74,6 +76,7 @@ export class CommerceMcpError extends Error {
     this.provider = options?.provider;
     this.status = options?.status;
     this.retryAfterMs = options?.retryAfterMs;
+    this.responseJson = options?.responseJson;
   }
 }
 
@@ -86,6 +89,7 @@ export interface ShopifyProviderConfig {
   readonly baseUrl?: string;
   readonly jobPollDelayMs?: number;
   readonly nowMs?: () => number;
+  readonly monotonicNowMs?: () => number;
   readonly sleepMs?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly maxThrottleAttempts?: number;
 }

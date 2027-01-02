@@ -7,6 +7,7 @@ const { Pool } = pg;
 
 const SAFE_VIEW_IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}(?:\.[a-zA-Z_][a-zA-Z0-9_]{0,62})?$/;
 const MAX_SCHEMA_ROWS = 100;
+const ROLLBACK_CLEANUP_TIMEOUT_MS = 250;
 
 const FORBIDDEN_SQL_KEYWORDS = new Set([
   'insert',
@@ -396,8 +397,19 @@ export async function executeReadOnlySql(
     });
   }
 
+  let released = false;
+  const releaseOnce = (destroy: boolean): void => {
+    if (released) return;
+    released = true;
+    try {
+      client.release(destroy);
+    } catch {
+      // Ignore release errors on teardown
+    }
+  };
+
   if (ctx.signal.aborted) {
-    client.release(true);
+    releaseOnce(true);
     throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted before execution', {
       provider: 'postgres',
     });
@@ -434,6 +446,8 @@ export async function executeReadOnlySql(
   };
 
   let inTransaction = false;
+  let tryThrew = false;
+  let timedOutOrAborted = false;
   try {
     await runAbortableQuery('BEGIN TRANSACTION READ ONLY');
     inTransaction = true;
@@ -449,11 +463,16 @@ export async function executeReadOnlySql(
     }
     return rows;
   } catch (error) {
-    if (error instanceof CommerceMcpError) throw error;
+    tryThrew = true;
+    if (error instanceof CommerceMcpError) {
+      if (error.code === 'UPSTREAM_TIMEOUT') timedOutOrAborted = true;
+      throw error;
+    }
     const pgCode = error && typeof error === 'object' && 'code' in error
       ? String((error as { code?: unknown }).code ?? '')
       : '';
     if (pgCode === '57014') {
+      timedOutOrAborted = true;
       throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres statement timed out', { provider: 'postgres' });
     }
     if (pgCode === '25006') {
@@ -467,18 +486,58 @@ export async function executeReadOnlySql(
       { provider: 'postgres' },
     );
   } finally {
-    let destroyClient: boolean = ctx.signal.aborted;
+    let destroyClient: boolean = ctx.signal.aborted || timedOutOrAborted;
+    let abortedDuringRollback = false;
     if (!destroyClient && inTransaction) {
+      let rollbackPromise: Promise<unknown>;
       try {
-        await client.query('ROLLBACK');
+        rollbackPromise = client.query('ROLLBACK');
       } catch {
         destroyClient = true;
+        rollbackPromise = Promise.resolve();
+      }
+      if (!destroyClient) {
+        rollbackPromise.catch(() => {});
+        const cleanupTimeoutMs = Math.min(ROLLBACK_CLEANUP_TIMEOUT_MS, stmtTimeoutMs);
+        const outcome = await new Promise<'ok' | 'failed' | 'timeout' | 'aborted'>(resolve => {
+          let settled = false;
+          const finish = (status: 'ok' | 'failed' | 'timeout' | 'aborted'): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            ctx.signal.removeEventListener('abort', onAbort);
+            resolve(status);
+          };
+          const onAbort = (): void => finish('aborted');
+          const timer = setTimeout(() => finish('timeout'), cleanupTimeoutMs);
+          if (typeof timer.unref === 'function') timer.unref();
+          if (ctx.signal.aborted) {
+            finish('aborted');
+            return;
+          }
+          ctx.signal.addEventListener('abort', onAbort, { once: true });
+          rollbackPromise.then(
+            () => finish('ok'),
+            () => finish('failed'),
+          );
+        });
+        if (outcome !== 'ok') {
+          destroyClient = true;
+          if (outcome === 'aborted') {
+            abortedDuringRollback = true;
+          }
+        }
       }
     }
     if (ctx.signal.aborted) {
       destroyClient = true;
     }
-    client.release(destroyClient);
+    releaseOnce(destroyClient);
+    if ((abortedDuringRollback || ctx.signal.aborted) && !tryThrew) {
+      throw new CommerceMcpError('UPSTREAM_TIMEOUT', 'postgres query aborted during rollback', {
+        provider: 'postgres',
+      });
+    }
   }
 }
 

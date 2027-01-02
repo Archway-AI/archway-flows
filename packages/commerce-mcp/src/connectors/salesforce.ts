@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorInputLength,
   assertUpstreamOk,
   assertUrlWithinBase,
   boundedHttpFetch,
@@ -68,16 +69,16 @@ function validateSalesforceCursorId(rawCursor: unknown): string | undefined {
       { provider: 'salesforce' },
     );
   }
-  const trimmed = rawCursor.trim();
-  if (!trimmed) return undefined;
-  if (!SAFE_SF_RECORD_ID_RE.test(trimmed)) {
+  if (rawCursor.length === 0) return undefined;
+  assertOpaqueCursorInputLength('salesforce', 'cursor', rawCursor);
+  if (!SAFE_SF_RECORD_ID_RE.test(rawCursor)) {
     throw new CommerceMcpError(
       'INVALID_ARGUMENTS',
       'salesforce cursor must be a 15- or 18-character alphanumeric Salesforce record ID',
       { provider: 'salesforce' },
     );
   }
-  return trimmed;
+  return rawCursor;
 }
 
 function buildSoqlQueryUrl(baseUrl: string, apiVersion: string, soql: string): URL {

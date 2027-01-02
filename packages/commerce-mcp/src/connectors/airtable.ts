@@ -28,7 +28,7 @@ export function createAirtableHandlers(cfg: AirtableProviderConfig): Record<stri
       const baseId = encodeSafePathSegment('airtable', 'base_id', args.base_id);
       const tableName = encodeSafePathSegment('airtable', 'table_name', args.table_name);
       const url = new URL(`${cfg.baseUrl}/v0/${baseId}/${tableName}`);
-      if (typeof args.offset === 'string' && args.offset.trim().length > 0) {
+      if (typeof args.offset === 'string' && args.offset.length > 0) {
         url.searchParams.set('offset', assertOpaqueCursorInputLength('airtable', 'offset', args.offset)!);
       }
       assertUrlWithinBase('airtable', cfg.baseUrl, url);

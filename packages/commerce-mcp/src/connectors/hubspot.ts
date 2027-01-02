@@ -58,7 +58,8 @@ function assertHubSpotJson(json: unknown, status: number, action: string): Recor
 
 function extractNextCursor(json: Record<string, unknown>): string | undefined {
   if (!isObject(json.paging) || !isObject(json.paging.next)) return undefined;
-  return nonEmptyStr(json.paging.next.after);
+  const after = json.paging.next.after;
+  return typeof after === 'string' && after.length > 0 ? after : undefined;
 }
 
 export function createHubSpotHandlers(cfg: HubSpotProviderConfig): Record<string, ToolHandler> {
@@ -113,7 +114,9 @@ export function createHubSpotHandlers(cfg: HubSpotProviderConfig): Record<string
       const emailFilter = nonEmptyStr(args.email);
       const stageFilter = nonEmptyStr(args.lifecycle_stage);
       const query = nonEmptyStr(args.query);
-      const cursor = assertOpaqueCursorInputLength('hubspot', 'cursor', nonEmptyStr(args.cursor));
+      const cursor = typeof args.cursor === 'string' && args.cursor.length > 0
+        ? assertOpaqueCursorInputLength('hubspot', 'cursor', args.cursor)
+        : undefined;
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
         : 20;
@@ -172,7 +175,9 @@ export function createHubSpotHandlers(cfg: HubSpotProviderConfig): Record<string
     async hubspot_list_deals(args, ctx) {
       const pipeline = nonEmptyStr(args.pipeline);
       const stage = nonEmptyStr(args.stage);
-      const cursor = assertOpaqueCursorInputLength('hubspot', 'cursor', nonEmptyStr(args.cursor));
+      const cursor = typeof args.cursor === 'string' && args.cursor.length > 0
+        ? assertOpaqueCursorInputLength('hubspot', 'cursor', args.cursor)
+        : undefined;
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
         : 20;

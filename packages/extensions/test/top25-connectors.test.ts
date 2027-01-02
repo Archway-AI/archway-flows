@@ -392,6 +392,9 @@ test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share 
 
   const paginatedCursorContracts: ReadonlyArray<readonly [string, string, string]> = [
     ['shopify_list_orders', 'cursor', 'next_cursor'],
+    ['shopify_get_order_data', 'after', 'end_cursor'],
+    ['shopify_get_product_data', 'after', 'end_cursor'],
+    ['shopify_get_inventory_data', 'after', 'end_cursor'],
     ['stripe_list_disputes', 'starting_after', 'next_cursor'],
     ['slack_list_channel_messages', 'cursor', 'next_cursor'],
     ['gorgias_list_open_tickets', 'cursor', 'next_cursor'],
@@ -410,6 +413,53 @@ test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share 
     ['http_webhook_fetch_feed', 'cursor', 'next_cursor'],
   ];
 
+  // Dynamically enumerate EVERY paginated tool in TOP25_CONNECTOR_PACK so no cursor field can drift below 4096
+  const paginationFieldNames = new Set([
+    'cursor',
+    'next_cursor',
+    'after',
+    'end_cursor',
+    'offset',
+    'next_offset',
+    'start_cursor',
+    'starting_after',
+    'next_page_token',
+    'page_token',
+  ]);
+  const discoveredPaginatedTools: string[] = [];
+  for (const connector of TOP25_CONNECTOR_PACK) {
+    for (const tool of connector.tools) {
+      const inputProps = (tool.inputSchema.properties ?? {}) as Record<string, { maxLength?: number }>;
+      const outputProps = (tool.outputSchema.properties ?? {}) as Record<string, { maxLength?: number }>;
+      const matchedInputs = Object.keys(inputProps).filter(k => paginationFieldNames.has(k));
+      const matchedOutputs = Object.keys(outputProps).filter(k => paginationFieldNames.has(k));
+      if (matchedInputs.length > 0 || matchedOutputs.length > 0) {
+        discoveredPaginatedTools.push(tool.name);
+        assert.ok(matchedInputs.length > 0, `${tool.name} has pagination output field(s) without input cursor field`);
+        assert.ok(matchedOutputs.length > 0, `${tool.name} has pagination input field(s) without output cursor field`);
+        for (const field of matchedInputs) {
+          assert.equal(
+            inputProps[field]?.maxLength,
+            MAX_OPAQUE_CURSOR_BYTES,
+            `${tool.name}.inputSchema.${field}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
+          );
+        }
+        for (const field of matchedOutputs) {
+          assert.equal(
+            outputProps[field]?.maxLength,
+            MAX_OPAQUE_CURSOR_BYTES,
+            `${tool.name}.outputSchema.${field}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
+          );
+        }
+      }
+    }
+  }
+  assert.deepEqual(
+    [...discoveredPaginatedTools].sort(),
+    paginatedCursorContracts.map(([name]) => name).sort(),
+    'every paginated tool in TOP25_CONNECTOR_PACK must be covered by the 4096-byte cursor contract',
+  );
+
   for (const [toolName, inputField, outputField] of paginatedCursorContracts) {
     const tool = byName.get(toolName);
     assert.ok(tool, `missing tool ${toolName}`);
@@ -425,6 +475,36 @@ test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share 
       MAX_OPAQUE_CURSOR_BYTES,
       `${toolName}.outputSchema.${outputField}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
     );
+  }
+
+  // V21-P1-06: 257-char cursor passes both output (end_cursor) and next-page input (after) schema validation
+  // on shopify_get_order_data, shopify_get_product_data, and shopify_get_inventory_data
+  const cursor257 = `eyJsYXN0X2lkIjoxfQ_${'a'.repeat(238)}`;
+  assert.equal(cursor257.length, 257);
+  const cursor4096 = 'b'.repeat(MAX_OPAQUE_CURSOR_BYTES);
+  const cursor4097 = 'c'.repeat(MAX_OPAQUE_CURSOR_BYTES + 1);
+  const shopifyDataFixtures: ReadonlyArray<{ readonly name: string; readonly output: (c: string) => Record<string, unknown> }> = [
+    {
+      name: 'shopify_get_order_data',
+      output: end_cursor => ({ orders: [], count: 0, has_next_page: true, end_cursor }),
+    },
+    {
+      name: 'shopify_get_product_data',
+      output: end_cursor => ({ products: [], count: 0, has_next_page: true, end_cursor }),
+    },
+    {
+      name: 'shopify_get_inventory_data',
+      output: end_cursor => ({ inventory_items: [], count: 0, has_next_page: true, end_cursor }),
+    },
+  ];
+  for (const fixture of shopifyDataFixtures) {
+    const tool = byName.get(fixture.name)!;
+    assert.equal(matchesJsonSchema(fixture.output(cursor257), tool.outputSchema!), true, `${fixture.name} output 257`);
+    assert.equal(matchesJsonSchema({ after: cursor257 }, tool.inputSchema), true, `${fixture.name} input 257`);
+    assert.equal(matchesJsonSchema(fixture.output(cursor4096), tool.outputSchema!), true, `${fixture.name} output 4096`);
+    assert.equal(matchesJsonSchema({ after: cursor4096 }, tool.inputSchema), true, `${fixture.name} input 4096`);
+    assert.equal(matchesJsonSchema(fixture.output(cursor4097), tool.outputSchema!), false, `${fixture.name} output 4097 rejected`);
+    assert.equal(matchesJsonSchema({ after: cursor4097 }, tool.inputSchema), false, `${fixture.name} input 4097 rejected`);
   }
 
   const sfContacts = byName.get('salesforce_search_contacts')!;

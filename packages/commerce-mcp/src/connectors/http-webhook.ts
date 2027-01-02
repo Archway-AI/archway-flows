@@ -317,7 +317,7 @@ export function createHttpWebhookHandlers(cfg: HttpWebhookProviderConfig): Recor
   return {
     async http_webhook_fetch_feed(args, ctx) {
       const feedId = String(args.feed_id).trim();
-      const cursor = typeof args.cursor === 'string' && args.cursor.trim().length > 0
+      const cursor = typeof args.cursor === 'string' && args.cursor.length > 0
         ? assertOpaqueCursorInputLength('http_webhook', 'cursor', args.cursor)
         : undefined;
 
