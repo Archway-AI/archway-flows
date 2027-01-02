@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_COMPOSE_FILE="${ROOT_DIR}/compose.quickstart.yml"
+PREBUILT_COMPOSE_FILE="${ROOT_DIR}/docker-compose.prebuilt.yml"
 GHCR_COMPOSE_FILE="${ROOT_DIR}/compose.ghcr.yml"
 ENV_FILE="${FLOWS_ENV_FILE:-${ROOT_DIR}/.env}"
 WAIT_TIMEOUT="${FLOWS_WAIT_TIMEOUT:-240}"
@@ -25,14 +26,15 @@ Generates or completes .env with local secrets and starts Postgres 18, Temporal,
 commerce-mcp, flows-api, flows-worker, and flows-studio.
 
 Options:
-  --prebuilt          Pull prebuilt multi-arch GHCR images via compose.ghcr.yml (fast boot).
+  --prebuilt          Pull prebuilt multi-arch GHCR images via docker-compose.prebuilt.yml
+                      (requires public or authenticated GHCR image access for the selected tag).
   --build             Build all container images locally from source via compose.quickstart.yml.
-  --tag <tag>         GHCR image tag to inspect/pull (default: ARCHWAY_FLOWS_IMAGE_TAG or latest).
+  --tag <tag>         GHCR image tag to inspect/pull (default: FLOWS_IMAGE_TAG, ARCHWAY_FLOWS_IMAGE_TAG, or v0.1.0).
   -h, --help          Show this help text.
 
 Default behavior (no mode flag):
   Probes whether prebuilt GHCR images for the selected tag are pullable. When available,
-  pulls from GHCR via compose.ghcr.yml; otherwise falls back cleanly to local --build.
+  pulls from GHCR via docker-compose.prebuilt.yml; otherwise falls back cleanly to local --build.
 EOF
 }
 
@@ -222,6 +224,7 @@ ENV_MCP_PORT=""
 ENV_TEMPORAL_PORT=""
 ENV_TEMPORAL_UI_PORT=""
 ENV_PG_PORT=""
+ENV_FLOWS_IMAGE_TAG=""
 ENV_IMAGE_TAG=""
 while IFS='=' read -r key val || [[ -n "${key}${val}" ]]; do
   val="${val%$'\r'}"
@@ -236,6 +239,7 @@ while IFS='=' read -r key val || [[ -n "${key}${val}" ]]; do
     TEMPORAL_PORT) [[ -n "${val}" ]] && ENV_TEMPORAL_PORT="${val}" ;;
     TEMPORAL_UI_PORT) [[ -n "${val}" ]] && ENV_TEMPORAL_UI_PORT="${val}" ;;
     FLOWS_PG_PORT) [[ -n "${val}" ]] && ENV_PG_PORT="${val}" ;;
+    FLOWS_IMAGE_TAG) [[ -n "${val}" ]] && ENV_FLOWS_IMAGE_TAG="${val}" ;;
     ARCHWAY_FLOWS_IMAGE_TAG) [[ -n "${val}" ]] && ENV_IMAGE_TAG="${val}" ;;
   esac
 done < "${ENV_FILE}"
@@ -246,10 +250,10 @@ MCP_PORT="${COMMERCE_MCP_PORT:-${ENV_MCP_PORT:-4105}}"
 TEMPORAL_PORT_OUT="${TEMPORAL_PORT:-${ENV_TEMPORAL_PORT:-7233}}"
 TEMPORAL_UI_PORT_OUT="${TEMPORAL_UI_PORT:-${ENV_TEMPORAL_UI_PORT:-8233}}"
 PG_PORT="${FLOWS_PG_PORT:-${ENV_PG_PORT:-5439}}"
-IMAGE_TAG="${IMAGE_TAG_FLAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-${ENV_IMAGE_TAG:-latest}}}"
+IMAGE_TAG="${IMAGE_TAG_FLAG:-${FLOWS_IMAGE_TAG:-${ARCHWAY_FLOWS_IMAGE_TAG:-${ENV_FLOWS_IMAGE_TAG:-${ENV_IMAGE_TAG:-v0.1.0}}}}}"
 
 if [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
-  echo "Invalid ARCHWAY_FLOWS_IMAGE_TAG '${IMAGE_TAG}': expected 1-128 characters matching [A-Za-z0-9._-]." >&2
+  echo "Invalid FLOWS_IMAGE_TAG/ARCHWAY_FLOWS_IMAGE_TAG '${IMAGE_TAG}': expected 1-128 characters matching [A-Za-z0-9._-]." >&2
   exit 2
 fi
 
@@ -264,17 +268,28 @@ probe_ghcr_prebuilt() {
   return 0
 }
 
-start_from_prebuilt() {
-  if [[ ! -f "${GHCR_COMPOSE_FILE}" ]]; then
-    echo "Missing ${GHCR_COMPOSE_FILE}." >&2
+resolve_prebuilt_compose_file() {
+  if [[ -f "${PREBUILT_COMPOSE_FILE}" ]]; then
+    printf '%s' "${PREBUILT_COMPOSE_FILE}"
+  elif [[ -f "${GHCR_COMPOSE_FILE}" ]]; then
+    printf '%s' "${GHCR_COMPOSE_FILE}"
+  else
     return 1
   fi
-  echo "Pulling prebuilt GHCR images (tag: ${IMAGE_TAG}) via compose.ghcr.yml..."
-  if ! ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${GHCR_COMPOSE_FILE}" pull; then
+}
+
+start_from_prebuilt() {
+  local compose_file
+  if ! compose_file="$(resolve_prebuilt_compose_file)"; then
+    echo "Missing ${PREBUILT_COMPOSE_FILE}." >&2
+    return 1
+  fi
+  echo "Pulling prebuilt GHCR images (tag: ${IMAGE_TAG}) via $(basename "${compose_file}")..."
+  if ! FLOWS_IMAGE_TAG="${IMAGE_TAG}" ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${compose_file}" pull; then
     return 1
   fi
   echo "Starting Postgres 18, db-init, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio (prebuilt)..."
-  ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${GHCR_COMPOSE_FILE}" up -d --wait --wait-timeout "${WAIT_TIMEOUT}"
+  FLOWS_IMAGE_TAG="${IMAGE_TAG}" ARCHWAY_FLOWS_IMAGE_TAG="${IMAGE_TAG}" docker compose --env-file "${ENV_FILE}" -f "${compose_file}" up -d --no-build --wait --wait-timeout "${WAIT_TIMEOUT}"
 }
 
 start_from_build() {
@@ -296,7 +311,7 @@ case "${MODE}" in
     RESOLVED_MODE="local build (compose.quickstart.yml)"
     ;;
   auto)
-    if [[ -f "${GHCR_COMPOSE_FILE}" ]] && probe_ghcr_prebuilt "${IMAGE_TAG}"; then
+    if resolve_prebuilt_compose_file >/dev/null && probe_ghcr_prebuilt "${IMAGE_TAG}"; then
       if start_from_prebuilt; then
         RESOLVED_MODE="prebuilt (ghcr.io/archway-ai/flows-*:${IMAGE_TAG})"
       else
