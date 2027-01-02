@@ -13,3 +13,4 @@ export { validateJsonSchema, matchesJsonSchema, isObject, type JsonSchema, type 
 export * from './provenance-bundle.js';
 export * from './agent-coordination.js';
 export * from './shopify-recipes.js';
+export * from './simulation-verification.js';

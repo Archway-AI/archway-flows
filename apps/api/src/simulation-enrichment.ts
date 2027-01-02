@@ -1,4 +1,5 @@
 import { canonicalizeJson, parseKernelExpr, scanRawSecrets, simulateFlowDryRun } from '@archwayai/flows-config';
+import { computeSimulationVerificationSummary, type SimulationVerificationSummary } from '@archwayai/flows-extensions';
 import { isEvaluableSimulationCodeNode, type SimulationCodeEvaluator } from './simulation-code-evaluator.js';
 
 type ObjectValue = Record<string, unknown>;
@@ -32,9 +33,10 @@ type WithEnrichedTrace<T extends object> = T extends { readonly trace: readonly 
   ? Omit<T, 'trace'> & { readonly trace: Array<S & { readonly execution_kind: SimulationExecutionKind }> }
   : T;
 
-export type EnrichedSimulationResponse<T extends object> = WithEnrichedTrace<WithEnrichedSteps<T>> & {
-  readonly provenance_summary: SimulationProvenanceSummary;
-};
+export type EnrichedSimulationResponse<T extends object> = WithEnrichedTrace<WithEnrichedSteps<T>> &
+  SimulationVerificationSummary & {
+    readonly provenance_summary: SimulationProvenanceSummary;
+  };
 
 const SIMULATION_EXECUTION_KINDS: ReadonlySet<string> = new Set<SimulationExecutionKind>([
   'executed',
@@ -503,11 +505,19 @@ export function enrichSimulationResponse<T extends object>(
       ? enrichedSteps
       : (enrichedTrace ?? []);
   const provenance_summary = resolveSimulationProvenanceSummary(raw, summarySource, definition);
+  const verification = computeSimulationVerificationSummary({
+    ...raw,
+    ...(enrichedSteps !== undefined ? { steps: enrichedSteps } : {}),
+    ...(enrichedTrace !== undefined ? { trace: enrichedTrace } : {}),
+    provenance_summary,
+  });
   return {
     ...result,
     ...(enrichedSteps !== undefined ? { steps: enrichedSteps } : {}),
     ...(enrichedTrace !== undefined ? { trace: enrichedTrace } : {}),
     provenance_summary,
+    liveProviderVerified: verification.liveProviderVerified,
+    simulatedDecisionPathVerified: verification.simulatedDecisionPathVerified,
   } as EnrichedSimulationResponse<T>;
 }
 
