@@ -8,6 +8,7 @@ function object(value: unknown): value is ObjectValue {
 }
 
 export const SIMULATED_STEPS_NAMESPACE = '_simulated_steps';
+export const LIVE_STEPS_NAMESPACE = '_live_steps';
 export const STEP_CHILD_PROVENANCE_NAMESPACE = '_step_child_provenance';
 export const RECONCILIATION_RESOLUTIONS_NAMESPACE = '_reconciliation_resolutions';
 
@@ -147,6 +148,8 @@ export interface PersistedStepProvenanceInput {
   readonly status: string;
   readonly isInternalOnly: boolean;
   readonly isSimulated: boolean;
+  readonly isAttestedLive?: boolean;
+  readonly hasAmbiguousSimulatedOutput?: boolean;
   readonly hasLiveMarker: boolean;
   readonly hasNonNullOutputJson: boolean;
   readonly hasOutputBlobRef: boolean;
@@ -188,20 +191,34 @@ export function classifyPersistedStepProvenance(
     }
     return 'unattested';
   }
-  if (input.isSimulated) return 'simulated';
   if (input.isInternalOnly) return 'internal';
-  if (NON_EXECUTED_EXTERNAL_STEP_STATUSES.has(input.status)) return 'internal';
+  const isNonExecuted = NON_EXECUTED_EXTERNAL_STEP_STATUSES.has(input.status);
+  // HARD INVARIANT #1 (V21-P1-04 + V21-P1-05): Affirmative worker live attestation (`_live_steps`)
+  // or an affirmative action ledger receipt ALWAYS establishes 'live' for executed external steps —
+  // overriding business-output keys and surviving NULL `output_json` / `outputCleared`.
+  if (!isNonExecuted) {
+    if (input.isAttestedLive === true) return 'live';
+    if (input.hasLedgerReceiptId) return 'live';
+    if (
+      (input.status === 'succeeded' || input.status === 'completed') &&
+      input.hasLedgerActionId
+    ) {
+      return 'live';
+    }
+  }
+  // Authoritative worker-attested simulation (`_simulated_steps` / explicit worker `simulated: true`,
+  // NEVER ordinary business-output keys). Checked before `isNonExecuted` so in-flight `running`
+  // simulated steps preserve `simulated: true`.
+  if (input.isSimulated) return 'simulated';
+  if (isNonExecuted) return 'internal';
   if (input.outputCleared === true) return 'unattested';
+  // HARD INVARIANT #2 (V21-P1-04): Unattested legacy steps whose ordinary business output carries
+  // simulation-like keys (`simulated`, `shadow`, `dryRun`, `runtimeMode`, `_meta.simulated`) without
+  // authoritative `_simulated_steps`, `_live_steps`, or a ledger receipt fail closed as 'unattested'.
+  if (input.hasAmbiguousSimulatedOutput === true) return 'unattested';
   if (input.hasLiveMarker) return 'live';
   if (input.hasNonNullOutputJson) return 'live';
   if (input.hasOutputBlobRef) return 'unattested';
-  if (input.hasLedgerReceiptId) return 'live';
-  if (
-    (input.status === 'succeeded' || input.status === 'completed') &&
-    input.hasLedgerActionId
-  ) {
-    return 'live';
-  }
   return 'unattested';
 }
 
@@ -218,6 +235,21 @@ export function extractSimulatedStepIds(value: unknown): Set<string> {
   return ids;
 }
 
+export function extractLiveStepIds(value: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!object(value) || !object(value.step_ids)) return ids;
+  for (const [stepId, flag] of Object.entries(value.step_ids)) {
+    if (flag === true) ids.add(stepId);
+  }
+  return ids;
+}
+
+export function stepHasSimulatedEvidence(step: ObjectValue): boolean {
+  if (step.provenance === 'simulated' || step.simulated === true) return true;
+  const childProv = parseStepChildProvenance(step.child_provenance ?? step.childProvenance);
+  return childProv !== null && childProv.simulatedCount > 0;
+}
+
 export function normalizeStepRow(
   row: ObjectValue,
   simulatedOverride?: boolean,
@@ -225,6 +257,7 @@ export function normalizeStepRow(
     isInternalOnly?: boolean;
     isExternalCapableComposite?: boolean;
     childProvenance?: StepChildProvenance | null;
+    isAttestedLive?: boolean;
     hasNonNullOutputJson?: boolean;
     hasLiveMarker?: boolean;
     hasOutputBlobRef?: boolean;
@@ -238,6 +271,7 @@ export function normalizeStepRow(
     Object.hasOwn(clean, 'output_simulated') ||
     Object.hasOwn(clean, 'output_live') ||
     Object.hasOwn(clean, 'output_child_provenance') ||
+    Object.hasOwn(clean, 'has_output') ||
     Object.hasOwn(clean, 'has_output_json') ||
     Object.hasOwn(clean, 'simulated') ||
     Object.hasOwn(clean, 'provenance')
@@ -248,6 +282,7 @@ export function normalizeStepRow(
       output_simulated: _ignoredOutSim,
       output_live: _ignoredOutLive,
       output_child_provenance: _ignoredOutChildProv,
+      has_output: _ignoredHasOut,
       has_output_json: _ignoredHasOutJson,
       simulated: _ignoredSim,
       provenance: _ignoredProv,
@@ -255,13 +290,14 @@ export function normalizeStepRow(
     } = clean;
     clean = rest;
   }
-  const isSimulated =
-    simulatedOverride === true ||
-    row.simulated === true ||
-    row.output_simulated === true ||
-    isSimulatedStepOutput(clean.output_json);
+  // Authoritative simulation comes ONLY from `_simulated_steps` override or explicit worker `simulated: true`,
+  // NEVER from ordinary business-output JSON keys.
+  const isSimulated = simulatedOverride === true || row.simulated === true;
+  const hasAmbiguousSimulatedOutput =
+    row.output_simulated === true || isSimulatedStepOutput(clean.output_json);
   const status = typeof clean.status === 'string' ? clean.status : '';
-  const outputCleared = options?.outputCleared === true || row.output_cleared === true || row.has_output === false;
+  // Never conflate SQL `output_json IS NULL` (`has_output === false`) with explicit output clearing.
+  const outputCleared = options?.outputCleared === true || row.output_cleared === true;
   const hasNonNullOutputJson =
     options?.hasNonNullOutputJson !== undefined
       ? options.hasNonNullOutputJson
@@ -290,6 +326,8 @@ export function normalizeStepRow(
     isExternalCapableComposite: options?.isExternalCapableComposite === true,
     childProvenance,
     isSimulated,
+    isAttestedLive: options?.isAttestedLive === true,
+    hasAmbiguousSimulatedOutput,
     hasLiveMarker,
     hasNonNullOutputJson,
     hasOutputBlobRef,
@@ -985,6 +1023,7 @@ export function summarizeRunReconciliation(
 ): {
   summary: RunReconciliationSummary;
   resolution: RunReconciliationResolution | null;
+  hasSimulatedSteps: boolean;
 } {
   const parsedResolutions = parseReconciliationResolutions(fact.reconciliation_resolution_json);
   const rawSteps = Array.isArray(fact.step_facts) ? (fact.step_facts as ObjectValue[]) : null;
@@ -1184,6 +1223,7 @@ export function summarizeRunReconciliation(
         : null;
     return {
       resolution: topResolution,
+      hasSimulatedSteps: fact.has_simulated_steps === true,
       summary: {
         payment_reconciliation_count: 0,
         first_payment_step_id: null,
@@ -1222,6 +1262,12 @@ export function summarizeRunReconciliation(
   if (object(fact.simulated_step_ids)) {
     for (const [key, flag] of Object.entries(fact.simulated_step_ids)) {
       if (flag === true && key.length > 0) simulatedStepIds.add(key);
+    }
+  }
+  const liveStepIds = new Set<string>();
+  if (object(fact.live_step_ids)) {
+    for (const [key, flag] of Object.entries(fact.live_step_ids)) {
+      if (flag === true && key.length > 0) liveStepIds.add(key);
     }
   }
 
@@ -1291,6 +1337,13 @@ export function summarizeRunReconciliation(
       break;
     }
   }
+  let anyLiveMatchedByRowId = false;
+  for (const stepRowId of recordedStepIds) {
+    if (liveStepIds.has(stepRowId)) {
+      anyLiveMatchedByRowId = true;
+      break;
+    }
+  }
   let anyChildProvMatchedByRowId = false;
   for (const stepRowId of recordedStepIds) {
     if (stepChildProvenanceMap.has(stepRowId)) {
@@ -1328,7 +1381,11 @@ export function summarizeRunReconciliation(
     if (matchedByRowId) matchedAnySimKeys.add(stepRowId);
     else if (matchedByNodeFallback) matchedAnySimKeys.add(nodeId);
 
-    const stepSimulated = matchedByRowId || matchedByNodeFallback || step.out_simulated_marker === true;
+    const matchedLiveByRowId = stepRowId.length > 0 && liveStepIds.has(stepRowId);
+    const matchedLiveByNodeFallback =
+      !matchedLiveByRowId && !anyLiveMatchedByRowId && nodeId.length > 0 && liveStepIds.has(nodeId);
+    const stepSimulated = matchedByRowId || matchedByNodeFallback;
+    const stepAttestedLive = matchedLiveByRowId || matchedLiveByNodeFallback;
     const { isInternalOnly, isExternalCapableComposite } = resolveDefinitionStepScope(
       nodeId,
       graphFacts,
@@ -1344,6 +1401,8 @@ export function summarizeRunReconciliation(
       isExternalCapableComposite,
       childProvenance,
       isSimulated: stepSimulated,
+      isAttestedLive: stepAttestedLive,
+      hasAmbiguousSimulatedOutput: step.out_simulated_marker === true,
       hasLiveMarker: step.out_live_marker === true,
       hasNonNullOutputJson: step.has_output_json === true,
       hasOutputBlobRef: step.has_output_blob === true,
@@ -2034,8 +2093,8 @@ export function summarizeRunReconciliation(
     }
     return maxRaw;
   })();
-  const hasSimulatedSignal =
-    simulatedStepCount > 0 || hasUnmatchedSimulatedKey || fact.has_simulated_steps === true;
+  const hasSimulatedSteps = simulatedStepCount > 0 || hasUnmatchedSimulatedKey;
+  const hasSimulatedSignal = hasSimulatedSteps;
   const hasNonSupersededUnattested = unattestedEvidenceSteps.some(entry => {
     if (entry.status !== 'failed' && entry.status !== 'timed_out') return true;
     const supersededByLive = rawSteps.some((later, laterIdx) => {
@@ -2178,6 +2237,7 @@ export function summarizeRunReconciliation(
 
   return {
     resolution: topResolution,
+    hasSimulatedSteps,
     summary: {
       payment_reconciliation_count: paymentReconciliationCount,
       first_payment_step_id: firstPaymentStepId,

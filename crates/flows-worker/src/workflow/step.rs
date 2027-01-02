@@ -370,6 +370,12 @@ impl<'a> Step<'a> {
         }
         if self.simulated {
             body["simulated"] = Value::Bool(true);
+        } else if self.child_provenance.is_none()
+            && status == "succeeded"
+            && error.is_none()
+            && !self.skipped
+        {
+            body["live_attested"] = Value::Bool(true);
         }
         if let Some(child_provenance) = self.child_provenance {
             body["child_provenance"] = json!({

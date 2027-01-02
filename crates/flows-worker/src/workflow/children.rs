@@ -1622,8 +1622,6 @@ impl<W: State> Execution<'_, W> {
         let batches = batch_payloads.len();
         let mut results = Vec::with_capacity(batches);
         let mut completed = ActionIds::default();
-        let mut child_provenance: Option<ChildProvenance> = None;
-        let mut track_child_provenance = false;
         let governed_terminal = || self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH);
         step.input =
             json!({"count":total_count,"batchSize":batch_size,"maxConcurrency":concurrency});
@@ -1632,10 +1630,8 @@ impl<W: State> Execution<'_, W> {
                 Some(b) => b,
                 None => Body::new(self.graph, step.id, body)?,
             };
-            track_child_provenance = body_has_external_capable_nodes(&body.nodes);
-            if track_child_provenance {
-                child_provenance = Some(ChildProvenance::default());
-            }
+            let track_child_provenance = body_has_external_capable_nodes(&body.nodes);
+            let mut child_provenance = track_child_provenance.then(ChildProvenance::default);
             let context = match prebuilt_context {
                 Some(c) => c,
                 None => body.context(data)?,
@@ -1756,14 +1752,21 @@ impl<W: State> Execution<'_, W> {
                 }
                 results.extend(outputs.into_iter().flatten());
             }
+            step.child_provenance = finalize_for_each_child_provenance(
+                track_child_provenance,
+                child_provenance,
+                || self.ctx.patched(FOR_EACH_CHILD_PROVENANCE_V1_PATCH),
+            );
+        } else {
+            step.child_provenance = resolve_empty_for_each_child_provenance(
+                prebuilt_body
+                    .as_ref()
+                    .or(inspected_body.as_ref())
+                    .map(|body| body.nodes.as_slice()),
+                || self.ctx.patched(FOR_EACH_CHILD_PROVENANCE_V1_PATCH),
+            );
         }
         step.completed_action_ids = completed;
-        if track_child_provenance
-            && let Some(provenance) = child_provenance
-            && self.ctx.patched(FOR_EACH_CHILD_PROVENANCE_V1_PATCH)
-        {
-            step.child_provenance = Some(provenance);
-        }
         let value = match ChildOutput::for_each(&self.run.org_id, results) {
             Ok(output) => self.persist_child(output).await,
             Err(code) => Err(code),
@@ -2104,6 +2107,30 @@ fn child_options(
     opts
 }
 
+fn finalize_for_each_child_provenance(
+    track_child_provenance: bool,
+    child_provenance: Option<ChildProvenance>,
+    patched: impl FnOnce() -> bool,
+) -> Option<ChildProvenance> {
+    if track_child_provenance
+        && let Some(provenance) = child_provenance
+        && patched()
+    {
+        Some(provenance)
+    } else {
+        None
+    }
+}
+
+fn resolve_empty_for_each_child_provenance(
+    body_nodes: Option<&[NodeSpec]>,
+    patched: impl FnOnce() -> bool,
+) -> Option<ChildProvenance> {
+    let track = body_nodes.is_some_and(body_has_external_capable_nodes);
+    let initial = track.then(ChildProvenance::default);
+    finalize_for_each_child_provenance(track, initial, patched)
+}
+
 fn parse_loop_items(value: Value) -> StepResult<Vec<Value>> {
     let Value::Array(items) = value else {
         return Err(INVALID);
@@ -2379,5 +2406,112 @@ mod child_provenance_tests {
             .expect("unpatched record body");
         assert!(unpatched_body.get("child_provenance").is_none());
         assert_eq!(unpatched_body["output_json"], loop_output);
+    }
+
+    #[test]
+    fn empty_for_each_emits_zero_child_provenance_under_patch_without_false_unattested() {
+        let external_body = parse_nodes(json!([
+            {"id": "write_erp", "type": "http_request", "method": "POST", "url": "https://erp.example.test/sync"}
+        ]));
+        let internal_body = parse_nodes(json!([
+            {"id": "shape", "type": "transform", "output": {"ok": true}},
+            {"id": "done", "type": "noop"}
+        ]));
+
+        // Patched external-capable empty for_each emits attested {0, 0, 0} child_provenance.
+        let mut patch_checked = false;
+        let attested = resolve_empty_for_each_child_provenance(Some(&external_body), || {
+            patch_checked = true;
+            true
+        });
+        assert!(patch_checked);
+        assert_eq!(
+            attested,
+            Some(ChildProvenance {
+                simulated_count: 0,
+                live_count: 0,
+                unattested_count: 0,
+            })
+        );
+
+        // Step::build_record_body serializes zero counts alongside empty array output without setting live_attested.
+        let run = test_run_input();
+        let mut empty_loop_step = Step::new(&run, "each_item", WorkflowCancellationToken::new());
+        empty_loop_step.child_provenance = attested;
+        let body = empty_loop_step
+            .build_record_body("succeeded", "succeeded", &json!([]), None, || true)
+            .expect("empty loop record body");
+        assert_eq!(body["output_json"], json!([]));
+        assert_eq!(
+            body["child_provenance"],
+            json!({
+                "simulated_count": 0,
+                "live_count": 0,
+                "unattested_count": 0
+            })
+        );
+        assert!(body.get("simulated").is_none());
+        assert!(body.get("live_attested").is_none());
+
+        // Pre-patch replay of empty for_each leaves child_provenance as None (zero replay drift).
+        let unpatched = resolve_empty_for_each_child_provenance(Some(&external_body), || false);
+        assert_eq!(unpatched, None);
+
+        // Purely internal empty for_each does not even touch the patch gate.
+        let mut internal_patch_checked = false;
+        let internal_prov = resolve_empty_for_each_child_provenance(Some(&internal_body), || {
+            internal_patch_checked = true;
+            true
+        });
+        assert!(!internal_patch_checked);
+        assert_eq!(internal_prov, None);
+
+        // Nested empty for_each merges {0, 0, 0} into its parent Graph without bumping unattested_count.
+        let outer_nodes = parse_nodes(json!([
+            {
+                "id": "inner_loop",
+                "type": "for_each",
+                "items": {"$expr": "loop.item.lines"},
+                "body": [
+                    {"id": "write_erp", "type": "http_request", "method": "POST", "url": "https://erp.example.test/sync"}
+                ]
+            }
+        ]));
+        let parent_graph = Graph::new("outer_entry", &outer_nodes, &[], "primary").expect("graph");
+        parent_graph.record_step_provenance(&outer_nodes[0], &empty_loop_step, None);
+        assert_eq!(
+            parent_graph.take_provenance(),
+            ChildProvenance {
+                simulated_count: 0,
+                live_count: 0,
+                unattested_count: 0,
+            }
+        );
+
+        // V21-P1-04: Direct live external step emits live_attested: true while omitting simulated.
+        let live_step = Step::new(&run, "http_write", WorkflowCancellationToken::new());
+        let spoofed_output = json!({
+            "simulated": true,
+            "shadow": true,
+            "dryRun": true,
+            "runtimeMode": "demo"
+        });
+        let live_body = live_step
+            .build_record_body("succeeded", "succeeded", &spoofed_output, None, || true)
+            .expect("live record body");
+        assert!(live_body.get("simulated").is_none());
+        assert_eq!(live_body["live_attested"], json!(true));
+        assert_eq!(live_body["output_json"], spoofed_output);
+
+        // Direct simulated step emits simulated: true and NEVER live_attested.
+        let mut sim_step = Step::new(&run, "demo_write", WorkflowCancellationToken::new());
+        sim_step.set_simulated(true);
+        let sim_body = sim_step
+            .build_record_body("succeeded", "succeeded", &json!({"ok": true}), None, || {
+                true
+            })
+            .expect("sim record body");
+        assert_eq!(sim_body["simulated"], json!(true));
+        assert!(sim_body.get("live_attested").is_none());
     }
 }
