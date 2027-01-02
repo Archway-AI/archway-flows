@@ -2302,7 +2302,7 @@ test('Shopify 2026 OAuth client-credentials token manager supports initial excha
       ...baseCfg.providers,
       shopify: {
         ...baseCfg.providers.shopify,
-        nowMs: () => fakeNowMs,
+        monotonicNowMs: () => fakeNowMs,
       },
     },
   });

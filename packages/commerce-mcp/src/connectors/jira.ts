@@ -92,9 +92,9 @@ export function createJiraHandlers(cfg: JiraProviderConfig): Record<string, Tool
         .slice(0, 100);
 
       const rawNextToken =
-        typeof response.json.nextPageToken === 'string' && response.json.nextPageToken.trim().length > 0
+        typeof response.json.nextPageToken === 'string' && response.json.nextPageToken.length > 0
           ? response.json.nextPageToken
-          : typeof response.json.next_page_token === 'string' && response.json.next_page_token.trim().length > 0
+          : typeof response.json.next_page_token === 'string' && response.json.next_page_token.length > 0
             ? response.json.next_page_token
             : undefined;
       const returnedNextToken = assertOpaqueCursorLength('jira', 'next_page_token', rawNextToken, response.status);

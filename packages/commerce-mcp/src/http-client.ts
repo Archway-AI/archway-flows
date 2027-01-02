@@ -281,7 +281,7 @@ export async function boundedHttpFetch(
     Math.min(Math.trunc(init.retry?.baseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS), MAX_RETRY_BASE_DELAY_MS),
   );
   const wallClockNowMs = init.retry?.nowMs ?? (() => Date.now());
-  const monotonicNowMs = init.retry?.monotonicNowMs ?? init.retry?.nowMs ?? (() => performance.now());
+  const monotonicNowMs = init.retry?.monotonicNowMs ?? (() => performance.now());
   const random = init.retry?.random ?? Math.random;
   const sleep = init.retry?.sleep ?? ((ms: number, signal: AbortSignal) => sleepWithAbortSignal(ms, signal, provider));
 

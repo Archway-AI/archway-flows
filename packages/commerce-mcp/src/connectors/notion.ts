@@ -95,7 +95,7 @@ export function createNotionHandlers(cfg: NotionProviderConfig): Record<string, 
       const rawNextCursor =
         response.json.has_more === true &&
         typeof response.json.next_cursor === 'string' &&
-        response.json.next_cursor.trim().length > 0
+        response.json.next_cursor.length > 0
           ? response.json.next_cursor
           : undefined;
       const nextCursor = assertOpaqueCursorLength('notion', 'next_cursor', rawNextCursor, response.status);
