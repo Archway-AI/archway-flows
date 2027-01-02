@@ -2363,3 +2363,257 @@ test('Astra v15 P1-14-01 Residuals A & B, P1-15-02, and P2-14-01/P2-15-04: legac
     await close();
   }
 });
+
+test('P1-13: loop and subflow child provenance safety across /internal/runs/:id/steps, /v1/runs, /v1/runs/:id/steps, and /v1/runs/reconciliation on Postgres 18 FORCE RLS', async t => {
+  const pools = await openIsolatedPools(t);
+  if (!pools) return;
+  const { pool, close } = pools;
+
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12);
+  const orgA = `p113_a_${suffix}`;
+  const flowLoopId = `flow_p113_loop_${suffix}`;
+  const verLoopId = `ver_p113_loop_${suffix}`;
+  const flowSubId = `flow_p113_sub_${suffix}`;
+  const verSubId = `ver_p113_sub_${suffix}`;
+  const internalSecret = 'test-internal-secret-p113';
+  const fixedNowSec = Math.floor(Date.UTC(2027, 3, 1, 10, 5, 0) / 1000);
+
+  const loopDef: Json = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'p113-loop-writes',
+    title: 'P1-13 Loop Writes',
+    trigger: { id: 'on_order', type: 'webhook', provider: 'shopify' },
+    nodes: [
+      { id: 'lookup', type: 'query', tool: 'shopify_get_order' },
+      {
+        id: 'sync_each',
+        type: 'for_each',
+        items: { $expr: 'steps.lookup.output.items' },
+        body: {
+          nodes: [
+            { id: 'post_erp', type: 'http_request', method: 'POST', url: 'https://erp.example.test/sync' },
+          ],
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order', port: 'out', to: 'lookup' },
+      { from: 'lookup', port: 'out', to: 'sync_each' },
+    ],
+  };
+
+  const subflowDef: Json = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'p113-subflow-writes',
+    title: 'P1-13 Subflow Writes',
+    trigger: { id: 'on_order', type: 'webhook', provider: 'shopify' },
+    nodes: [
+      { id: 'lookup', type: 'query', tool: 'shopify_get_order' },
+      { id: 'invoke_writer', type: 'subflow', flowSlug: 'external-writer', flowVersionId: 'ver_ext_1' },
+    ],
+    edges: [
+      { from: 'on_order', port: 'out', to: 'lookup' },
+      { from: 'lookup', port: 'out', to: 'invoke_writer' },
+    ],
+  };
+
+  try {
+    await withOrgTx(pool, orgA, async client => {
+      await client.query(
+        `INSERT INTO fl_flows (id, org_id, slug, title, status)
+         VALUES ($1, $2, 'p113-loop-writes', 'P1-13 Loop Writes', 'active'),
+                ($3, $2, 'p113-subflow-writes', 'P1-13 Subflow Writes', 'active')`,
+        [flowLoopId, orgA, flowSubId],
+      );
+      await client.query(
+        `INSERT INTO fl_flow_versions (id, org_id, flow_id, version_num, definition_json, content_sha256, published_by)
+         VALUES ($1, $2, $3, 1, $4, 'sha_p113_loop', 'tester'),
+                ($5, $2, $6, 1, $7, 'sha_p113_sub', 'tester')`,
+        [verLoopId, orgA, flowLoopId, JSON.stringify(loopDef), verSubId, flowSubId, JSON.stringify(subflowDef)],
+      );
+
+      for (const [runId, fId, vId, sec] of [
+        ['run_p113_legacy_loop', flowLoopId, verLoopId, 10],
+        ['run_p113_sim_loop', flowLoopId, verLoopId, 11],
+        ['run_p113_live_loop', flowLoopId, verLoopId, 12],
+        ['run_p113_mixed_loop', flowLoopId, verLoopId, 13],
+        ['run_p113_subflow', flowSubId, verSubId, 14],
+      ] as const) {
+        const ts = new Date(Date.UTC(2027, 3, 1, 10, 0, sec));
+        await client.query(
+          `INSERT INTO fl_runs (id, org_id, flow_id, flow_version_id, workflow_id, run_id, status, started_at)
+           VALUES ($1, $2, $3, $4, $5, $6, 'running', $7)`,
+          [runId, orgA, fId, vId, `wf_${runId}`, `temporal_${runId}`, ts],
+        );
+      }
+    });
+
+    const app = createApp({
+      pool,
+      authResolver: createStaticTokenAuthResolver({
+        orgA: { orgId: orgA, actorId: 'op_p113', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      ledgerWebhookResolver: () => null,
+      internalAuthSecret: internalSecret,
+      nowSec: () => fixedNowSec,
+      workflowStarter: {
+        async startWorkflow() {
+          throw new Error('unused');
+        },
+        async signalDecision() {
+          throw new Error('unused');
+        },
+      },
+    });
+
+    const postStep = async (runId: string, body: Json) => {
+      const path = `/internal/runs/${runId}/steps`;
+      const raw = JSON.stringify({ org_id: orgA, run_id: runId, ...body });
+      const res = await app.request(path, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-archway-org-id': orgA,
+          'x-archway-internal-signature': signInternalRequest('POST', path, raw, internalSecret, fixedNowSec),
+        },
+        body: raw,
+      });
+      assert.equal(res.status, 200, `POST ${path} failed: ${await res.clone().text()}`);
+      return (await res.json()) as Json;
+    };
+
+    // 1. Legacy run: simulated top-level query + for_each without child_provenance -> MUST be unknown/unattested!
+    await postStep('run_p113_legacy_loop', {
+      node_id: 'lookup',
+      status: 'succeeded',
+      run_status: 'running',
+      simulated: true,
+      output_json: { items: [{ id: 'a' }], _meta: { simulated: true } },
+    });
+    await postStep('run_p113_legacy_loop', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ synced: true }],
+    });
+
+    const legacyRun = (await (await app.request('/v1/runs/run_p113_legacy_loop', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(legacyRun.provenance_mode, 'unknown');
+    assert.equal((legacyRun.reconciliation_summary as Json).unattested_external_step_count, 1);
+    const legacySteps = ((await (await app.request('/v1/runs/run_p113_legacy_loop/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    const legacyLoopStep = legacySteps.find(s => s.node_id === 'sync_each')!;
+    assert.equal(legacyLoopStep.provenance, 'unattested');
+    assert.deepEqual(legacyLoopStep.output_json, [{ synced: true }]);
+
+    // 2. Patched run: all-simulated child_provenance -> fully_simulated + untouched array output
+    await postStep('run_p113_sim_loop', {
+      node_id: 'lookup',
+      status: 'succeeded',
+      run_status: 'running',
+      simulated: true,
+      output_json: { items: [{ id: 'a' }, { id: 'b' }], _meta: { simulated: true } },
+    });
+    await postStep('run_p113_sim_loop', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ synced: true, _meta: { simulated: true } }, { synced: true, _meta: { simulated: true } }],
+      child_provenance: { simulated_count: 2, live_count: 0, unattested_count: 0 },
+    });
+    const simRun = (await (await app.request('/v1/runs/run_p113_sim_loop', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(simRun.provenance_mode, 'fully_simulated');
+    assert.equal((simRun.reconciliation_summary as Json).simulated_step_count, 2);
+    assert.equal((simRun.reconciliation_summary as Json).live_step_count, 0);
+    assert.equal((simRun.reconciliation_summary as Json).unattested_external_step_count, 0);
+    const simSteps = ((await (await app.request('/v1/runs/run_p113_sim_loop/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    const simLoopStep = simSteps.find(s => s.node_id === 'sync_each')!;
+    assert.equal(simLoopStep.provenance, 'simulated');
+    assert.equal(simLoopStep.simulated, true);
+    assert.equal(Array.isArray(simLoopStep.output_json), true);
+
+    // 3. Patched run: live child_provenance with simulated lookup -> mixed
+    await postStep('run_p113_live_loop', {
+      node_id: 'lookup',
+      status: 'succeeded',
+      run_status: 'running',
+      simulated: true,
+      output_json: { items: [{ id: 'a' }], _meta: { simulated: true } },
+    });
+    await postStep('run_p113_live_loop', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ synced: true, id: 'erp_99' }],
+      child_provenance: { simulated_count: 0, live_count: 1, unattested_count: 0 },
+    });
+    const liveRun = (await (await app.request('/v1/runs/run_p113_live_loop', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(liveRun.provenance_mode, 'mixed');
+    assert.equal((liveRun.reconciliation_summary as Json).live_step_count, 1);
+    assert.equal((liveRun.reconciliation_summary as Json).simulated_step_count, 1);
+    const liveSteps = ((await (await app.request('/v1/runs/run_p113_live_loop/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    assert.equal(liveSteps.find(s => s.node_id === 'sync_each')!.provenance, 'live');
+
+    // 4. Patched run: mixed child_provenance inside loop alone -> mixed + discovered in /v1/runs/reconciliation
+    await postStep('run_p113_mixed_loop', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ synced: true, _meta: { simulated: true } }, { synced: true, id: 'erp_100' }],
+      child_provenance: { simulated_count: 1, live_count: 1, unattested_count: 0 },
+    });
+    const mixedRun = (await (await app.request('/v1/runs/run_p113_mixed_loop', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(mixedRun.provenance_mode, 'mixed');
+    assert.equal(mixedRun.has_simulated_steps, true);
+
+    // 5. External subflow without child_provenance -> unknown/unattested
+    await postStep('run_p113_subflow', {
+      node_id: 'lookup',
+      status: 'succeeded',
+      run_status: 'running',
+      simulated: true,
+      output_json: { _meta: { simulated: true } },
+    });
+    await postStep('run_p113_subflow', {
+      node_id: 'invoke_writer',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { status: 'succeeded', output: { ok: true } },
+    });
+    const subRun = (await (await app.request('/v1/runs/run_p113_subflow', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(subRun.provenance_mode, 'unknown');
+    assert.equal((subRun.reconciliation_summary as Json).unattested_external_step_count, 1);
+    const subSteps = ((await (await app.request('/v1/runs/run_p113_subflow/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    assert.equal(subSteps.find(s => s.node_id === 'invoke_writer')!.provenance, 'unattested');
+
+    // Discovery endpoint surfaces legacy unknown loop, live-in-loop mixed run, and mixed-in-loop run (excludes fully_simulated)
+    const reconRes = (await (await app.request('/v1/runs/reconciliation?flow=p113-loop-writes', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[] };
+    const reconIds = new Set(reconRes.runs.map(r => String(r.id)));
+    assert.equal(reconIds.has('run_p113_legacy_loop'), true);
+    assert.equal(reconIds.has('run_p113_live_loop'), true);
+    assert.equal(reconIds.has('run_p113_mixed_loop'), true);
+    assert.equal(reconIds.has('run_p113_sim_loop'), false);
+  } finally {
+    await close();
+  }
+});

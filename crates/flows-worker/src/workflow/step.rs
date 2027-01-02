@@ -150,6 +150,7 @@ pub(super) struct Step<'a> {
     pub(super) action_id: Option<String>,
     pub(super) receipt_id: Option<String>,
     pub(super) simulated: bool,
+    pub(super) child_provenance: Option<super::children::ChildProvenance>,
     pub(super) compensations: Compensations,
     pub(super) completed_action_ids: ActionIds,
     pub(super) failure_cause: Option<String>,
@@ -182,6 +183,7 @@ impl<'a> Step<'a> {
             action_id: None,
             receipt_id: None,
             simulated: false,
+            child_provenance: None,
             compensations: Compensations::default(),
             completed_action_ids: ActionIds::default(),
             failure_cause: None,
@@ -368,6 +370,13 @@ impl<'a> Step<'a> {
         }
         if self.simulated {
             body["simulated"] = Value::Bool(true);
+        }
+        if let Some(child_provenance) = self.child_provenance {
+            body["child_provenance"] = json!({
+                "simulated_count": child_provenance.simulated_count,
+                "live_count": child_provenance.live_count,
+                "unattested_count": child_provenance.unattested_count,
+            });
         }
         let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
         if let Some(value) = fields.get_mut("output_json") {

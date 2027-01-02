@@ -344,11 +344,13 @@ function apiStep(row: ApiRecord): StudioRunStep {
   const rawOutput = row.output_json !== undefined ? row.output_json : row.output;
   const provenance = apiStepProvenance(row.provenance);
   const simulated =
-    provenance === 'simulated' || row.simulated === true || hasSimulatedOutputMarker(rawOutput)
-      ? true
-      : provenance === 'live' || row.simulated === false
-        ? false
-        : undefined;
+    provenance === 'unattested' || provenance === 'internal'
+      ? undefined
+      : provenance === 'simulated' || row.simulated === true || hasSimulatedOutputMarker(rawOutput)
+        ? true
+        : provenance === 'live' || row.simulated === false
+          ? false
+          : undefined;
   return {
     ...(str(row.id) ? { id: String(row.id) } : {}),
     nodeId: String(row.node_id ?? ''),
@@ -571,6 +573,18 @@ function validateReconciliationDiscoveryRun(run: unknown): ApiRecord {
       null,
     );
   }
+  const validateOptionalPartitionCount = (value: unknown, field: string): number | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new FlowsApiError(
+        `Reconciliation discovery response has an invalid ${field} count.`,
+        502,
+        null,
+      );
+    }
+    return value;
+  };
+
   for (const summary of [
     ...(hasSnakeSummary ? [run.reconciliation_summary as ApiRecord] : []),
     ...(hasCamelSummary ? [run.reconciliationSummary as ApiRecord] : []),
@@ -581,15 +595,83 @@ function validateReconciliationDiscoveryRun(run: unknown): ApiRecord {
     const resolvedSnake = validateReconciliationIssueList(summary.resolved_items, true);
     const resolvedCamel = validateReconciliationIssueList(summary.resolvedItems, true);
 
+    const unresolvedCountSnake = validateOptionalPartitionCount(summary.unresolved_count, 'unresolved_count');
+    const unresolvedCountCamel = validateOptionalPartitionCount(summary.unresolvedCount, 'unresolvedCount');
+    const resolvedCountSnake = validateOptionalPartitionCount(summary.resolved_count, 'resolved_count');
+    const resolvedCountCamel = validateOptionalPartitionCount(summary.resolvedCount, 'resolvedCount');
+
+    if (
+      unresolvedCountSnake !== undefined &&
+      unresolvedCountCamel !== undefined &&
+      unresolvedCountSnake !== unresolvedCountCamel
+    ) {
+      throw new FlowsApiError(
+        'Reconciliation discovery response has inconsistent unresolved_count values.',
+        502,
+        null,
+      );
+    }
+    if (
+      resolvedCountSnake !== undefined &&
+      resolvedCountCamel !== undefined &&
+      resolvedCountSnake !== resolvedCountCamel
+    ) {
+      throw new FlowsApiError(
+        'Reconciliation discovery response has inconsistent resolved_count values.',
+        502,
+        null,
+      );
+    }
+
+    const unresolvedCount = unresolvedCountSnake ?? unresolvedCountCamel;
+    const resolvedCount = resolvedCountSnake ?? resolvedCountCamel;
+
     validateIssueKeySetsEqual(unresolvedSnake, unresolvedCamel, 'unresolved_items');
     validateIssueKeySetsEqual(resolvedSnake, resolvedCamel, 'resolved_items');
     validateIssueKeySetsDisjoint(unresolvedSnake ?? unresolvedCamel, resolvedSnake ?? resolvedCamel);
+
+    const hasPartitionLists =
+      unresolvedSnake !== undefined ||
+      unresolvedCamel !== undefined ||
+      resolvedSnake !== undefined ||
+      resolvedCamel !== undefined;
+    const hasPositivePartitionCounts =
+      (unresolvedCount ?? 0) > 0 || (resolvedCount ?? 0) > 0;
+
+    if ((hasPartitionLists || hasPositivePartitionCounts) && items === undefined) {
+      throw new FlowsApiError(
+        'Reconciliation discovery response includes partitioned issue lists or counts without canonical items.',
+        502,
+        null,
+      );
+    }
 
     if (items) {
       validateSubsetMatchesItems(items, unresolvedSnake, false, 'unresolved_items');
       validateSubsetMatchesItems(items, unresolvedCamel, false, 'unresolvedItems');
       validateSubsetMatchesItems(items, resolvedSnake, true, 'resolved_items');
       validateSubsetMatchesItems(items, resolvedCamel, true, 'resolvedItems');
+
+      let expectedUnresolved = 0;
+      let expectedResolved = 0;
+      for (const isResolved of items.values()) {
+        if (isResolved) expectedResolved += 1;
+        else expectedUnresolved += 1;
+      }
+      if (unresolvedCount !== undefined && unresolvedCount !== expectedUnresolved) {
+        throw new FlowsApiError(
+          'Reconciliation discovery response has unresolved_count that does not match items.',
+          502,
+          null,
+        );
+      }
+      if (resolvedCount !== undefined && resolvedCount !== expectedResolved) {
+        throw new FlowsApiError(
+          'Reconciliation discovery response has resolved_count that does not match items.',
+          502,
+          null,
+        );
+      }
     }
   }
   return run;

@@ -223,22 +223,28 @@ import {
   RECONCILIATION_INTERNAL_STEP_TYPES,
   RECONCILIATION_RESOLUTIONS_NAMESPACE,
   SIMULATED_STEPS_NAMESPACE,
+  STEP_CHILD_PROVENANCE_NAMESPACE,
   classifyPersistedStepProvenance,
   collectDefinitionGraphFacts,
   decodeReconciliationCursor,
   encodeReconciliationCursor,
   extractSimulatedStepIds,
+  extractStepChildProvenanceMap,
   isSimulatedStepOutput,
   issueMatchesRequestedStepId,
   liveStepOutputSql,
   normalizeStepRow,
+  outputChildProvenanceSql,
   parseReconciliationResolutions,
+  parseStepChildProvenance,
   paymentReconciliationStepSql,
+  resolveDefinitionStepScope,
   runHasActiveFinancialIssue,
   runHasReconciliationAttention,
   selectRunTimestampIso,
   simulatedStepOutputSql,
   summarizeRunReconciliation,
+  type StepChildProvenance,
   type PersistedStepProvenance,
   type PersistedStepProvenanceInput,
   type ReconciliationCursor,
@@ -1872,6 +1878,45 @@ async function persistSimulatedStepIdsInTx(
            ),
            updated_at = now()`,
     [orgId, SIMULATED_STEPS_NAMESPACE, runRecordId, JSON.stringify(patch)],
+  );
+}
+async function loadStepChildProvenanceInTx(
+  client: PoolClient,
+  runRecordId: string,
+): Promise<Map<string, StepChildProvenance>> {
+  const row = await client.query<{ value_json: unknown }>(
+    'SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2',
+    [STEP_CHILD_PROVENANCE_NAMESPACE, runRecordId],
+  );
+  return extractStepChildProvenanceMap(row.rows[0]?.value_json);
+}
+
+async function persistStepChildProvenanceInTx(
+  client: PoolClient,
+  orgId: string,
+  runRecordId: string,
+  entries: ReadonlyArray<readonly [string, StepChildProvenance]>,
+): Promise<void> {
+  const patch: Record<string, { simulated_count: number; live_count: number; unattested_count: number }> = {};
+  for (const [stepId, prov] of entries) {
+    if (!stepId) continue;
+    patch[stepId] = {
+      simulated_count: prov.simulatedCount,
+      live_count: prov.liveCount,
+      unattested_count: prov.unattestedCount,
+    };
+  }
+  if (Object.keys(patch).length === 0) return;
+  await client.query(
+    `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+     VALUES ($1,$2,$3,jsonb_build_object('steps', $4::jsonb),NULL)
+     ON CONFLICT (org_id,namespace,key) DO UPDATE
+       SET value_json = jsonb_build_object(
+             'steps',
+             COALESCE(fl_state_kv.value_json->'steps', '{}'::jsonb) || (EXCLUDED.value_json->'steps')
+           ),
+           updated_at = now()`,
+    [orgId, STEP_CHILD_PROVENANCE_NAMESPACE, runRecordId, JSON.stringify(patch)],
   );
 }
 function isPinCleared(value: unknown): boolean {
@@ -5144,6 +5189,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
                   ${simulatedStepOutputSql('output_json')} AS output_simulated,
                   ${liveStepOutputSql('output_json')} AS output_live,
+                  ${outputChildProvenanceSql('output_json')} AS output_child_provenance,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1
          ),
@@ -5158,6 +5204,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 output_bytes,
                 output_simulated,
                 output_live,
+                output_child_provenance,
                 CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                 CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                 ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
@@ -5165,6 +5212,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
       );
       const simulatedStepIds = await loadSimulatedStepIdsInTx(client, String(run.rows[0].id));
+      const stepChildProvenance = await loadStepChildProvenanceInTx(client, String(run.rows[0].id));
       let definitionJson: unknown = null;
       if (typeof run.rows[0].flow_version_id === 'string' && run.rows[0].flow_version_id.length > 0) {
         const verRes = await client.query<{ definition_json: unknown }>(
@@ -5173,12 +5221,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         );
         definitionJson = verRes.rows[0]?.definition_json ?? null;
       }
-      return { rows: stepsRes.rows, simulatedStepIds, definitionJson };
+      return { rows: stepsRes.rows, simulatedStepIds, stepChildProvenance, definitionJson };
     });
     if (!result || expired()) return null;
-    const { triggerId, nodesById } = collectDefinitionGraphFacts(result.definitionJson);
+    const graphFacts = collectDefinitionGraphFacts(result.definitionJson);
+    const { nodesById } = graphFacts;
     const anyMatchedByRowId = result.rows.some(
       row => typeof row.id === 'string' && row.id.length > 0 && result.simulatedStepIds.has(row.id),
+    );
+    const anyChildProvMatchedByRowId = result.rows.some(
+      row => typeof row.id === 'string' && row.id.length > 0 && result.stepChildProvenance.has(row.id),
     );
     const stepsEncoder = new TextEncoder();
     let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
@@ -5188,18 +5240,22 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const stepId = typeof row.id === 'string' ? row.id : '';
       const nodeId = typeof row.node_id === 'string' ? row.node_id : '';
       const defNode = nodeId ? nodesById.get(nodeId) : undefined;
-      const isExternal = defNode
-        ? RECONCILIATION_EXTERNAL_STEP_TYPES.has(defNode.type) || defNode.tool !== null
-        : nodeId !== triggerId;
-      const isInternalOnly = defNode
-        ? !isExternal && RECONCILIATION_INTERNAL_STEP_TYPES.has(defNode.type)
-        : triggerId !== null && nodeId === triggerId;
+      const { isInternalOnly, isExternalCapableComposite } = resolveDefinitionStepScope(
+        nodeId,
+        graphFacts,
+      );
       const isSimOverride =
         (stepId.length > 0 && result.simulatedStepIds.has(stepId)) ||
         (!anyMatchedByRowId && nodeId.length > 0 && result.simulatedStepIds.has(nodeId));
+      const childProvenance =
+        (stepId.length > 0 ? result.stepChildProvenance.get(stepId) : undefined) ??
+        (!anyChildProvMatchedByRowId && nodeId.length > 0 ? result.stepChildProvenance.get(nodeId) : undefined) ??
+        parseStepChildProvenance(row.output_child_provenance);
       // Compute canonical step provenance BEFORE detail-response budget truncation strips oversized output_json.
       const clean = normalizeStepRow(row, isSimOverride, {
         isInternalOnly,
+        isExternalCapableComposite,
+        ...(childProvenance !== null ? { childProvenance } : {}),
         ...(typeof row.has_output_json === 'boolean' ? { hasNonNullOutputJson: row.has_output_json } : {}),
         ...(typeof row.output_live === 'boolean' ? { hasLiveMarker: row.output_live } : {}),
       });
@@ -5596,6 +5652,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                WHERE sk.org_id = r.org_id AND sk.namespace = $2 AND sk.key = r.id
                  AND jsonb_typeof(sk.value_json->'step_ids') = 'object'
                LIMIT 1) AS simulated_step_ids,
+              (SELECT cp.value_json->'steps'
+               FROM fl_state_kv cp
+               WHERE cp.org_id = r.org_id AND cp.namespace = $4 AND cp.key = r.id
+                 AND jsonb_typeof(cp.value_json->'steps') = 'object'
+               LIMIT 1) AS step_child_provenance,
               (SELECT rk.value_json
                FROM fl_state_kv rk
                WHERE rk.org_id = r.org_id AND rk.namespace = $3 AND rk.key = r.id
@@ -5705,7 +5766,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                       s.output_json->>'tool'
                     ) ELSE NULL END,
                     'out_simulated_marker', ${simulatedStepOutputSql('s.output_json')},
-                    'out_live_marker', ${liveStepOutputSql('s.output_json')}
+                    'out_live_marker', ${liveStepOutputSql('s.output_json')},
+                    'out_child_provenance', ${outputChildProvenanceSql('s.output_json')}
                   )
                   ORDER BY s.started_at ASC NULLS LAST, s.attempt ASC, s.node_id ASC
                 )
@@ -5729,7 +5791,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
        JOIN fl_flows f ON f.org_id = r.org_id AND f.id = r.flow_id
        LEFT JOIN fl_flow_versions v ON v.org_id = r.org_id AND v.flow_id = r.flow_id AND v.id = r.flow_version_id
        WHERE r.id = ANY($1::text[])`,
-      [runIds, SIMULATED_STEPS_NAMESPACE, RECONCILIATION_RESOLUTIONS_NAMESPACE],
+      [runIds, SIMULATED_STEPS_NAMESPACE, RECONCILIATION_RESOLUTIONS_NAMESPACE, STEP_CHILD_PROVENANCE_NAMESPACE],
     );
 
   // `runs` are already masked, so a run that reads as finished never offers an approval.
@@ -5866,6 +5928,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                      AND sk.value_json->'step_ids' <> '{}'::jsonb
                  )
                  OR EXISTS (
+                   SELECT 1 FROM fl_state_kv cp
+                   WHERE cp.org_id = masked.org_id AND cp.namespace = $11 AND cp.key = masked.id
+                     AND jsonb_typeof(cp.value_json->'steps') = 'object'
+                     AND cp.value_json->'steps' <> '{}'::jsonb
+                 )
+                 OR EXISTS (
                    SELECT 1 FROM fl_run_steps s
                    WHERE s.org_id = masked.org_id AND s.run_record_id = masked.id
                      AND (
@@ -5933,6 +6001,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             cursorStartedAt,
             cursorId,
             financialOnly,
+            STEP_CHILD_PROVENANCE_NAMESPACE,
           ],
         ),
       );
@@ -17988,7 +18057,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
     if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     const namespace = c.req.param('namespace'); const key = c.req.param('key');
-    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === SIMULATED_STEPS_NAMESPACE || namespace === RECONCILIATION_RESOLUTIONS_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === SIMULATED_STEPS_NAMESPACE || namespace === STEP_CHILD_PROVENANCE_NAMESPACE || namespace === RECONCILIATION_RESOLUTIONS_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(namespace) || !nonempty(key) || namespace.length > 128 || key.length > 128) return invalid('Invalid state key');
     const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     if (c.req.method === 'GET') {
@@ -18146,7 +18215,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!Array.isArray(steps) || steps.length === 0 || steps.length > 64 || !steps.every(object)) return invalid('Invalid steps');
     const allowedRunStatuses = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled']);
     const allowedStepStatuses = new Set([...allowedRunStatuses, 'skipped']);
-    const records: { body: ObjectValue; nodeId: string; attempt: number; simulated: boolean }[] = [];
+    const records: { body: ObjectValue; nodeId: string; attempt: number; simulated: boolean; childProvenance: StepChildProvenance | null }[] = [];
     for (const step of steps) {
       if ((step.org_id !== undefined && step.org_id !== orgId) || (step.run_id !== undefined && step.run_id !== body.run_id)) return unauthorized();
       if (!nonempty(step.node_id) || step.node_id.length > 128 || typeof step.status !== 'string' || !allowedStepStatuses.has(step.status)) return invalid('Invalid step');
@@ -18154,8 +18223,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const attempt = step.attempt ?? 1;
       if (!Number.isSafeInteger(attempt) || typeof attempt !== 'number' || attempt < 1) return invalid('Invalid attempt');
       if (step.simulated !== undefined && typeof step.simulated !== 'boolean') return invalid('Invalid simulated');
+      let childProvenance: StepChildProvenance | null = null;
+      if (step.child_provenance !== undefined && step.child_provenance !== null) {
+        childProvenance = parseStepChildProvenance(step.child_provenance);
+        if (!childProvenance) return invalid('Invalid child_provenance');
+      }
       const simulated = step.simulated === true || (step.simulated !== false && isSimulatedStepOutput(step.output_json));
-      records.push({ body: step, nodeId: step.node_id, attempt, simulated });
+      records.push({ body: step, nodeId: step.node_id, attempt, simulated, childProvenance });
     }
     const result = await withCallbackCommitTx(orgId, async (client) => {
       const run = await lookupRun(client, c.req.param('runId'));
@@ -18298,6 +18372,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       };
       const simulatedStepIdsToPersist: string[] = [];
+      const childProvenanceToPersist: Array<readonly [string, StepChildProvenance]> = [];
       const hasMixedApprovalTransitions =
         records.some(r => r.body.status === 'waiting_approval') &&
         records.some(r => r.body.status !== 'waiting_approval' && r.body.run_status === 'waiting_approval');
@@ -18364,10 +18439,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
         }
         let bulkEnteredStepApproval = false;
-        for (const { body: record, nodeId, attempt, simulated } of records) {
+        for (const { body: record, nodeId, attempt, simulated, childProvenance } of records) {
           const hit = appliedByKey.get(`${nodeId}\0${attempt}`);
           if (!hit) continue;
           if (simulated) simulatedStepIdsToPersist.push(hit.id);
+          if (childProvenance) childProvenanceToPersist.push([hit.id, childProvenance]);
           if (record.status === 'waiting_approval' && hit.prev_status !== 'waiting_approval') {
             await stampApprovalEnteredInTx(hit.id);
             bulkEnteredStepApproval = true;
@@ -18382,7 +18458,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           await applyRunTransition(record, nodeId);
         }
       } else {
-        for (const { body: record, nodeId, attempt, simulated } of records) {
+        for (const { body: record, nodeId, attempt, simulated, childProvenance } of records) {
           const step = await client.query<ObjectValue>(
             `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz,${batch ? 'clock_timestamp()' : 'now()'}),$16)
@@ -18415,6 +18491,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           if (simulated && typeof step.rows[0].id === 'string') {
             simulatedStepIdsToPersist.push(step.rows[0].id);
           }
+          if (childProvenance && typeof step.rows[0].id === 'string') {
+            childProvenanceToPersist.push([step.rows[0].id, childProvenance]);
+          }
           const enteredStepApproval =
             record.status === 'waiting_approval' &&
             step.rows[0].prev_status !== 'waiting_approval' &&
@@ -18433,6 +18512,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       if (simulatedStepIdsToPersist.length > 0) {
         await persistSimulatedStepIdsInTx(client, orgId, String(runRow.id), simulatedStepIdsToPersist);
+      }
+      if (childProvenanceToPersist.length > 0) {
+        await persistStepChildProvenanceInTx(client, orgId, String(runRow.id), childProvenanceToPersist);
       }
       let savedStepSimulated = false;
       if (!batch && savedStep) {

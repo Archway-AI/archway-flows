@@ -754,6 +754,8 @@ async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> Workflo
     };
     let mut results = Vec::with_capacity(items.len());
     let mut data = input.data;
+    let body_has_external = body_has_external_capable_nodes(&body.nodes);
+    let mut child_provenance = ChildProvenance::default();
     for (local_idx, item) in items.into_iter().enumerate() {
         let index = input
             .start_index
@@ -769,6 +771,9 @@ async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> Workflo
         let steps = data["steps"]
             .as_object_mut()
             .ok_or_else(|| termination(INVALID))?;
+        if body_has_external {
+            record_iteration_provenance(&body.nodes, steps, &mut child_provenance);
+        }
         for node in &body.nodes {
             steps.remove(&node.id);
         }
@@ -779,30 +784,261 @@ async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> Workflo
         .await
         .map_err(|code| child_termination(ctx, code))?;
     let completed = ctx.state(|s| s.flow().completed_action_ids.clone());
-    if completed.is_empty() || !ctx.patched(GOVERNED_TERMINAL_V1_PATCH) {
+    let has_completed = !completed.is_empty() && ctx.patched(GOVERNED_TERMINAL_V1_PATCH);
+    let include_provenance = body_has_external && ctx.patched(FOR_EACH_CHILD_PROVENANCE_V1_PATCH);
+    if !has_completed && !include_provenance {
         return Ok(items);
+    }
+    if include_provenance {
+        let empty = ActionIds::default();
+        return Ok(seal_batch_with_provenance(
+            items,
+            if has_completed { &completed } else { &empty },
+            Some(child_provenance),
+        ));
     }
     Ok(seal_batch(items, &completed))
 }
 
+pub(super) const FOR_EACH_CHILD_PROVENANCE_V1_PATCH: &str = "for_each_child_provenance_v1";
 const GOVERNED_BATCH: &str = "$governedBatch";
+const CHILD_PROVENANCE_FIELD: &str = "childProvenance";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ChildProvenance {
+    #[serde(default)]
+    pub(super) simulated_count: u64,
+    #[serde(default)]
+    pub(super) live_count: u64,
+    #[serde(default)]
+    pub(super) unattested_count: u64,
+}
+
+impl ChildProvenance {
+    fn merge(&mut self, other: Self) {
+        self.simulated_count = self.simulated_count.saturating_add(other.simulated_count);
+        self.live_count = self.live_count.saturating_add(other.live_count);
+        self.unattested_count = self.unattested_count.saturating_add(other.unattested_count);
+    }
+}
+
+fn json_nodes_have_external_capable(nodes: &[Value], depth: usize) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    for raw in nodes {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        if obj
+            .get("tool")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.trim().is_empty())
+        {
+            return true;
+        }
+        match obj.get("type").and_then(Value::as_str) {
+            Some(
+                "connect_tool" | "refresh_entity" | "http_request" | "query" | "approval" | "llm"
+                | "agent" | "agent_loop" | "cli",
+            ) => return true,
+            Some("for_each") => match obj.get("body") {
+                Some(Value::Array(arr)) => {
+                    if json_nodes_have_external_capable(arr, depth + 1) {
+                        return true;
+                    }
+                }
+                Some(Value::Object(body)) => {
+                    if body
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| json_nodes_have_external_capable(arr, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+                _ => return true,
+            },
+            Some("subflow") => {
+                let inline_nodes = obj
+                    .get("definition")
+                    .and_then(|d| d.get("nodes"))
+                    .and_then(Value::as_array)
+                    .or_else(|| {
+                        obj.get("subflow")
+                            .and_then(|s| s.get("nodes"))
+                            .and_then(Value::as_array)
+                    });
+                match inline_nodes {
+                    Some(arr) => {
+                        if json_nodes_have_external_capable(arr, depth + 1) {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn node_is_external_capable(node: &NodeSpec, depth: usize) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    match &node.kind {
+        NodeKind::ConnectTool { .. }
+        | NodeKind::Query { .. }
+        | NodeKind::RefreshEntity { .. }
+        | NodeKind::Approval { .. }
+        | NodeKind::HttpRequest { .. }
+        | NodeKind::Agent { .. }
+        | NodeKind::AgentLoop(_)
+        | NodeKind::Llm(_)
+        | NodeKind::Cli { .. } => true,
+        NodeKind::ForEach { body, .. } => match body {
+            Some(InlineBody::Sequence(nodes)) | Some(InlineBody::Graph { nodes, .. }) => {
+                nodes.iter().any(|n| node_is_external_capable(n, depth + 1))
+            }
+            None => true,
+        },
+        NodeKind::Subflow(config) => {
+            let inline_nodes = config
+                .get("definition")
+                .and_then(|d| d.get("nodes"))
+                .and_then(Value::as_array)
+                .or_else(|| {
+                    config
+                        .get("subflow")
+                        .and_then(|s| s.get("nodes"))
+                        .and_then(Value::as_array)
+                });
+            match inline_nodes {
+                Some(arr) => json_nodes_have_external_capable(arr, depth + 1),
+                None => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn body_has_external_capable_nodes(nodes: &[NodeSpec]) -> bool {
+    nodes.iter().any(|node| node_is_external_capable(node, 0))
+}
+
+fn is_simulated_runtime_mode(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "demo" | "simulated" | "dry_run" | "shadow"
+        )
+    })
+}
+
+fn is_simulated_output_value(value: Option<&Value>) -> bool {
+    let Some(Value::Object(map)) = value else {
+        return false;
+    };
+    if map.get("simulated") == Some(&Value::Bool(true))
+        || map.get("shadow") == Some(&Value::Bool(true))
+        || map.get("dryRun") == Some(&Value::Bool(true))
+        || is_simulated_runtime_mode(map.get("runtimeMode"))
+        || is_simulated_runtime_mode(map.get("runtime_mode"))
+    {
+        return true;
+    }
+    for meta_key in ["_meta", "meta"] {
+        if let Some(Value::Object(meta)) = map.get(meta_key)
+            && (meta.get("simulated") == Some(&Value::Bool(true))
+                || is_simulated_runtime_mode(meta.get("runtimeMode"))
+                || is_simulated_runtime_mode(meta.get("runtime_mode")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_iteration_provenance(
+    nodes: &[NodeSpec],
+    steps: &serde_json::Map<String, Value>,
+    provenance: &mut ChildProvenance,
+) {
+    for node in nodes {
+        let Some(entry) = steps.get(&node.id) else {
+            continue;
+        };
+        if !node_is_external_capable(node, 0) {
+            continue;
+        }
+        if matches!(node.kind, NodeKind::ForEach { .. } | NodeKind::Subflow(_)) {
+            provenance.unattested_count = provenance.unattested_count.saturating_add(1);
+            continue;
+        }
+        if entry.get("error").is_some() {
+            provenance.unattested_count = provenance.unattested_count.saturating_add(1);
+            continue;
+        }
+        let out = entry.get("output");
+        if out
+            .and_then(Value::as_object)
+            .is_some_and(|obj| obj.contains_key("$blobRef"))
+        {
+            provenance.unattested_count = provenance.unattested_count.saturating_add(1);
+        } else if is_simulated_output_value(out) {
+            provenance.simulated_count = provenance.simulated_count.saturating_add(1);
+        } else if out.is_some_and(|v| !v.is_null()) {
+            provenance.live_count = provenance.live_count.saturating_add(1);
+        } else {
+            provenance.unattested_count = provenance.unattested_count.saturating_add(1);
+        }
+    }
+}
 
 fn seal_batch(items: Value, completed: &ActionIds) -> Value {
+    seal_batch_with_provenance(items, completed, None)
+}
+
+fn seal_batch_with_provenance(
+    items: Value,
+    completed: &ActionIds,
+    child_provenance: Option<ChildProvenance>,
+) -> Value {
     let mut batch = json!({"items": items});
     completed.seal_into(&mut batch);
+    if let Some(provenance) = child_provenance
+        && let Some(fields) = batch.as_object_mut()
+    {
+        fields.insert(CHILD_PROVENANCE_FIELD.into(), json!(provenance));
+    }
     json!({GOVERNED_BATCH: batch})
 }
 
+#[cfg(test)]
 fn open_batch(value: Value) -> StepResult<(Value, ActionIds)> {
+    let (items, completed, _) = open_batch_with_provenance(value)?;
+    Ok((items, completed))
+}
+
+fn open_batch_with_provenance(
+    value: Value,
+) -> StepResult<(Value, ActionIds, Option<ChildProvenance>)> {
     let Value::Object(mut sealed) = value else {
-        return Ok((value, ActionIds::default()));
+        return Ok((value, ActionIds::default(), None));
     };
     let Some(mut batch) = sealed.remove(GOVERNED_BATCH) else {
-        return Ok((Value::Object(sealed), ActionIds::default()));
+        return Ok((Value::Object(sealed), ActionIds::default(), None));
     };
     let completed = ActionIds::open(&batch).ok_or(INVALID)?;
+    let provenance = match batch.get_mut(CHILD_PROVENANCE_FIELD).map(Value::take) {
+        Some(raw) => Some(serde_json::from_value::<ChildProvenance>(raw).map_err(|_| INVALID)?),
+        None => None,
+    };
     let items = batch.get_mut("items").map(Value::take).ok_or(INVALID)?;
-    Ok((items, completed))
+    Ok((items, completed, provenance))
 }
 
 pub(super) fn after_completed_mutations(
@@ -1052,15 +1288,32 @@ fn wave_failure(outputs: &[Result<Value, ChildFailure>]) -> Option<ChildFailure>
     Some(ChildFailure::evidenced(code, evidence))
 }
 
+#[cfg(test)]
 fn collect_wave(
     outputs: Vec<Result<Value, ChildFailure>>,
     completed: &mut ActionIds,
 ) -> Vec<Result<Value, ChildFailure>> {
+    let mut ignored_provenance = None;
+    collect_wave_with_provenance(outputs, completed, &mut ignored_provenance)
+}
+
+fn collect_wave_with_provenance(
+    outputs: Vec<Result<Value, ChildFailure>>,
+    completed: &mut ActionIds,
+    child_provenance: &mut Option<ChildProvenance>,
+) -> Vec<Result<Value, ChildFailure>> {
     outputs
         .into_iter()
         .map(|output| {
-            let (items, action_ids) = open_batch(output?).map_err(ChildFailure::bare)?;
+            let (items, action_ids, batch_provenance) =
+                open_batch_with_provenance(output?).map_err(ChildFailure::bare)?;
             completed.extend(&action_ids);
+            if let Some(aggregate) = child_provenance.as_mut() {
+                match batch_provenance {
+                    Some(prov) => aggregate.merge(prov),
+                    None => *child_provenance = None,
+                }
+            }
             Ok(items)
         })
         .collect()
@@ -1441,6 +1694,8 @@ impl<W: State> Execution<'_, W> {
         let batches = batch_payloads.len();
         let mut results = Vec::with_capacity(batches);
         let mut completed = ActionIds::default();
+        let mut child_provenance: Option<ChildProvenance> = None;
+        let mut track_child_provenance = false;
         let governed_terminal = || self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH);
         step.input =
             json!({"count":total_count,"batchSize":batch_size,"maxConcurrency":concurrency});
@@ -1449,6 +1704,10 @@ impl<W: State> Execution<'_, W> {
                 Some(b) => b,
                 None => Body::new(self.graph, step.id, body)?,
             };
+            track_child_provenance = body_has_external_capable_nodes(&body.nodes);
+            if track_child_provenance {
+                child_provenance = Some(ChildProvenance::default());
+            }
             let context = match prebuilt_context {
                 Some(c) => c,
                 None => body.context(data)?,
@@ -1559,7 +1818,11 @@ impl<W: State> Execution<'_, W> {
                     });
                     join_all(wave).await
                 };
-                let outputs = collect_wave(raw_outputs, &mut completed);
+                let outputs = collect_wave_with_provenance(
+                    raw_outputs,
+                    &mut completed,
+                    &mut child_provenance,
+                );
                 if let Some(failure) = wave_failure(&outputs) {
                     return Err(fail_wave(step, failure, &completed, governed_terminal));
                 }
@@ -1567,6 +1830,12 @@ impl<W: State> Execution<'_, W> {
             }
         }
         step.completed_action_ids = completed;
+        if track_child_provenance
+            && let Some(provenance) = child_provenance
+            && self.ctx.patched(FOR_EACH_CHILD_PROVENANCE_V1_PATCH)
+        {
+            step.child_provenance = Some(provenance);
+        }
         let value = match ChildOutput::for_each(&self.run.org_id, results) {
             Ok(output) => self.persist_child(output).await,
             Err(code) => Err(code),
@@ -1924,3 +2193,175 @@ fn loop_items(extra: &Config, data: &Value) -> StepResult<Vec<Value>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod child_provenance_tests {
+    use super::*;
+
+    fn parse_nodes(raw: Value) -> Vec<NodeSpec> {
+        serde_json::from_value(raw).expect("valid NodeSpec list")
+    }
+
+    #[test]
+    fn batch_envelope_roundtrips_child_provenance_and_keeps_items_unwrapped() {
+        let items = json!([{"id": "a"}, {"id": "b"}]);
+        let provenance = ChildProvenance {
+            simulated_count: 1,
+            live_count: 1,
+            unattested_count: 0,
+        };
+        let completed = ActionIds::from(vec!["act_1".to_owned()]);
+        let sealed = seal_batch_with_provenance(items.clone(), &completed, Some(provenance));
+        let (opened_items, opened_actions, opened_prov) =
+            open_batch_with_provenance(sealed.clone()).expect("open patched batch");
+        assert_eq!(opened_items, items);
+        assert_eq!(opened_actions, completed);
+        assert_eq!(opened_prov, Some(provenance));
+
+        // Legacy unpatched reader (`open_batch`) still unwraps cleanly.
+        let (legacy_items, legacy_actions) = open_batch(sealed).expect("legacy open_batch");
+        assert_eq!(legacy_items, items);
+        assert_eq!(legacy_actions, completed);
+
+        // Unpatched legacy batch (without childProvenance) yields None -> fail-closed.
+        let unpatched = seal_batch(items.clone(), &completed);
+        let (unpatched_items, _, unpatched_prov) =
+            open_batch_with_provenance(unpatched).expect("open unpatched batch");
+        assert_eq!(unpatched_items, items);
+        assert_eq!(unpatched_prov, None);
+    }
+
+    #[test]
+    fn collect_wave_merges_patched_batches_and_fails_closed_if_any_batch_is_unpatched() {
+        let mut completed = ActionIds::default();
+        let mut aggregate = Some(ChildProvenance::default());
+        let wave = vec![
+            Ok(seal_batch_with_provenance(
+                json!([{"ok": 1}]),
+                &ActionIds::default(),
+                Some(ChildProvenance {
+                    simulated_count: 2,
+                    live_count: 0,
+                    unattested_count: 0,
+                }),
+            )),
+            Ok(seal_batch_with_provenance(
+                json!([{"ok": 2}]),
+                &ActionIds::default(),
+                Some(ChildProvenance {
+                    simulated_count: 0,
+                    live_count: 1,
+                    unattested_count: 0,
+                }),
+            )),
+        ];
+        let outputs = collect_wave_with_provenance(wave, &mut completed, &mut aggregate);
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].as_ref().unwrap(), &json!([{"ok": 1}]));
+        assert_eq!(outputs[1].as_ref().unwrap(), &json!([{"ok": 2}]));
+        assert_eq!(
+            aggregate,
+            Some(ChildProvenance {
+                simulated_count: 2,
+                live_count: 1,
+                unattested_count: 0,
+            })
+        );
+
+        // Mixing a legacy unpatched batch into a wave drops aggregate provenance to None.
+        let mut mixed_agg = Some(ChildProvenance::default());
+        let mixed_wave = vec![
+            Ok(seal_batch_with_provenance(
+                json!([{"ok": 1}]),
+                &ActionIds::default(),
+                Some(ChildProvenance {
+                    simulated_count: 1,
+                    live_count: 0,
+                    unattested_count: 0,
+                }),
+            )),
+            Ok(json!([{"ok": 2}])),
+        ];
+        let mixed_out = collect_wave_with_provenance(mixed_wave, &mut completed, &mut mixed_agg);
+        assert_eq!(mixed_out.len(), 2);
+        assert_eq!(mixed_agg, None);
+    }
+
+    #[test]
+    fn iteration_provenance_distinguishes_simulated_live_unattested_and_internal_nodes() {
+        let nodes = parse_nodes(json!([
+            {"id": "shape", "type": "transform", "output": {"x": 1}},
+            {"id": "sim_call", "type": "connect_tool", "tool": "shop_tag", "schemaHash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+            {"id": "live_http", "type": "http_request", "method": "POST", "url": "https://api.example.test/write"},
+            {"id": "blob_http", "type": "http_request", "method": "GET", "url": "https://api.example.test/big"},
+            {"id": "routed_err", "type": "http_request", "method": "POST", "url": "https://api.example.test/fail"},
+            {"id": "nested_sub", "type": "subflow", "flowSlug": "child-writer", "flowVersionId": "v1"}
+        ]));
+        assert!(body_has_external_capable_nodes(&nodes));
+
+        let mut prov = ChildProvenance::default();
+        let steps_map = json!({
+            "shape": {"output": {"x": 1}},
+            "sim_call": {"output": {"_meta": {"simulated": true}, "ok": true}},
+            "live_http": {"output": {"status": 200, "body": {"id": "ch_1"}}},
+            "blob_http": {"output": {"$blobRef": {"sha256": "abc", "bytes": 999999, "orgId": "org_1", "storageKey": "k"}}},
+            "routed_err": {"error": {"code": "HTTP_ERROR", "message": "boom"}},
+            "nested_sub": {"output": {"status": "succeeded", "output": {"ok": true}}}
+        });
+        record_iteration_provenance(&nodes, steps_map.as_object().unwrap(), &mut prov);
+        assert_eq!(
+            prov,
+            ChildProvenance {
+                simulated_count: 1,
+                live_count: 1,
+                unattested_count: 3,
+            }
+        );
+
+        let internal_only = parse_nodes(json!([
+            {"id": "shape", "type": "transform", "output": {"x": 1}},
+            {"id": "done", "type": "noop"}
+        ]));
+        assert!(!body_has_external_capable_nodes(&internal_only));
+    }
+
+    #[test]
+    fn step_build_record_body_emits_child_provenance_without_mutating_output_array() {
+        let run: FlowRunInput = serde_json::from_value(json!({
+            "org_id": "org_1",
+            "flow_slug": "loop-demo",
+            "flow_version_id": "ver_1",
+            "run_record_id": "run_1",
+            "definition": {},
+            "trigger_event": {}
+        }))
+        .unwrap();
+        let mut step = Step::new(&run, "each_item", WorkflowCancellationToken::new());
+        step.child_provenance = Some(ChildProvenance {
+            simulated_count: 2,
+            live_count: 0,
+            unattested_count: 0,
+        });
+        let loop_output = json!([{"ok": true}, {"ok": true}]);
+        let body = step
+            .build_record_body("succeeded", "running", &loop_output, None, || true)
+            .expect("record body");
+        assert_eq!(body["output_json"], loop_output);
+        assert_eq!(
+            body["child_provenance"],
+            json!({
+                "simulated_count": 2,
+                "live_count": 0,
+                "unattested_count": 0
+            })
+        );
+
+        // Unpatched step (child_provenance: None) omits the field entirely.
+        let unpatched = Step::new(&run, "each_item", WorkflowCancellationToken::new());
+        let unpatched_body = unpatched
+            .build_record_body("succeeded", "running", &loop_output, None, || true)
+            .expect("unpatched record body");
+        assert!(unpatched_body.get("child_provenance").is_none());
+        assert_eq!(unpatched_body["output_json"], loop_output);
+    }
+}
