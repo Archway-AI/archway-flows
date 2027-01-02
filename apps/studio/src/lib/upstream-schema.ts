@@ -14,6 +14,11 @@ import type {
   StudioObservedSchemas,
   StudioRunStep,
 } from './types';
+import {
+  allowedWebhookEnvelopeKeys,
+  normalizeExplicitProviderWebhookSample,
+  normalizedWebhookProvider,
+} from './webhook-envelope';
 
 export interface UpstreamPath {
   path: string;
@@ -747,7 +752,10 @@ export function computeUpstreamPaths(
       ? flow.trigger.title.trim()
       : 'Trigger';
     const hasPinnedTrigger = Object.hasOwn(flow.pinData ?? {}, flow.trigger.id);
-    const pinnedTrigger = hasPinnedTrigger ? flow.pinData![flow.trigger.id] : undefined;
+    const rawPinnedTrigger = hasPinnedTrigger ? flow.pinData![flow.trigger.id] : undefined;
+    const pinnedTrigger = hasPinnedTrigger
+      ? normalizeExplicitProviderWebhookSample(flow.trigger, rawPinnedTrigger)
+      : undefined;
     if (flow.trigger.type === 'connections_event') {
       for (const key of ['event_id', 'occurred_at', 'person_id']) {
         const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, key) : undefined;
@@ -776,12 +784,16 @@ export function computeUpstreamPaths(
         }
       }
     } else if (flow.trigger.type === 'webhook') {
-      const providerMeta = typeof flow.trigger.provider === 'string' ? getWebhookProvider(flow.trigger.provider) : undefined;
-      if (providerMeta) {
+      const providerId = normalizedWebhookProvider(flow.trigger);
+      const providerMeta = providerId ? getWebhookProvider(providerId) : undefined;
+      if (providerId) {
+        const allowedKeys = allowedWebhookEnvelopeKeys(providerMeta ?? providerId);
+        const webhookLabel = providerMeta ? `${providerMeta.name} webhook` : triggerLabel;
         const envelopeFields: ReadonlyArray<readonly [string, string]> = [
           ['provider', 'string'],
           ['eventType', 'string'],
-          ...(providerMeta.supportsDeliveryId ? ([['deliveryId', 'string']] as const) : []),
+          ...(allowedKeys.has('deliveryId') ? ([['deliveryId', 'string']] as const) : []),
+          ...(allowedKeys.has('shopDomain') ? ([['shopDomain', 'string']] as const) : []),
           ['receivedAt', 'string'],
           ['verified', 'boolean'],
           ['payload', 'object'],
@@ -790,25 +802,27 @@ export function computeUpstreamPaths(
           const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, key) : undefined;
           add(`trigger.${key}`, 'typed', fieldType, undefined, {
             sourceId: flow.trigger.id,
-            sourceLabel: `${providerMeta.name} webhook`,
+            sourceLabel: webhookLabel,
             fieldLabel: key,
             ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
           });
         }
-        const samplePayload =
-          pinnedTrigger !== undefined && readPath(pinnedTrigger, 'payload') !== undefined
-            ? readPath(pinnedTrigger, 'payload')
-            : providerMeta.samplePayload;
-        const sampleSource: 'pinned' | 'schema' =
-          pinnedTrigger !== undefined && readPath(pinnedTrigger, 'payload') !== undefined ? 'pinned' : 'schema';
-        const inferred = inferJsonSchemaFromSamples([providerMeta.samplePayload]);
-        if (inferred) {
-          schema(inferred, 'trigger.payload', {
-            sourceId: flow.trigger.id,
-            sourceLabel: `${providerMeta.name} webhook`,
-            sampleRoot: samplePayload,
-            sampleSource,
-          });
+        if (providerMeta) {
+          const samplePayload =
+            pinnedTrigger !== undefined && readPath(pinnedTrigger, 'payload') !== undefined
+              ? readPath(pinnedTrigger, 'payload')
+              : providerMeta.samplePayload;
+          const sampleSource: 'pinned' | 'schema' =
+            pinnedTrigger !== undefined && readPath(pinnedTrigger, 'payload') !== undefined ? 'pinned' : 'schema';
+          const inferred = inferJsonSchemaFromSamples([providerMeta.samplePayload]);
+          if (inferred) {
+            schema(inferred, 'trigger.payload', {
+              sourceId: flow.trigger.id,
+              sourceLabel: webhookLabel,
+              sampleRoot: samplePayload,
+              sampleSource,
+            });
+          }
         }
       } else {
         for (const key of ['body', 'headers', 'query']) {
@@ -921,23 +935,7 @@ export function computeUpstreamPaths(
       }
     }
     if (hasPinnedTrigger) {
-      let effectivePinnedTrigger = pinnedTrigger;
-      if (
-        flow.trigger.type === 'webhook' &&
-        typeof flow.trigger.provider === 'string' &&
-        effectivePinnedTrigger &&
-        typeof effectivePinnedTrigger === 'object' &&
-        !Array.isArray(effectivePinnedTrigger) &&
-        Object.hasOwn(effectivePinnedTrigger, 'deliveryId')
-      ) {
-        const providerMeta = getWebhookProvider(flow.trigger.provider);
-        if (providerMeta && !providerMeta.supportsDeliveryId) {
-          const sanitized = { ...(effectivePinnedTrigger as Record<string, unknown>) };
-          delete sanitized.deliveryId;
-          effectivePinnedTrigger = sanitized;
-        }
-      }
-      json(effectivePinnedTrigger, 'trigger', {
+      json(pinnedTrigger, 'trigger', {
         sourceId: flow.trigger.id,
         sourceLabel: triggerLabel,
         sampleSource: 'pinned',

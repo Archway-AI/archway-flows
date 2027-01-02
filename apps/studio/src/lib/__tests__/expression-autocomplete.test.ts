@@ -257,7 +257,7 @@ describe('collectExpressionSuggestions', () => {
           id: 'each_item',
           type: 'for_each',
           title: 'Each line item',
-          items: { $expr: 'trigger.line_items' },
+          items: { $expr: 'trigger.payload.line_items' },
           body: {
             nodes: [
               { id: 'inner_check', type: 'branch', title: 'Check SKU' },
@@ -1606,5 +1606,47 @@ describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root en
     expect(rawPinPaths).not.toContain('trigger.custom_raw');
     expect(rawPinPaths).toContain('trigger.payload.id');
     expect(rawPinPaths).toContain('trigger.payload.custom_raw');
+  });
+
+  it('normalizes explicit webhook trigger pins inside for_each loop sample resolution', () => {
+    const loopFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'stripe-loop-envelope-normalization',
+      title: 'Stripe loop envelope normalization',
+      trigger: { id: 'start', type: 'webhook', provider: 'stripe', eventType: 'customer.subscription.deleted' },
+      nodes: [
+        {
+          id: 'each_leaked',
+          type: 'for_each',
+          items: { $expr: 'trigger.headers' },
+          body: { nodes: [{ id: 'leaked_step', type: 'noop' }], edges: [] },
+        },
+        {
+          id: 'each_item',
+          type: 'for_each',
+          items: { $expr: 'trigger.payload.data.object.items' },
+          body: { nodes: [{ id: 'valid_step', type: 'noop' }], edges: [] },
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'each_leaked' },
+        { from: 'start', port: 'out', to: 'each_item' },
+      ],
+      pinData: {
+        start: {
+          shopDomain: 'leak.myshopify.com',
+          headers: [{ leaked: 'should-not-appear' }],
+          provider: 'stripe',
+          eventType: 'customer.subscription.deleted',
+          payload: { data: { object: { id: 'sub_1', items: [{ price_id: 'price_1' }] } } },
+        },
+      },
+    };
+
+    const leakedPaths = collectExpressionSuggestions(loopFlow, 'leaked_step').map(s => s.path);
+    expect(leakedPaths).not.toContain('loop.item.leaked');
+
+    const validPaths = collectExpressionSuggestions(loopFlow, 'valid_step').map(s => s.path);
+    expect(validPaths).toContain('loop.item.price_id');
   });
 });

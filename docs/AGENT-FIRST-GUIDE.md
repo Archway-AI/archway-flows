@@ -144,36 +144,130 @@ bearer_token_env_var = "COMMERCE_MCP_TOKEN"
 Archway Flows supports three distinct AI step types with strict capability boundaries:
 
 - **`llm`:** Single structured model call with `outputSchema` validation; cannot invoke mutating tools or declare `warrants`.
-- **`agent` / `agent_loop`:** Bounded multi-step tool-using agents executed by `packages/agent-worker` on the `flows-agent` Temporal queue with explicit `allowedTools`, turn/token/timeout/output-byte caps, `outputSchema` enforcement, and Langfuse-compatible OpenTelemetry GenAI spans.
+- **`agent`:** Bounded multi-step tool-using agent (`instructions`, `allowedTools`, `maxSteps`, `timeoutMs`, closed `outputSchema`) executed by `packages/agent-worker` on the `flows-agent` Temporal queue. For governed writes, route an upstream `approval` node's `approved` port into the `agent` node and declare `allowGovernedWrites: true`, `warrantRef`, `schemaHashes`, `sideEffects: "non_idempotent"`, and a dynamic `$expr` `idempotencyKey`.
+- **`agent_loop`:** Bounded multi-turn agent loop (`instructions`, `allowedTools`, `maxTurns`, `maxTokens`, `timeoutMs`, closed `outputSchema`) with explicit `mutationPolicy` (`"read_only"` by default or `"warrant_required"`), per-tool `warrants[tool].{warrantRef, schemaHash}` bindings, and Langfuse-compatible OpenTelemetry GenAI spans.
 
-### Warranted Tool Schema Pins (`warrants[tool].schemaHash`)
+### Warranted `agent` Flow (Approval Gate + `warrantRef` + `schemaHashes`)
 
-By default, `agent` and `agent_loop` nodes run with `mutationPolicy: "read_only"` and `sideEffects: "none"`. To allow a mutating tool call, the flow definition must set `mutationPolicy: "warrant_required"`, `sideEffects: "non_idempotent"`, a dynamic `$expr` `idempotencyKey`, and a `warrants` entry binding **each** mutating tool to an upstream `approval` node and its pinned `connect-tool-digest/v1` schema digest:
+Both `agent` and `agent_loop` nodes require non-empty `instructions`, a positive timeout (`timeoutMs` in milliseconds, `1000..300000`, is accepted identically across the TypeScript validator, Rust/WASM kernel, and worker runtime), and a closed JSON Schema `outputSchema` (`additionalProperties: false`). Below is a complete `archway.flows.definition.v1` workflow for a governed `agent` step gated behind an upstream `approval` node's `approved` edge:
 
 ```json
 {
-  "id": "approve_capture",
-  "type": "approval",
-  "governedTool": "shopify_capture_payment",
-  "governedSchemaHash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "summary": { "$expr": "concat('Approve payment capture for order ', trigger.payload.name)" }
-},
-{
-  "id": "triage_and_capture",
-  "type": "agent_loop",
-  "mutationPolicy": "warrant_required",
-  "sideEffects": "non_idempotent",
-  "idempotencyKey": { "$expr": "concat('capture:', trigger.payload.id)" },
-  "allowedTools": ["shopify_get_order", "shopify_capture_payment"],
-  "warrants": {
-    "shopify_capture_payment": {
-      "warrantRef": { "$expr": "steps.approve_capture.output.warrant" },
-      "schemaHash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    }
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-warranted-agent-capture",
+  "title": "Warranted Agent Payment Capture",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
   },
-  "maxTurns": 4,
-  "maxTokens": 2048,
-  "outputSchema": { "type": "object" }
+  "trigger": {
+    "id": "on_order_created",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": ["orders/create"]
+  },
+  "nodes": [
+    {
+      "id": "approve_capture",
+      "type": "approval",
+      "ledgerAction": "shopify.order.capture_payment",
+      "governedTool": "shopify_capture_payment",
+      "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+      "expiresInSec": 3600,
+      "summary": { "$expr": "concat('Approve payment capture for order ', trigger.payload.name)" }
+    },
+    {
+      "id": "triage_and_capture",
+      "type": "agent",
+      "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+      "allowedTools": ["shopify_get_order", "shopify_capture_payment"],
+      "schemaHashes": {
+        "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+        "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+      },
+      "allowGovernedWrites": true,
+      "warrantRef": { "$expr": "steps.approve_capture.output.warrant" },
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": { "$expr": "concat('capture:', trigger.payload.id)" },
+      "maxSteps": 4,
+      "timeoutMs": 30000,
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "captured": { "type": "boolean" },
+          "summary": { "type": "string" }
+        },
+        "required": ["captured", "summary"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "edges": [
+    { "from": "on_order_created", "port": "out", "to": "approve_capture" },
+    { "from": "approve_capture", "port": "approved", "to": "triage_and_capture" }
+  ]
+}
+```
+
+### Warranted `agent_loop` Flow (`warrants[tool].schemaHash`)
+
+By default, `agent_loop` nodes run with `mutationPolicy: "read_only"` and `sideEffects: "none"`. To allow a mutating tool call, the flow definition must set `mutationPolicy: "warrant_required"`, `sideEffects: "non_idempotent"`, a dynamic `$expr` `idempotencyKey`, and a `warrants` entry binding **each** mutating tool to an upstream `approval` node (routed through its `approved` port) and its pinned `connect-tool-digest/v1` schema digest:
+
+```json
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-warranted-agent-loop-capture",
+  "title": "Warranted Agent Loop Payment Capture",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_order_created",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": ["orders/create"]
+  },
+  "nodes": [
+    {
+      "id": "approve_capture",
+      "type": "approval",
+      "ledgerAction": "shopify.order.capture_payment",
+      "governedTool": "shopify_capture_payment",
+      "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+      "expiresInSec": 3600,
+      "summary": { "$expr": "concat('Approve payment capture for order ', trigger.payload.name)" }
+    },
+    {
+      "id": "triage_and_capture",
+      "type": "agent_loop",
+      "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+      "mutationPolicy": "warrant_required",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": { "$expr": "concat('capture:', trigger.payload.id)" },
+      "allowedTools": ["shopify_get_order", "shopify_capture_payment"],
+      "warrants": {
+        "shopify_capture_payment": {
+          "warrantRef": { "$expr": "steps.approve_capture.output.warrant" },
+          "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+        }
+      },
+      "maxTurns": 4,
+      "maxTokens": 2048,
+      "timeoutMs": 30000,
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "captured": { "type": "boolean" },
+          "summary": { "type": "string" }
+        },
+        "required": ["captured", "summary"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "edges": [
+    { "from": "on_order_created", "port": "out", "to": "approve_capture" },
+    { "from": "approve_capture", "port": "approved", "to": "triage_and_capture" }
+  ]
 }
 ```
 
@@ -191,7 +285,7 @@ Both the TypeScript validator and the Rust/WASM kernel reject any flow where `wa
 Promote agent and write steps progressively without touching live customer state:
 
 - **Zero-write `dry_run`:** Run `pnpm run flows test <file> --dry-run --strict` or `archway_flows_simulate` (`simulatedDecisionPathVerified`, `liveProviderVerified: false`, `0` external writes).
-- **Zero-write `shadow` replay:** Call `archway_flows_shadow_replay` (`POST /v1/runs/:runId/shadow-replay`) to replay recent historical runs against a candidate definition with writes blocked and diff routes, statuses, and suppressed side effects.
+- **Zero-write `shadow` replay:** Call `archway_flows_shadow_replay` (`POST /v1/flows/:slug/shadow-replay` with `{ "runIds": ["..."] }`, optional `definition` or `versionId`, and optional `limit`) to replay recent historical runs against a candidate definition with writes blocked and diff routes, statuses, and suppressed side effects.
 - **Node-level `runMode: "draft" | "manual" | "live"`:** Author individual nodes in `"draft"` (skipped safely at runtime), graduate to `"manual"` (pauses for explicit human confirmation), and promote to `"live"` only after validation.
 
 ### Catching Risky Agent & Write Changes in CI (`diff --fail-on-risk`)
