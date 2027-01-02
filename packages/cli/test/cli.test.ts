@@ -4095,7 +4095,7 @@ test('V28-P1-01 / V28-P1-02 / V28-P2-01: CLI test --dry-run --strict enforces st
     ['blank', JSON.stringify({ instruction: '   ' })],
     ['bom', JSON.stringify({ instruction: '\uFEFF' })],
     ['number', JSON.stringify({ instruction: 42 })],
-  ]) {
+  ] as const) {
     const res = await runStrictCase(
       `v28-bad-instr-${label}`,
       plainAgentFlow({ instructions: { $expr: 'trigger.instruction' } }),
