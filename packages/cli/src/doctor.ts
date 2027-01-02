@@ -4,6 +4,7 @@ import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 import {
   buildFlowsConfigEnvelope,
   evaluateKernelExpr,
@@ -393,25 +394,12 @@ function hasOwnDefinedEnv(env: NodeJS.ProcessEnv, key: string): boolean {
 }
 
 function parseEnvFileValues(raw: string): Map<string, string> {
+  const parsed = parseEnv(raw);
   const values = new Map<string, string>();
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const withoutExport = line.startsWith('export ') ? line.slice(7).trim() : line;
-    const eqIdx = withoutExport.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = withoutExport.slice(0, eqIdx).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    let val = withoutExport.slice(eqIdx + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"') && val.length >= 2) || (val.startsWith("'") && val.endsWith("'") && val.length >= 2)) {
-      val = val.slice(1, -1);
-    } else if (val.startsWith('#')) {
-      val = '';
-    } else {
-      const commentIdx = val.indexOf(' #');
-      if (commentIdx !== -1) val = val.slice(0, commentIdx).trim();
+  for (const [key, value] of Object.entries(parsed)) {
+    if (value !== undefined) {
+      values.set(key, value);
     }
-    values.set(key, val);
   }
   return values;
 }

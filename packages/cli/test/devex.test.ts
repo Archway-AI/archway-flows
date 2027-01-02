@@ -6,8 +6,9 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 import { test } from 'node:test';
-import { scanRawSecrets } from '@archwayai/flows-config';
+import { parseIngressConfig, scanRawSecrets } from '@archwayai/flows-config';
 import { runCli, type CliIo } from '../dist/index.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -1013,4 +1014,130 @@ test('doctor aligns stack port defaults (FLOWS_PG_PORT=5439), respects .env port
   assert.match(absentBadEnvReport.envFile.ingressError ?? '', /ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must contain valid JSON/);
   assert.ok(absentBadEnvReport.remediations.some(r => r.id === 'env_missing_ingress'));
   assert.equal(absentBadEnvRes.out().includes(secretValue), false);
+});
+
+test('doctor matches node:util.parseEnv for quoted .env values with inline # comments (V26-P2-03)', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-doctor-dotenv-comments-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  const envPath = join(workDir, '.env');
+  const baseKeys = [
+    'POSTGRES_ADMIN_PASSWORD=test_pg_admin_password_value_0123456789',
+    'FLOWS_APP_PASSWORD=test_app_password_value_0123456789',
+    'ARCHWAY_FLOWS_INTERNAL_SECRET=test_internal_secret_value_0123456789',
+    'ARCHWAY_FLOWS_BRIDGE_SECRET=test_bridge_secret_value_0123456789',
+    'ARCHWAY_FLOWS_TOKEN=test_flows_token_value_0123456789',
+    'COMMERCE_MCP_TOKEN=test_commerce_mcp_token_value_0123456789',
+  ];
+
+  // 1. Exact Astra v26 reproduction: single-quoted JSON followed by trailing `# demo` comment
+  const exactSecret = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const exactDotenv = [
+    ...baseKeys,
+    `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON='{"org-a":{"orgId":"org_a","webhookSecret":"${exactSecret}"}}' # demo`,
+  ].join('\n') + '\n';
+  await writeFile(envPath, exactDotenv);
+  if (process.platform !== 'win32') await chmod(envPath, 0o600);
+
+  const parsedExact = parseEnv(exactDotenv);
+  assert.deepEqual(parseIngressConfig(parsedExact).ingressResolver('org-a'), {
+    orgId: 'org_a',
+    webhookSecret: exactSecret,
+  });
+
+  const exactRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], exactRes.io), 0);
+  const exactReport = JSON.parse(exactRes.out()) as {
+    envFile: { missingRequiredKeys: string[]; ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.deepEqual(exactReport.envFile.missingRequiredKeys, []);
+  assert.equal(exactReport.envFile.ingressConfigured, true);
+  assert.equal(exactReport.envFile.ingressError, undefined);
+  assert.equal(exactReport.remediations.some(r => r.id === 'env_missing_ingress'), false);
+  assert.equal(exactRes.out().includes(exactSecret), false);
+
+  // Own-property process.env="" still overrides valid quoted .env + trailing `# demo` comment
+  const overrideRes = capture({
+    cwd: workDir,
+    env: { PATH: '', ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: '' },
+  });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], overrideRes.io), 0);
+  const overrideReport = JSON.parse(overrideRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(overrideReport.envFile.ingressConfigured, false);
+  assert.match(overrideReport.envFile.ingressError ?? '', /ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must contain valid JSON/);
+  assert.ok(overrideReport.remediations.some(r => r.id === 'env_missing_ingress'));
+
+  // 2. Single-quoted JSON containing `#` INSIDE the secret + trailing `# demo` comment
+  const hashSecret = 'short#tail_makes_it_at_least_32_bytes_long';
+  const hashJsonDotenv = [
+    ...baseKeys,
+    `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON='{"org-a":{"orgId":"org_a","webhookSecret":"${hashSecret}"}}' # demo`,
+  ].join('\n') + '\n';
+  await writeFile(envPath, hashJsonDotenv);
+
+  const parsedHashJson = parseEnv(hashJsonDotenv);
+  assert.deepEqual(parseIngressConfig(parsedHashJson).ingressResolver('org-a'), {
+    orgId: 'org_a',
+    webhookSecret: hashSecret,
+  });
+
+  const hashJsonRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], hashJsonRes.io), 0);
+  const hashJsonReport = JSON.parse(hashJsonRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(hashJsonReport.envFile.ingressConfigured, true);
+  assert.equal(hashJsonReport.envFile.ingressError, undefined);
+  assert.equal(hashJsonReport.remediations.some(r => r.id === 'env_missing_ingress'), false);
+  assert.equal(hashJsonRes.out().includes(hashSecret), false);
+
+  // 3. Double-quoted values containing `#` inside quotes + trailing `# comment`, plus `export` lines
+  const doubleQuotedSecret = '#hash_inside_double_quotes_0123456789abcdef';
+  const doubleQuotedToken = '#tok_with_#_hash_0123456789abcdef';
+  const doubleQuotedDotenv = [
+    ...baseKeys.filter(k => !k.startsWith('COMMERCE_MCP_TOKEN=')),
+    `COMMERCE_MCP_TOKEN="${doubleQuotedToken}" # trailing comment`,
+    `ARCHWAY_FLOWS_WEBHOOK_SECRET="${doubleQuotedSecret}" # trailing comment`,
+    'FLOWS_API_PORT="4321" # port comment',
+    'FLOWS_STUDIO_PORT="4322#not_a_comment" # trailing comment',
+    "export FLOWS_PG_PORT='5555' # exported single-quoted port",
+  ].join('\n') + '\n';
+  await writeFile(envPath, doubleQuotedDotenv);
+
+  const parsedDouble = parseEnv(doubleQuotedDotenv);
+  assert.equal(parsedDouble.COMMERCE_MCP_TOKEN, doubleQuotedToken);
+  assert.equal(parsedDouble.ARCHWAY_FLOWS_WEBHOOK_SECRET, doubleQuotedSecret);
+  assert.equal(parsedDouble.FLOWS_API_PORT, '4321');
+  assert.equal(parsedDouble.FLOWS_STUDIO_PORT, '4322#not_a_comment');
+  assert.equal(parsedDouble.FLOWS_PG_PORT, '5555');
+  assert.doesNotThrow(() => parseIngressConfig(parsedDouble));
+
+  const doubleRes = capture({
+    cwd: workDir,
+    env: { PATH: '' },
+    doctorProbes: {
+      checkPort: async () => ({ status: 'available' }),
+    },
+  });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--json'], doubleRes.io), 0);
+  const doubleReport = JSON.parse(doubleRes.out()) as {
+    ports: Array<{ service: string; port: number }>;
+    envFile: { missingRequiredKeys: string[]; ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.deepEqual(doubleReport.envFile.missingRequiredKeys, []);
+  assert.equal(doubleReport.envFile.ingressConfigured, true);
+  assert.equal(doubleReport.envFile.ingressError, undefined);
+  assert.equal(doubleReport.remediations.some(r => r.id === 'env_missing_ingress'), false);
+  // Quoted port with trailing comment is stripped -> 4321; `#` inside double quotes is preserved -> invalid port -> default 4102
+  assert.equal(doubleReport.ports.find(p => p.service === 'api')?.port, 4321);
+  assert.equal(doubleReport.ports.find(p => p.service === 'studio')?.port, 4102);
+  assert.equal(doubleReport.ports.find(p => p.service === 'postgres')?.port, 5555);
+  assert.equal(doubleRes.out().includes(doubleQuotedSecret), false);
+  assert.equal(doubleRes.out().includes(doubleQuotedToken), false);
 });
