@@ -1,5 +1,9 @@
 # Render Blueprint for Archway Flows (API, Studio, authenticated TLS Commerce MCP, private Worker, Postgres 18).
 #
+# Image channel: Defaults to `:edge` (the 5-image linux/amd64 + linux/arm64 main channel published by
+# .github/workflows/publish-images.yml on every green main run). Pin `:v0.2.0+` / `:latest` once a
+# stable 5-image release tag is cut, or `:sha-<40-hex>` for an exact commit.
+#
 # Before first live traffic:
 #   1. Apply sql/migrations.json and sql/setup-app-role.sql against the Postgres 18 database
 #      to create the non-privileged flows_app role (NOSUPERUSER NOBYPASSRLS).
@@ -28,7 +32,7 @@ services:
     name: archway-flows-api
     runtime: image
     image:
-      url: ghcr.io/archway-ai/flows-api:latest
+      url: ghcr.io/archway-ai/flows-api:edge
     plan: starter
     healthCheckPath: /readyz
     # NOTE: Render Disks are single-service and cannot be shared between flows-api and flows-worker.
@@ -80,7 +84,7 @@ services:
     name: archway-flows-studio
     runtime: image
     image:
-      url: ghcr.io/archway-ai/flows-studio:latest
+      url: ghcr.io/archway-ai/flows-studio:edge
     plan: starter
     healthCheckPath: /api/health
     envVars:
@@ -122,7 +126,7 @@ services:
     name: archway-flows-commerce-mcp
     runtime: image
     image:
-      url: ghcr.io/archway-ai/flows-commerce-mcp:latest
+      url: ghcr.io/archway-ai/flows-commerce-mcp:edge
     plan: starter
     healthCheckPath: /healthz
     envVars:
@@ -147,7 +151,7 @@ services:
     name: archway-flows-worker
     runtime: image
     image:
-      url: ghcr.io/archway-ai/flows-worker:latest
+      url: ghcr.io/archway-ai/flows-worker:edge
     plan: starter
     # Durable per-service disk for worker >64 KiB payload externalization across restarts (single worker replica).
     # For shared API<->Worker /v1/blobs or multi-replica workers, mount a shared POSIX filesystem across services.

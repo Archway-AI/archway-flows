@@ -107,14 +107,14 @@ Start PostgreSQL 18 (`FORCE ROW LEVEL SECURITY`), schema bootstrap (`db-init`), 
 
 ```sh
 # Auto-probes pullable prebuilt multi-arch GHCR images (docker-compose.prebuilt.yml,
-# default tag: latest) and falls back cleanly to local source build (compose.quickstart.yml)
-# only if manifest inspection or image pull fails:
+# default tag: edge — the 5-image main channel) and falls back cleanly to local source
+# build (compose.quickstart.yml) only if manifest inspection or image pull fails:
 ./deploy/single-host/up.sh
 
 # Or choose explicitly:
-./deploy/single-host/up.sh --prebuilt                     # fast pull via docker-compose.prebuilt.yml
+./deploy/single-host/up.sh --prebuilt                     # fast pull via docker-compose.prebuilt.yml (:edge)
 ./deploy/single-host/up.sh --build                        # build locally via compose.quickstart.yml
-./deploy/single-host/up.sh --prebuilt --tag v0.2.0        # pin a 5-image release tag
+./deploy/single-host/up.sh --prebuilt --tag v0.2.0        # pin a stable 5-image release tag once cut (or --tag latest)
 ./deploy/single-host/up.sh --prebuilt --tag sha-<40-hex>  # pin a main commit build
 ```
 
@@ -128,7 +128,7 @@ curl -fsS -X POST http://127.0.0.1:4101/v1/flows -H "Authorization: Bearer $ARCH
 curl -fsS -X POST http://127.0.0.1:4101/v1/flows/hello-sim/simulate -H "Authorization: Bearer $ARCHWAY_FLOWS_TOKEN" -H "Content-Type: application/json" -d '{"triggerPayload":{"warehouse":"pdx"}}'
 ```
 
-All ports bind to `127.0.0.1` by default (`4102` for `flows-studio`, `4101` for `flows-api`, `4105` for `commerce-mcp`, `8233` for Temporal UI, `7233` for Temporal gRPC, and `5439` for PostgreSQL 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry for all five targets — `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, `ghcr.io/archway-ai/flows-worker`, `ghcr.io/archway-ai/flows-commerce-mcp`, and optional `ghcr.io/archway-ai/flows-agent-worker` (`--profile agents`) — and wired into the canonical [`docker-compose.prebuilt.yml`](docker-compose.prebuilt.yml) (`compose.ghcr.yml` is a thin compatibility alias). Default prebuilt tag is `latest` (use `latest`, `v0.2.0+`, or `sha-<40-hex>`; `v0.1.0` predates `flows-commerce-mcp` and `flows-agent-worker`). If private registry visibility requires authentication on your host, run `docker login ghcr.io` before `--prebuilt`, or let `up.sh` fall back automatically to local `--build` (`compose.quickstart.yml`).
+All ports bind to `127.0.0.1` by default (`4102` for `flows-studio`, `4101` for `flows-api`, `4105` for `commerce-mcp`, `8233` for Temporal UI, `7233` for Temporal gRPC, and `5439` for PostgreSQL 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry for all five targets — `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, `ghcr.io/archway-ai/flows-worker`, `ghcr.io/archway-ai/flows-commerce-mcp`, and optional `ghcr.io/archway-ai/flows-agent-worker` (`--profile agents`) — and wired into the canonical [`docker-compose.prebuilt.yml`](docker-compose.prebuilt.yml) (`compose.ghcr.yml` is a thin compatibility alias). Default prebuilt tag is `edge` (the rolling 5-image `main` channel published on every green `main` CI run); `v0.2.0+` and `latest` are reserved for stable 5-image release tags once cut, and `sha-<40-hex>` pins an exact commit (`v0.1.0` predates `flows-commerce-mcp` and `flows-agent-worker`). If private registry visibility requires authentication on your host, run `docker login ghcr.io` before `--prebuilt`, or let `up.sh` fall back automatically to local `--build` (`compose.quickstart.yml`).
 
 - **Managed cloud deploy templates:** Ship on **Fly.io**, **Render**, **Railway**, or **DigitalOcean App Platform** with production-honest Postgres 18, SSRF-safe authenticated TLS `commerce-mcp` / Archway Connect networking, and health-check manifests in **[deploy/cloud/README.md](deploy/cloud/README.md)**.
 - **Single-host Linux systemd & nightly backups:** See **[deploy/single-host/README.md](deploy/single-host/README.md)** and the [database guide](docs/database.md#privilege-manifest-and-timing).
@@ -165,7 +165,7 @@ Every command below runs from the repository root after `pnpm install && pnpm ru
 | Architecture, SQL `FORCE RLS`, determinism & OSS license checks | `pnpm check` (`node scripts/check-invariants.mjs`) | Verifies PostgreSQL 18 `FORCE RLS`, zero credential columns in SQL, Temporal workflow determinism, 0 enterprise dirs, and permissive OSS licenses |
 | Documentation & CLI command drift check | `node scripts/check-doc-drift.mjs` | Verifies tool counts, quickstart commands, Recharge V2 vs legacy webhook accuracy, canonical 166 active ISO-4217 Table A.1 decimal codes, Klaviyo revision drift in optional `packages/commerce-mcp/README.md` and `examples/standalone/README.md` when present, and executes `node packages/cli/dist/index.js --version` |
 | Standalone stack E2E verification (Developer preview, mock-backed) | `node scripts/e2e-standalone-stack.mjs` | Runs mock-backed multi-process verification across `commerce-mcp`, `flows-api`, and an optional Rust Temporal worker against controlled loopback mock servers (`demo` vs Shopify-only live discovery and `10/10` standalone `connect-tool-digest/v1` parity). Distinct from live external vendor store qualification; verify on a Shopify Partners development store before production cutover |
-| One-command self-hosted stack | `./deploy/single-host/up.sh` | Generates mode-600 `.env`, auto-probes pullable prebuilt GHCR images (`docker-compose.prebuilt.yml`, default tag `latest`; `compose.ghcr.yml` is a compatibility alias) and falls back to local `--build` (`compose.quickstart.yml`) only on manifest/pull failure, and starts Postgres 18, Temporal, `commerce-mcp`, `flows-api`, `flows-worker`, and `flows-studio` on `127.0.0.1` |
+| One-command self-hosted stack | `./deploy/single-host/up.sh` | Generates mode-600 `.env`, auto-probes pullable prebuilt GHCR images (`docker-compose.prebuilt.yml`, default tag `edge`; `compose.ghcr.yml` is a compatibility alias) and falls back to local `--build` (`compose.quickstart.yml`) only on manifest/pull failure, and starts Postgres 18, Temporal, `commerce-mcp`, `flows-api`, `flows-worker`, and `flows-studio` on `127.0.0.1` |
 | Isolated sandbox, Rust kernel & fair-queue benchmarks | `node scripts/bench/run-all.mjs` | Reproduces warm/cold QuickJS-NG, native Rust kernel, and Temporal per-tenant fair-queue measurements ([methodology](docs/BENCHMARKS.md)) |
 
 ## What works without an Archway account?
@@ -173,7 +173,7 @@ Every command below runs from the repository root after `pnpm install && pnpm ru
 | Capability | Works without an Archway account? | Standalone behavior |
 | --- | --- | --- |
 | CLI importers (`import-shopify-flow`, `import-n8n`, `import-openapi`), `validate`, `diff --fail-on-risk`, `doctor`, zero-write `test --dry-run` | **Yes (zero Docker, zero Rust)** | Runs locally via `pnpm run flows ...` or `node packages/cli/dist/index.js ...` with bundled Top-25 descriptors and bounded JS `code` evaluation |
-| Full self-hosted stack (`flows-api`, `flows-worker`, `flows-studio`, PostgreSQL 18 `FORCE RLS`, Temporal) | **Yes** | `./deploy/single-host/up.sh` bootstraps local secrets, auto-probes prebuilt GHCR images (`docker-compose.prebuilt.yml`, default `latest`) or falls back to local build (`compose.quickstart.yml`), and binds all services to `127.0.0.1` |
+| Full self-hosted stack (`flows-api`, `flows-worker`, `flows-studio`, PostgreSQL 18 `FORCE RLS`, Temporal) | **Yes** | `./deploy/single-host/up.sh` bootstraps local secrets, auto-probes prebuilt GHCR images (`docker-compose.prebuilt.yml`, default `edge`) or falls back to local build (`compose.quickstart.yml`), and binds all services to `127.0.0.1` |
 | Commerce connectors & credential custody | **Yes** | Bundled Apache-2.0 `commerce-mcp` sidecar (88 executable tools across 25 built-in providers — 26 Shopify Admin `2026-10` with 24h Dev Dashboard client-credentials auto-refresh and GraphQL `THROTTLED` cost-bucket retry + 62 across 24 ecosystem providers, HTTP 429 `Retry-After` backoff, OpenAPI 3.x packs, AES-256-GCM vault outside Flows Postgres) |
 | Agent-First MCP (`POST /v1/mcp/agent`, `/v1/mcp/control-plane`, `/v1/mcp`, `/.well-known/agent-card.json`) | **Yes** | Connects Claude Code, Cursor, Codex, or custom MCP clients with standalone bearer tokens ([Agent-First Guide](docs/AGENT-FIRST-GUIDE.md)) |
 | Human approvals (`approval` nodes) | **Yes** | Built-in HMAC-SHA256-signed local warrants (`ARCHWAY_FLOWS_STANDALONE_APPROVALS=1` when `ACTION_LEDGER_URL` is unset) |

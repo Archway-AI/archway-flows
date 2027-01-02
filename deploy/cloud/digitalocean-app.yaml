@@ -1,5 +1,9 @@
 # DigitalOcean App Platform App Spec for Archway Flows.
 #
+# Image channel: Defaults to `tag: edge` (the 5-image linux/amd64 + linux/arm64 main channel
+# published on every green main CI run). Pin `v0.2.0+` / `latest` once a stable 5-image release
+# tag is cut, or `sha-<40-hex>` for an exact commit.
+#
 # Deploy with:
 #   doctl apps create --spec deploy/cloud/digitalocean-app.yaml
 #
@@ -70,7 +74,7 @@ services:
       registry_type: GHCR
       registry: archway-ai
       repository: flows-api
-      tag: latest
+      tag: edge
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-1gb
     http_port: 4101
@@ -133,7 +137,7 @@ services:
       registry_type: GHCR
       registry: archway-ai
       repository: flows-studio
-      tag: latest
+      tag: edge
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-1gb
     http_port: 4102
@@ -180,7 +184,7 @@ services:
       registry_type: GHCR
       registry: archway-ai
       repository: flows-commerce-mcp
-      tag: latest
+      tag: edge
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-0.5gb
     http_port: 4105
@@ -212,7 +216,7 @@ services:
       registry_type: GHCR
       registry: archway-ai
       repository: flows-worker
-      tag: latest
+      tag: edge
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-1gb
     internal_ports:

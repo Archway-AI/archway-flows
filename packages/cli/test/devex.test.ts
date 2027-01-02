@@ -869,4 +869,148 @@ test('doctor aligns stack port defaults (FLOWS_PG_PORT=5439), respects .env port
   assert.equal(dupKeyReport.envFile.ingressConfigured, false);
   assert.match(dupKeyReport.envFile.ingressError ?? '', /duplicate keys/i);
   assert.ok(dupKeyReport.remediations.some(r => r.id === 'env_missing_ingress'));
+
+  // 9. V25-P2-03 parity: Explicitly empty ARCHWAY_FLOWS_INGRESS_TARGETS_JSON= in .env alongside valid
+  // ARCHWAY_FLOWS_WEBHOOK_SECRET MUST be rejected identically to apps/api parseIngressConfig().
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      `ARCHWAY_FLOWS_WEBHOOK_SECRET=${secretValue}`,
+      'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON=',
+    ].join('\n') + '\n',
+  );
+  const blankDotenvRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], blankDotenvRes.io), 0);
+  const blankDotenvReport = JSON.parse(blankDotenvRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string; message: string }>;
+  };
+  assert.equal(blankDotenvReport.envFile.ingressConfigured, false);
+  assert.match(blankDotenvReport.envFile.ingressError ?? '', /ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must contain valid JSON/);
+  assert.ok(blankDotenvReport.remediations.some(r => r.id === 'env_missing_ingress'));
+  assert.equal(blankDotenvRes.out().includes(secretValue), false);
+
+  // 10. V25-P2-03 parity: Whitespace-only ARCHWAY_FLOWS_INGRESS_TARGETS_JSON=   (unquoted and quoted) in .env
+  // MUST also be rejected identically to apps/api parseIngressConfig().
+  for (const blankLine of [
+    'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON=   ',
+    'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON="   "',
+    'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON=""',
+  ]) {
+    await writeFile(
+      envPath,
+      [
+        ...baseKeys,
+        `ARCHWAY_FLOWS_WEBHOOK_SECRET=${secretValue}`,
+        blankLine,
+      ].join('\n') + '\n',
+    );
+    const wsDotenvRes = capture({ cwd: workDir, env: { PATH: '' } });
+    assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], wsDotenvRes.io), 0, blankLine);
+    const wsDotenvReport = JSON.parse(wsDotenvRes.out()) as {
+      envFile: { ingressConfigured: boolean | null; ingressError?: string };
+      remediations: Array<{ id: string }>;
+    };
+    assert.equal(wsDotenvReport.envFile.ingressConfigured, false, blankLine);
+    assert.match(wsDotenvReport.envFile.ingressError ?? '', /ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must contain valid JSON/, blankLine);
+    assert.ok(wsDotenvReport.remediations.some(r => r.id === 'env_missing_ingress'), blankLine);
+    assert.equal(wsDotenvRes.out().includes(secretValue), false, blankLine);
+  }
+
+  // 11. V25-P2-03 parity: process.env overriding valid .env JSON with ARCHWAY_FLOWS_INGRESS_TARGETS_JSON=""
+  // MUST be rejected identically to Node/dotenv/Compose runtime semantics.
+  const validTargetsJson = JSON.stringify({
+    'org-a': { orgId: 'org_a', webhookSecret: targetsSecret },
+  });
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      `ARCHWAY_FLOWS_WEBHOOK_SECRET=${secretValue}`,
+      `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON='${validTargetsJson}'`,
+    ].join('\n') + '\n',
+  );
+  const envBlankOverrideRes = capture({
+    cwd: workDir,
+    env: { PATH: '', ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: '' },
+  });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], envBlankOverrideRes.io), 0);
+  const envBlankOverrideReport = JSON.parse(envBlankOverrideRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(envBlankOverrideReport.envFile.ingressConfigured, false);
+  assert.match(envBlankOverrideReport.envFile.ingressError ?? '', /ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must contain valid JSON/);
+  assert.ok(envBlankOverrideReport.remediations.some(r => r.id === 'env_missing_ingress'));
+  assert.equal(envBlankOverrideRes.out().includes(targetsSecret), false);
+  assert.equal(envBlankOverrideRes.out().includes(secretValue), false);
+
+  // 12. V25-P2-03 parity: process.env overriding empty .env ARCHWAY_FLOWS_INGRESS_TARGETS_JSON= with valid JSON
+  // MUST be accepted identically to apps/api parseIngressConfig().
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON=',
+    ].join('\n') + '\n',
+  );
+  const envValidOverrideRes = capture({
+    cwd: workDir,
+    env: { PATH: '', ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: validTargetsJson },
+  });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], envValidOverrideRes.io), 0);
+  const envValidOverrideReport = JSON.parse(envValidOverrideRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(envValidOverrideReport.envFile.ingressConfigured, true);
+  assert.equal(envValidOverrideReport.envFile.ingressError, undefined);
+  assert.equal(envValidOverrideReport.remediations.some(r => r.id === 'env_missing_ingress'), false);
+  assert.equal(envValidOverrideRes.out().includes(targetsSecret), false);
+
+  // 13. V25-P2-03 parity: Blank required key (e.g. COMMERCE_MCP_TOKEN=) is still reported missing,
+  // and absent .env with an invalid process.env ingress var reports invalid ingress cleanly.
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys.filter(k => !k.startsWith('COMMERCE_MCP_TOKEN=')),
+      'COMMERCE_MCP_TOKEN=',
+      `ARCHWAY_FLOWS_WEBHOOK_SECRET=${secretValue}`,
+    ].join('\n') + '\n',
+  );
+  const blankReqKeyRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], blankReqKeyRes.io), 0);
+  const blankReqKeyReport = JSON.parse(blankReqKeyRes.out()) as {
+    envFile: { missingRequiredKeys: string[]; ingressConfigured: boolean | null };
+  };
+  assert.deepEqual(blankReqKeyReport.envFile.missingRequiredKeys, ['COMMERCE_MCP_TOKEN']);
+  assert.equal(blankReqKeyReport.envFile.ingressConfigured, true);
+
+  const noEnvDir = await mkdtemp(join(tmpdir(), 'flows-cli-doctor-no-env-ingress-'));
+  t.after(async () => { await rm(noEnvDir, { recursive: true, force: true }); });
+  const absentCleanRes = capture({ cwd: noEnvDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', noEnvDir, '--skip-ports', '--json'], absentCleanRes.io), 0);
+  const absentCleanReport = JSON.parse(absentCleanRes.out()) as {
+    envFile: { exists: boolean; ingressConfigured: boolean | null };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(absentCleanReport.envFile.exists, false);
+  assert.equal(absentCleanReport.envFile.ingressConfigured, null);
+  assert.equal(absentCleanReport.remediations.some(r => r.id === 'env_missing_ingress'), false);
+
+  const absentBadEnvRes = capture({
+    cwd: noEnvDir,
+    env: { PATH: '', ARCHWAY_FLOWS_WEBHOOK_SECRET: secretValue, ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: '' },
+  });
+  assert.equal(await runCli(['doctor', '--dir', noEnvDir, '--skip-ports', '--json'], absentBadEnvRes.io), 0);
+  const absentBadEnvReport = JSON.parse(absentBadEnvRes.out()) as {
+    envFile: { exists: boolean; ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(absentBadEnvReport.envFile.exists, false);
+  assert.equal(absentBadEnvReport.envFile.ingressConfigured, false);
+  assert.match(absentBadEnvReport.envFile.ingressError ?? '', /ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must contain valid JSON/);
+  assert.ok(absentBadEnvReport.remediations.some(r => r.id === 'env_missing_ingress'));
+  assert.equal(absentBadEnvRes.out().includes(secretValue), false);
 });

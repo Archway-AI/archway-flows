@@ -7,16 +7,18 @@ This directory ships a turnkey Docker Compose launcher (`up.sh`), hardened syste
 Run the full standalone stack (Postgres 18 with FORCE RLS, Temporal, `commerce-mcp`, `flows-api`, `flows-worker`, and `flows-studio`) on loopback with generated mode-600 secrets:
 
 ```sh
-# Auto-probes pullable prebuilt GHCR images (docker-compose.prebuilt.yml, default tag: latest)
-# and falls back to local build (compose.quickstart.yml) only on manifest/pull failure
+# Auto-probes pullable prebuilt GHCR images (docker-compose.prebuilt.yml, default tag: edge —
+# the rolling 5-image multi-arch main channel) and falls back to local build (compose.quickstart.yml)
+# only on manifest/pull failure
 ./deploy/single-host/up.sh
 
-# Explicitly pull prebuilt multi-arch GHCR images (all 5 targets on linux/amd64 and linux/arm64)
+# Explicitly pull prebuilt multi-arch GHCR images (all 5 targets on linux/amd64 and linux/arm64, default tag: edge)
 ./deploy/single-host/up.sh --prebuilt
 
-# Pin a specific 5-image release tag (v0.2.0+) or main commit tag (sha-<40-hex>) from GHCR
+# Pin a stable 5-image release tag (v0.2.0+ or latest once cut) or main commit tag (sha-<40-hex>) from GHCR
 # (Note: v0.1.0 predates flows-commerce-mcp and flows-agent-worker)
 ./deploy/single-host/up.sh --prebuilt --tag v0.2.0
+./deploy/single-host/up.sh --prebuilt --tag latest
 ./deploy/single-host/up.sh --prebuilt --tag sha-<40-hex-commit>
 
 # Explicitly build all containers locally from source
