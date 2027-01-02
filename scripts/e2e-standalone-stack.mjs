@@ -459,33 +459,120 @@ async function startControlPlaneStub() {
   };
 }
 
-async function waitForTcpPort(port, child, timeoutMs = 20_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`Process exited early before listening on port ${port} (code=${child.exitCode}, signal=${child.signalCode})`);
-    }
-    const ok = await new Promise(resolve => {
-      const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
-        sock.end();
-        resolve(true);
-      });
-      sock.once('error', () => {
-        sock.destroy();
-        resolve(false);
-      });
-    });
-    if (ok) return;
-    await sleep(150);
+function appendBoundedLog(ref, chunk, maxChars = 64_000) {
+  ref.value += chunk.toString('utf8');
+  if (ref.value.length > maxChars) {
+    ref.value = ref.value.slice(-maxChars);
   }
-  throw new Error(`Timed out waiting for TCP port 127.0.0.1:${port}`);
 }
 
-async function waitForHealthz(baseUrl, child, stderrRef, timeoutMs = 20_000) {
+function attachProcessLogs(child) {
+  const stdoutRef = { value: '' };
+  const stderrRef = { value: '' };
+  child.stdout?.on('data', chunk => appendBoundedLog(stdoutRef, chunk));
+  child.stderr?.on('data', chunk => appendBoundedLog(stderrRef, chunk));
+  return { stdoutRef, stderrRef };
+}
+
+function formatProcessLogs(label, logs) {
+  const stdout = logs.stdoutRef.value.trim();
+  const stderr = logs.stderrRef.value.trim();
+  const parts = [];
+  if (stdout) parts.push(`${label} stdout:\n${stdout}`);
+  if (stderr) parts.push(`${label} stderr:\n${stderr}`);
+  return parts.length > 0 ? `\n${parts.join('\n')}` : '';
+}
+
+function probeTemporalNamespace(port, timeoutMs) {
+  return new Promise(resolve => {
+    const probe = spawn(
+      'temporal',
+      ['operator', 'namespace', 'describe', '--address', `127.0.0.1:${port}`, '--namespace', 'default'],
+      { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const logs = attachProcessLogs(probe);
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try { probe.kill('SIGKILL'); } catch {}
+      finish({ ok: false, detail: `probe timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    timer.unref();
+    probe.once('error', err => {
+      finish({ ok: false, detail: err.message });
+    });
+    probe.once('exit', (code, signal) => {
+      if (code === 0) {
+        finish({ ok: true, detail: '' });
+      } else {
+        const msg = (logs.stderrRef.value || logs.stdoutRef.value).trim();
+        finish({ ok: false, detail: `code=${code}, signal=${signal}${msg ? `: ${msg}` : ''}` });
+      }
+    });
+  });
+}
+
+async function waitForTemporalReady(port, child, logs, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
+  let tcpReady = false;
+  let lastProbeDetail = '';
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`flows-worker exited early (code=${child.exitCode}, signal=${child.signalCode}).\nstderr:\n${stderrRef.value}`);
+      throw new Error(
+        `temporal exited early before becoming ready on port ${port} (code=${child.exitCode}, signal=${child.signalCode})${formatProcessLogs('temporal', logs)}`,
+      );
+    }
+    if (!tcpReady) {
+      tcpReady = await new Promise(resolve => {
+        const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+          sock.end();
+          resolve(true);
+        });
+        sock.once('error', () => {
+          sock.destroy();
+          resolve(false);
+        });
+      });
+    }
+    if (tcpReady) {
+      const remainingMs = Math.max(500, deadline - Date.now());
+      const probe = await probeTemporalNamespace(port, Math.min(5_000, remainingMs));
+      if (probe.ok) {
+        if (child.exitCode === null && child.signalCode === null) return;
+        throw new Error(
+          `temporal exited right after readiness probe on port ${port} (code=${child.exitCode}, signal=${child.signalCode})${formatProcessLogs('temporal', logs)}`,
+        );
+      }
+      lastProbeDetail = probe.detail;
+    }
+    await sleep(150);
+  }
+  throw new Error(
+    `Timed out waiting for temporal readiness on 127.0.0.1:${port}${lastProbeDetail ? ` (last probe: ${lastProbeDetail})` : ''}${formatProcessLogs('temporal', logs)}`,
+  );
+}
+
+async function waitForHealthz(baseUrl, child, logs, temporalContext, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  const formatExtra = () => {
+    let detail = formatProcessLogs('flows-worker', logs);
+    if (temporalContext) {
+      const { child: tChild, logs: tLogs } = temporalContext;
+      if (tChild.exitCode !== null || tChild.signalCode !== null) {
+        detail += `\ntemporal exited (code=${tChild.exitCode}, signal=${tChild.signalCode})`;
+      }
+      detail += formatProcessLogs('temporal', tLogs);
+    }
+    return detail;
+  };
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`flows-worker exited early (code=${child.exitCode}, signal=${child.signalCode}).${formatExtra()}`);
     }
     try {
       const res = await fetch(`${baseUrl}/healthz`, { signal: AbortSignal.timeout(2_000) });
@@ -493,13 +580,12 @@ async function waitForHealthz(baseUrl, child, stderrRef, timeoutMs = 20_000) {
     } catch {}
     await sleep(150);
   }
-  throw new Error(`Timed out waiting for ${baseUrl}/healthz.\nstderr:\n${stderrRef.value}`);
+  throw new Error(`Timed out waiting for ${baseUrl}/healthz.${formatExtra()}`);
 }
 
-async function spawnFlowsWorker({ workerBin, temporalPort, controlPlaneUrl, internalSecret, connectUrl, taskQueue }) {
+async function spawnFlowsWorker({ workerBin, temporalPort, temporalContext, controlPlaneUrl, internalSecret, connectUrl, taskQueue }) {
   const bridgePort = await getFreePort();
   const bridgeUrl = `http://127.0.0.1:${bridgePort}`;
-  const stderrRef = { value: '' };
   const child = spawn(workerBin, [], {
     cwd: ROOT,
     env: {
@@ -523,13 +609,14 @@ async function spawnFlowsWorker({ workerBin, temporalPort, controlPlaneUrl, inte
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  child.stderr.on('data', chunk => { stderrRef.value += chunk.toString('utf8'); });
+  const logs = attachProcessLogs(child);
   try {
-    await waitForHealthz(bridgeUrl, child, stderrRef);
+    await waitForHealthz(bridgeUrl, child, logs, temporalContext);
     return {
       url: bridgeUrl,
       child,
-      stderrRef,
+      stdoutRef: logs.stdoutRef,
+      stderrRef: logs.stderrRef,
       close: () => stopChild(child),
     };
   } catch (err) {
@@ -794,8 +881,10 @@ async function main() {
       ['server', 'start-dev', '--ip', '127.0.0.1', '--port', String(temporalPort), '--headless', '--log-level', 'error'],
       { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
     );
+    const temporalLogs = attachProcessLogs(temporalChild);
+    const temporalContext = { child: temporalChild, logs: temporalLogs };
     registerCleanup(() => stopChild(temporalChild));
-    await waitForTcpPort(temporalPort, temporalChild);
+    await waitForTemporalReady(temporalPort, temporalChild, temporalLogs);
 
     const controlPlane = await startControlPlaneStub();
     registerCleanup(() => controlPlane.close());
@@ -806,6 +895,7 @@ async function main() {
     const liveWorker = await spawnFlowsWorker({
       workerBin,
       temporalPort,
+      temporalContext,
       controlPlaneUrl: controlPlane.url,
       internalSecret,
       connectUrl: liveAllMcp.url,
@@ -827,6 +917,7 @@ async function main() {
     const demoWorker = await spawnFlowsWorker({
       workerBin,
       temporalPort,
+      temporalContext,
       controlPlaneUrl: controlPlane.url,
       internalSecret,
       connectUrl: demoMcp.url,

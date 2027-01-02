@@ -180,6 +180,7 @@ function apiReconciliationIssueItem(value: unknown): StudioRunReconciliationIssu
       };
     }
   }
+  const resolved = value.resolved === true && resolution !== null;
   return {
     issueKey,
     category,
@@ -193,8 +194,8 @@ function apiReconciliationIssueItem(value: unknown): StudioRunReconciliationIssu
     receiptId: nullableStr(value.receipt_id ?? value.receiptId),
     toolName: nullableStr(value.tool_name ?? value.toolName),
     errorSummary: nullableStr(value.error_summary ?? value.errorSummary),
-    resolved: value.resolved === true,
-    resolution,
+    resolved,
+    resolution: resolved ? resolution : null,
   };
 }
 function apiReconciliationResolution(value: unknown): StudioRunReconciliationResolution | null | undefined {
@@ -382,7 +383,15 @@ const ALLOWED_RECONCILIATION_CATEGORIES = new Set<string>(
   RECONCILIATION_CATEGORY_SPECS.map(spec => spec.category),
 );
 
-function validateReconciliationIssueItem(item: unknown, expectedResolved?: boolean): void {
+interface ValidatedReconciliationIssue {
+  issueKey: string;
+  resolved: boolean;
+}
+
+function validateReconciliationIssueItem(
+  item: unknown,
+  expectedResolved?: boolean,
+): ValidatedReconciliationIssue {
   if (!object(item)) {
     throw new FlowsApiError(
       'Reconciliation discovery response contains an invalid reconciliation issue.',
@@ -445,10 +454,14 @@ function validateReconciliationIssueItem(item: unknown, expectedResolved?: boole
       null,
     );
   }
+  return { issueKey, resolved: item.resolved };
 }
 
-function validateReconciliationIssueList(list: unknown, expectedResolved?: boolean): void {
-  if (list === undefined) return;
+function validateReconciliationIssueList(
+  list: unknown,
+  expectedResolved?: boolean,
+): Map<string, boolean> | undefined {
+  if (list === undefined) return undefined;
   if (!Array.isArray(list)) {
     throw new FlowsApiError(
       'Reconciliation discovery response contains an invalid reconciliation issue list.',
@@ -456,8 +469,76 @@ function validateReconciliationIssueList(list: unknown, expectedResolved?: boole
       null,
     );
   }
+  const byKey = new Map<string, boolean>();
   for (const item of list) {
-    validateReconciliationIssueItem(item, expectedResolved);
+    const validated = validateReconciliationIssueItem(item, expectedResolved);
+    if (byKey.has(validated.issueKey)) {
+      throw new FlowsApiError(
+        `Reconciliation discovery response contains a duplicate reconciliation issue key (${validated.issueKey}).`,
+        502,
+        null,
+      );
+    }
+    byKey.set(validated.issueKey, validated.resolved);
+  }
+  return byKey;
+}
+
+function validateSubsetMatchesItems(
+  items: Map<string, boolean>,
+  subset: Map<string, boolean> | undefined,
+  expectedResolved: boolean,
+  listName: string,
+): void {
+  if (!subset) return;
+  for (const [issueKey] of subset) {
+    if (items.get(issueKey) !== expectedResolved) {
+      throw new FlowsApiError(
+        `Reconciliation discovery response has inconsistent items and ${listName} lists.`,
+        502,
+        null,
+      );
+    }
+  }
+  for (const [issueKey, isResolved] of items) {
+    if (isResolved === expectedResolved && !subset.has(issueKey)) {
+      throw new FlowsApiError(
+        `Reconciliation discovery response omits a matching issue from ${listName}.`,
+        502,
+        null,
+      );
+    }
+  }
+}
+
+function validateIssueKeySetsEqual(
+  left: Map<string, boolean> | undefined,
+  right: Map<string, boolean> | undefined,
+  label: string,
+): void {
+  if (!left || !right) return;
+  if (left.size !== right.size || [...left.keys()].some(key => !right.has(key))) {
+    throw new FlowsApiError(
+      `Reconciliation discovery response has inconsistent ${label} lists.`,
+      502,
+      null,
+    );
+  }
+}
+
+function validateIssueKeySetsDisjoint(
+  unresolved: Map<string, boolean> | undefined,
+  resolved: Map<string, boolean> | undefined,
+): void {
+  if (!unresolved || !resolved) return;
+  for (const key of unresolved.keys()) {
+    if (resolved.has(key)) {
+      throw new FlowsApiError(
+        `Reconciliation discovery response places issue ${key} in both unresolved and resolved lists.`,
+        502,
+        null,
+      );
+    }
   }
 }
 
@@ -494,11 +575,22 @@ function validateReconciliationDiscoveryRun(run: unknown): ApiRecord {
     ...(hasSnakeSummary ? [run.reconciliation_summary as ApiRecord] : []),
     ...(hasCamelSummary ? [run.reconciliationSummary as ApiRecord] : []),
   ]) {
-    validateReconciliationIssueList(summary.items);
-    validateReconciliationIssueList(summary.unresolved_items, false);
-    validateReconciliationIssueList(summary.unresolvedItems, false);
-    validateReconciliationIssueList(summary.resolved_items, true);
-    validateReconciliationIssueList(summary.resolvedItems, true);
+    const items = validateReconciliationIssueList(summary.items);
+    const unresolvedSnake = validateReconciliationIssueList(summary.unresolved_items, false);
+    const unresolvedCamel = validateReconciliationIssueList(summary.unresolvedItems, false);
+    const resolvedSnake = validateReconciliationIssueList(summary.resolved_items, true);
+    const resolvedCamel = validateReconciliationIssueList(summary.resolvedItems, true);
+
+    validateIssueKeySetsEqual(unresolvedSnake, unresolvedCamel, 'unresolved_items');
+    validateIssueKeySetsEqual(resolvedSnake, resolvedCamel, 'resolved_items');
+    validateIssueKeySetsDisjoint(unresolvedSnake ?? unresolvedCamel, resolvedSnake ?? resolvedCamel);
+
+    if (items) {
+      validateSubsetMatchesItems(items, unresolvedSnake, false, 'unresolved_items');
+      validateSubsetMatchesItems(items, unresolvedCamel, false, 'unresolvedItems');
+      validateSubsetMatchesItems(items, resolvedSnake, true, 'resolved_items');
+      validateSubsetMatchesItems(items, resolvedCamel, true, 'resolvedItems');
+    }
   }
   return run;
 }

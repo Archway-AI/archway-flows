@@ -209,6 +209,7 @@ function parseRawIssueItem(value: unknown): StudioRunReconciliationIssueItem | n
       };
     }
   }
+  const resolved = value.resolved === true && resolution !== null;
   return {
     issueKey,
     category,
@@ -222,8 +223,8 @@ function parseRawIssueItem(value: unknown): StudioRunReconciliationIssueItem | n
     receiptId: strOrNull(value.receiptId, value.receipt_id),
     toolName: strOrNull(value.toolName, value.tool_name),
     errorSummary: strOrNull(value.errorSummary, value.error_summary),
-    resolved: value.resolved === true || resolution !== null,
-    resolution,
+    resolved,
+    resolution: resolved ? resolution : null,
   };
 }
 

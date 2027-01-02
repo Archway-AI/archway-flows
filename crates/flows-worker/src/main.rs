@@ -25,8 +25,22 @@ fn setting(name: &str, fallback: &str) -> String {
     env::var(name).unwrap_or_else(|_| fallback.to_owned())
 }
 
+const DEFAULT_TEMPORAL_CONNECT_TIMEOUT_SEC: u64 = 15;
+const MAX_TEMPORAL_CONNECT_TIMEOUT_SEC: u64 = 300;
+
 fn optional_seconds(name: &str) -> Result<Option<u64>, std::num::ParseIntError> {
     env::var(name).ok().map(|s| s.parse()).transpose()
+}
+
+fn temporal_connect_timeout(raw: Option<u64>) -> Result<Duration, Error> {
+    let secs = raw.unwrap_or(DEFAULT_TEMPORAL_CONNECT_TIMEOUT_SEC);
+    if secs > MAX_TEMPORAL_CONNECT_TIMEOUT_SEC {
+        return Err(format!(
+            "ARCHWAY_FLOWS_TEMPORAL_CONNECT_TIMEOUT_SEC must be an integer from 0 to {MAX_TEMPORAL_CONNECT_TIMEOUT_SEC}"
+        )
+        .into());
+    }
+    Ok(Duration::from_secs(secs))
 }
 
 fn worker_services(
@@ -359,6 +373,9 @@ async fn main() -> Result<(), Error> {
         env::var("ARCHWAY_FLOWS_WORKER_THREADS").as_deref().ok(),
         optional_seconds("ARCHWAY_FLOWS_CONNECT_SCHEMA_CACHE_TTL_SEC")?,
     )?;
+    services.temporal_connect_timeout = temporal_connect_timeout(optional_seconds(
+        "ARCHWAY_FLOWS_TEMPORAL_CONNECT_TIMEOUT_SEC",
+    )?)?;
     if env::var_os("ARCHWAY_FLOWS_SECRET_BINDINGS")
         .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
     {
@@ -784,6 +801,24 @@ mod tests {
                 "my-internal-secret",
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn temporal_connect_timeout_defaults_to_fifteen_seconds_and_enforces_bounds() {
+        assert_eq!(
+            temporal_connect_timeout(None).unwrap(),
+            Duration::from_secs(15)
+        );
+        assert_eq!(temporal_connect_timeout(Some(0)).unwrap(), Duration::ZERO);
+        assert_eq!(
+            temporal_connect_timeout(Some(300)).unwrap(),
+            Duration::from_secs(300)
+        );
+        let err = temporal_connect_timeout(Some(301)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ARCHWAY_FLOWS_TEMPORAL_CONNECT_TIMEOUT_SEC")
         );
     }
 }
