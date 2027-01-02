@@ -857,117 +857,101 @@ function describeWriteModification(
 }
 
 const DEFAULT_APPROVAL_EXPIRY_SEC = 86_400;
-const APPROVAL_NORMALIZED_TOP_KEYS = new Set([
+const DEFAULT_APPROVAL_RISK = 'standard';
+const APPROVAL_SCHEMA_PIN_KEYS = new Set([
+  'schemaHash',
+  'governedSchemaHash',
+  '_governed_schema_hash',
+]);
+const APPROVAL_TOP_LEVEL_SPEC_KEYS = new Set([
   'ledgerAction',
-  'action',
   'target',
-  'governedTool',
-  'tool',
-  '_governed_tool',
-  'governedArgs',
-  '_governed_args',
-  'args',
+  'expiresInSec',
+  'risk',
+  'subject',
+  'amountCents',
+  'currency',
   'input',
-  'expiresInSec',
-  'timeoutSec',
-  'risk',
-  'approvers',
-  'requiredApprovals',
-  'amountCents',
-  'currency',
-  'subject',
-  'cliPayloadSha256',
-  'schemaHash',
-  'governedSchemaHash',
-  '_governed_schema_hash',
 ]);
-const APPROVAL_NORMALIZED_INPUT_KEYS = new Set([
-  'ledgerAction',
-  'action',
-  'target',
+// Exact top-level extra keys promoted into `spec.input` by `crates/flows-worker/src/workflow/approval.rs`
+// (`Binding::resolve_with_contract` lines 281-337 and `cli_binding` lines 350-392).
+const APPROVAL_PROMOTED_BINDING_KEYS = [
   'governedTool',
-  'tool',
-  '_governed_tool',
   'governedArgs',
-  '_governed_args',
-  'expiresInSec',
-  'timeoutSec',
-  'risk',
-  'approvers',
-  'requiredApprovals',
-  'amountCents',
-  'currency',
-  'subject',
   'cliPayloadSha256',
-  'schemaHash',
-  'governedSchemaHash',
-  '_governed_schema_hash',
-]);
+  'governedCliPayloadSha256',
+] as const;
+const APPROVAL_CLI_COMMAND_KEYS = ['runnerQueue', 'binaryId', 'args'] as const;
 
-function firstDefinedValue(...candidates: readonly unknown[]): unknown {
-  for (const candidate of candidates) {
-    if (candidate !== undefined) return candidate;
-  }
-  return undefined;
-}
-
+/**
+ * Normalizes an `approval` node to the exact effective governance specification
+ * constructed by `crates/flows-worker/src/workflow/approval.rs` (`decide` +
+ * `Binding::resolve_with_contract` + `cli_binding`).
+ *
+ * - Top-level `ledgerAction`, `target`, `expiresInSec` (default 86400), `risk`
+ *   (default "standard"), `subject`, `amountCents`, and `currency` NEVER fall
+ *   back to `input.*` or unsupported aliases like `action` / `timeoutSec`.
+ * - Only top-level fields actually promoted into `spec.input` by `approval.rs`
+ *   (`governedTool`, `governedArgs`, `cliPayloadSha256`, `governedCliPayloadSha256`,
+ *   and CLI `runnerQueue`/`binaryId`/`args` when all three are present) normalize
+ *   identically across top-level and `input`.
+ */
 function normalizeApprovalBindingForDiff(node: Record<string, unknown>): Record<string, unknown> {
   const rawInput = node.input;
   const inputIsExpr = isPlainRecord(rawInput) && Object.hasOwn(rawInput, '$expr');
   const inputObj = isPlainRecord(rawInput) && !inputIsExpr ? rawInput : undefined;
-  const rawArgs = node.args;
-  const argsIsExpr = isPlainRecord(rawArgs) && Object.hasOwn(rawArgs, '$expr');
-  const argsObj = isPlainRecord(rawArgs) && !argsIsExpr ? rawArgs : undefined;
-  const effectiveInputObj = inputObj ?? argsObj;
+  const hasNonRecordInput = rawInput !== undefined && inputObj === undefined;
 
   const normalized: Record<string, unknown> = {
-    ledgerAction: firstDefinedValue(node.ledgerAction, node.action, effectiveInputObj?.ledgerAction, effectiveInputObj?.action),
-    target: firstDefinedValue(node.target, effectiveInputObj?.target),
-    governedTool: firstDefinedValue(
-      node.governedTool,
-      node.tool,
-      node._governed_tool,
-      effectiveInputObj?.governedTool,
-      effectiveInputObj?.tool,
-      effectiveInputObj?._governed_tool,
-    ),
-    governedArgs: firstDefinedValue(
-      node.governedArgs,
-      node._governed_args,
-      effectiveInputObj?.governedArgs,
-      effectiveInputObj?._governed_args,
-    ),
-    expiresInSec: firstDefinedValue(
-      node.expiresInSec,
-      node.timeoutSec,
-      effectiveInputObj?.expiresInSec,
-      effectiveInputObj?.timeoutSec,
-      DEFAULT_APPROVAL_EXPIRY_SEC,
-    ),
-    risk: firstDefinedValue(node.risk, effectiveInputObj?.risk),
-    approvers: firstDefinedValue(node.approvers, effectiveInputObj?.approvers),
-    requiredApprovals: firstDefinedValue(node.requiredApprovals, effectiveInputObj?.requiredApprovals),
-    amountCents: firstDefinedValue(node.amountCents, effectiveInputObj?.amountCents),
-    currency: firstDefinedValue(node.currency, effectiveInputObj?.currency),
-    subject: firstDefinedValue(node.subject, effectiveInputObj?.subject),
-    cliPayloadSha256: firstDefinedValue(node.cliPayloadSha256, effectiveInputObj?.cliPayloadSha256),
+    ledgerAction: node.ledgerAction,
+    target: node.target,
+    expiresInSec: node.expiresInSec !== undefined ? node.expiresInSec : DEFAULT_APPROVAL_EXPIRY_SEC,
+    risk: node.risk !== undefined ? node.risk : DEFAULT_APPROVAL_RISK,
+    subject: node.subject,
+    amountCents: node.amountCents,
+    currency: node.currency,
   };
 
-  if (inputIsExpr || (rawInput !== undefined && !isPlainRecord(rawInput))) {
+  const hasCliCommand =
+    !hasNonRecordInput &&
+    APPROVAL_CLI_COMMAND_KEYS.every(
+      key =>
+        (Object.hasOwn(node, key) && node[key] !== undefined) ||
+        (inputObj !== undefined && Object.hasOwn(inputObj, key) && inputObj[key] !== undefined),
+    );
+  const promotedTopKeys = new Set<string>();
+
+  if (hasNonRecordInput) {
     normalized.input = rawInput;
-  } else if (effectiveInputObj !== undefined) {
-    const residualInput: Record<string, unknown> = {};
-    for (const key of Object.keys(effectiveInputObj).sort(compareLex)) {
-      if (APPROVAL_NORMALIZED_INPUT_KEYS.has(key) || COSMETIC_NODE_FIELD_KEYS.has(key)) continue;
-      if (effectiveInputObj[key] !== undefined) {
-        residualInput[key] = effectiveInputObj[key];
+  } else {
+    const effectiveInput: Record<string, unknown> = {};
+    if (inputObj !== undefined) {
+      for (const key of Object.keys(inputObj).sort(compareLex)) {
+        if (APPROVAL_SCHEMA_PIN_KEYS.has(key)) continue;
+        if (inputObj[key] !== undefined) {
+          effectiveInput[key] = inputObj[key];
+        }
       }
     }
-    if (Object.keys(residualInput).length > 0) {
-      normalized.input = residualInput;
+    const keysToPromote: readonly string[] = hasCliCommand
+      ? [...APPROVAL_PROMOTED_BINDING_KEYS, ...APPROVAL_CLI_COMMAND_KEYS]
+      : APPROVAL_PROMOTED_BINDING_KEYS;
+    for (const key of keysToPromote) {
+      if (!Object.hasOwn(node, key) || node[key] === undefined) continue;
+      promotedTopKeys.add(key);
+      if (Object.hasOwn(effectiveInput, key) && !valuesEqual(effectiveInput[key], node[key])) {
+        effectiveInput[key] = { __approvalBindingConflict: [effectiveInput[key], node[key]] };
+      } else {
+        effectiveInput[key] = node[key];
+      }
     }
-  } else if (argsIsExpr || (rawArgs !== undefined && !isPlainRecord(rawArgs))) {
-    normalized.args = rawArgs;
+    if (Object.keys(effectiveInput).length > 0) {
+      const sortedInput: Record<string, unknown> = {};
+      for (const key of Object.keys(effectiveInput).sort(compareLex)) {
+        sortedInput[key] = effectiveInput[key];
+      }
+      normalized.input = sortedInput;
+    }
   }
 
   for (const key of Object.keys(node).sort(compareLex)) {
@@ -975,7 +959,9 @@ function normalizeApprovalBindingForDiff(node: Record<string, unknown>): Record<
       key === 'type' ||
       COSMETIC_NODE_FIELD_KEYS.has(key) ||
       SEPARATELY_GOVERNED_WRITE_FIELD_KEYS.has(key) ||
-      APPROVAL_NORMALIZED_TOP_KEYS.has(key)
+      APPROVAL_SCHEMA_PIN_KEYS.has(key) ||
+      APPROVAL_TOP_LEVEL_SPEC_KEYS.has(key) ||
+      promotedTopKeys.has(key)
     ) {
       continue;
     }
@@ -1246,7 +1232,12 @@ function extractNodeSchemaPins(scope: string, node: Record<string, unknown>): Ma
   }
 
   if (Object.hasOwn(node, 'governedSchemaHash')) {
-    const tool = nonEmptyString(node.governedTool);
+    const approvalInput = node.type === 'approval' && isPlainRecord(node.input) ? node.input : undefined;
+    const tool =
+      nonEmptyString(node.governedTool) ??
+      nonEmptyString(approvalInput?.governedTool) ??
+      nonEmptyString(approvalInput?.tool) ??
+      nonEmptyString(approvalInput?._governed_tool);
     addSchemaPin(
       out,
       scope,

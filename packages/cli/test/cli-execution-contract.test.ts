@@ -225,6 +225,57 @@ stderr=${res.stderr}`,
     );
   }
 
+  // V31-P2-01: Relocating expiresInSec/risk/currency/subject/amountCents into input must exit 2
+  const richBase = structuredClone(docAgent);
+  const richApproval = (richBase.nodes as Array<Record<string, unknown>>)[0]!;
+  richApproval.risk = 'high';
+  richApproval.currency = 'USD';
+  richApproval.subject = 'Capture payment';
+  richApproval.amountCents = 92000;
+  const richBasePath = join(workDir, 'rich-base.flow.json');
+  await writeFile(richBasePath, JSON.stringify(richBase), 'utf8');
+
+  const relocationMutations: Array<readonly [string, (flow: Record<string, unknown>) => void]> = [
+    ['expiresInSec-into-input', f => {
+      const n = (f.nodes as Array<Record<string, unknown>>)[0]!;
+      n.input = { ...(n.input as Record<string, unknown> | undefined), expiresInSec: 3600 };
+      delete n.expiresInSec;
+    }],
+    ['risk-into-input', f => {
+      const n = (f.nodes as Array<Record<string, unknown>>)[0]!;
+      n.input = { ...(n.input as Record<string, unknown> | undefined), risk: 'high' };
+      delete n.risk;
+    }],
+    ['currency-into-input', f => {
+      const n = (f.nodes as Array<Record<string, unknown>>)[0]!;
+      n.input = { ...(n.input as Record<string, unknown> | undefined), currency: 'USD' };
+      delete n.currency;
+    }],
+    ['subject-into-input', f => {
+      const n = (f.nodes as Array<Record<string, unknown>>)[0]!;
+      n.input = { ...(n.input as Record<string, unknown> | undefined), subject: 'Capture payment' };
+      delete n.subject;
+    }],
+    ['amountCents-into-input', f => {
+      const n = (f.nodes as Array<Record<string, unknown>>)[0]!;
+      n.input = { ...(n.input as Record<string, unknown> | undefined), amountCents: 92000 };
+      delete n.amountCents;
+    }],
+  ];
+  for (const [label, mutate] of relocationMutations) {
+    const mutated = structuredClone(richBase);
+    mutate(mutated);
+    const mutatedPath = join(workDir, `reloc-${label}.flow.json`);
+    await writeFile(mutatedPath, JSON.stringify(mutated), 'utf8');
+    const res = await runCompiledCli(['diff', richBasePath, mutatedPath, '--fail-on-risk', '--json']);
+    assert.equal(res.code, 2, `[cli diff ${label}] expected exit 2, got ${res.code}: ${res.stdout}`);
+    const parsed = JSON.parse(res.stdout) as { riskFlags: Array<{ kind: string; target: string }> };
+    assert.ok(
+      parsed.riskFlags.some(f => f.kind === 'approval_gate_modified' && f.target === 'approve_capture'),
+      `[cli diff ${label}] expected approval_gate_modified, got ${res.stdout}`,
+    );
+  }
+
   // Unchanged and purely cosmetic title/description changes must exit 0
   const cosmetic = structuredClone(docAgent);
   (cosmetic.nodes as Array<Record<string, unknown>>)[0]!.title = 'Updated Title';
@@ -233,6 +284,55 @@ stderr=${res.stderr}`,
   await writeFile(cosmeticPath, JSON.stringify(cosmetic), 'utf8');
   const cosmeticRes = await runCompiledCli(['diff', basePath, cosmeticPath, '--fail-on-risk', '--json']);
   assert.equal(cosmeticRes.code, 0, `[cli diff cosmetic] expected exit 0, got ${cosmeticRes.code}: ${cosmeticRes.stdout}`);
+
+  // CLI diff --help documents approval_gate_modified
+  const helpRes = await runCompiledCli(['diff', '--help']);
+  assert.equal(helpRes.code, 0);
+  assert.match(helpRes.stdout, /approval_gate_modified/);
+});
+
+test('V31-P1-01: shipped shopify-webhook-high-risk-approval-capture passes unmutated and rejects mutated pinned capture amount', async t => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-shopify-warrant-'));
+  t.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const examplePath = fileURLToPath(
+    new URL('../../../examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json', import.meta.url),
+  );
+
+  // 1. Unmutated shipped example passes strict dry-run with simulatedDecisionPathVerified: true and 0 external writes
+  const validRes = await runCompiledCli(['test', examplePath, '--dry-run', '--strict']);
+  assert.equal(validRes.code, 0, `unmutated example failed: stdout=${validRes.stdout}\nstderr=${validRes.stderr}`);
+  const validJson = JSON.parse(validRes.stdout) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    executedExternalWrites: number;
+  };
+  assert.equal(validJson.ok, true);
+  assert.equal(validJson.simulatedDecisionPathVerified, true);
+  assert.equal(validJson.executedExternalWrites, 0);
+
+  // 2. Mutate ONLY capture_payment.args.amount to "10.00" while keeping existing approval binding and capture output pin "920.00"
+  const mutatedFlow = JSON.parse(readFileSync(examplePath, 'utf8')) as {
+    nodes: Array<Record<string, unknown>>;
+  };
+  const captureNode = mutatedFlow.nodes.find(n => n.id === 'capture_payment');
+  assert.ok(captureNode && typeof captureNode.args === 'object' && captureNode.args !== null);
+  (captureNode.args as Record<string, unknown>).amount = '10.00';
+  const mutatedPath = join(workDir, 'mutated-shopify-capture.flow.json');
+  await writeFile(mutatedPath, JSON.stringify(mutatedFlow), 'utf8');
+
+  const mutatedRes = await runCompiledCli(['test', mutatedPath, '--dry-run', '--strict']);
+  assert.equal(mutatedRes.code, 1, `mutated capture_payment.args.amount MUST exit 1, got ${mutatedRes.code}: ${mutatedRes.stdout}`);
+  const mutatedJson = JSON.parse(mutatedRes.stdout) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    error?: string;
+  };
+  assert.equal(mutatedJson.ok, false);
+  assert.equal(mutatedJson.simulatedDecisionPathVerified, false);
+  assert.match(mutatedRes.stdout, /WARRANT_BINDING_MISMATCH/);
 });
 
 test('V30-P2-02: 88-tool registry descriptors reject stale governed pins in both TS validator and compiled WASM kernel', async () => {

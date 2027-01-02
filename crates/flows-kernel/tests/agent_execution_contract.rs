@@ -91,12 +91,11 @@ fn replay_legacy_options_preserve_compatibility_for_new_v30_guards() {
         }
     }
 
-    // V30-P2-05: standalone llm stricter instruction validation stays gated behind legacy replay options
+    // V30-P2-05: standalone llm static-expr instruction validation stays gated behind legacy approval/wave4 options
     for target_id in [
         "standalone_llm_instructions_static_expr_number_rejected",
         "standalone_llm_instructions_static_expr_null_rejected",
         "standalone_llm_instructions_static_expr_blank_rejected",
-        "standalone_llm_instructions_bom_rejected",
     ] {
         let vector = vectors
             .iter()
@@ -118,9 +117,44 @@ fn replay_legacy_options_preserve_compatibility_for_new_v30_guards() {
         );
     }
 
-    // V30-P2-04: literal U+FEFF (BOM) and U+0085 (NEL) in agent_loop instructions & stopCondition
-    // preserve legacy Rust str::trim() semantics when allow_legacy_approvals=true (workflow replay)
-    // and enforce ECMAScript whitespace parity under default publish validation.
+    // V31-P2-02: whitespace semantics are split cleanly into allow_legacy_whitespace so patched worker
+    // executions (allow_legacy_approvals=true, allow_legacy_whitespace=false) accept published U+0085
+    // and reject U+FEFF, while unpatched historical replays (allow_legacy_whitespace=true) preserve
+    // legacy Rust str::trim() semantics.
+    let legacy_ws_opts = ValidateOptions {
+        allow_legacy_approvals: true,
+        allow_legacy_patterns: true,
+        allow_legacy_whitespace: true,
+        ..ValidateOptions::default()
+    };
+    let bom_llm_vector = vectors
+        .iter()
+        .find(|v| v["id"].as_str() == Some("standalone_llm_instructions_bom_rejected"))
+        .expect("missing standalone_llm_instructions_bom_rejected");
+    assert!(
+        !validate_flow_with_schemas_opts(
+            &bom_llm_vector["flow"],
+            &BTreeMap::new(),
+            legacy_replay_opts
+        )
+        .valid,
+        "patched worker mode (allow_legacy_whitespace=false) must reject standalone llm U+FEFF"
+    );
+    assert!(
+        validate_flow_with_schemas_opts(&bom_llm_vector["flow"], &BTreeMap::new(), legacy_ws_opts)
+            .valid,
+        "legacy whitespace mode (allow_legacy_whitespace=true) must accept historical standalone llm U+FEFF"
+    );
+    assert!(
+        validate_flow_with_schemas_opts(
+            &bom_llm_vector["flow"],
+            &BTreeMap::new(),
+            legacy_wave4_opts
+        )
+        .valid,
+        "allow_legacy_wave4=true must continue skipping wave4 checks"
+    );
+
     let make_loop_flow = |instructions: &str, stop: Option<&str>| {
         let mut loop_node = serde_json::json!({
             "id": "run_loop",
@@ -145,29 +179,35 @@ fn replay_legacy_options_preserve_compatibility_for_new_v30_guards() {
         })
     };
 
-    // BOM literal instructions & stopCondition: rejected strictly, accepted under allow_legacy_approvals
+    // BOM literal instructions & stopCondition: rejected strictly AND under patched worker mode,
+    // accepted ONLY under allow_legacy_whitespace=true (pre-patch historical replay).
     let bom_instr = make_loop_flow("\u{FEFF}", None);
     assert!(!validate_flow_value(&bom_instr).valid);
     assert!(
-        validate_flow_with_schemas_opts(&bom_instr, &BTreeMap::new(), legacy_replay_opts).valid
+        !validate_flow_with_schemas_opts(&bom_instr, &BTreeMap::new(), legacy_replay_opts).valid
     );
+    assert!(validate_flow_with_schemas_opts(&bom_instr, &BTreeMap::new(), legacy_ws_opts).valid);
 
     let bom_stop = make_loop_flow("Check order", Some("\u{FEFF}"));
     assert!(!validate_flow_value(&bom_stop).valid);
-    assert!(validate_flow_with_schemas_opts(&bom_stop, &BTreeMap::new(), legacy_replay_opts).valid);
+    assert!(
+        !validate_flow_with_schemas_opts(&bom_stop, &BTreeMap::new(), legacy_replay_opts).valid
+    );
+    assert!(validate_flow_with_schemas_opts(&bom_stop, &BTreeMap::new(), legacy_ws_opts).valid);
 
-    // NEL literal instructions & stopCondition: accepted strictly, rejected under allow_legacy_approvals
+    // NEL literal instructions & stopCondition: accepted strictly AND under patched worker mode,
+    // rejected ONLY under allow_legacy_whitespace=true (pre-patch historical replay).
     let nel_instr = make_loop_flow("\u{0085}", None);
     assert!(validate_flow_value(&nel_instr).valid);
     assert!(
-        !validate_flow_with_schemas_opts(&nel_instr, &BTreeMap::new(), legacy_replay_opts).valid
+        validate_flow_with_schemas_opts(&nel_instr, &BTreeMap::new(), legacy_replay_opts).valid
     );
+    assert!(!validate_flow_with_schemas_opts(&nel_instr, &BTreeMap::new(), legacy_ws_opts).valid);
 
     let nel_stop = make_loop_flow("Check order", Some("\u{0085}"));
     assert!(validate_flow_value(&nel_stop).valid);
-    assert!(
-        !validate_flow_with_schemas_opts(&nel_stop, &BTreeMap::new(), legacy_replay_opts).valid
-    );
+    assert!(validate_flow_with_schemas_opts(&nel_stop, &BTreeMap::new(), legacy_replay_opts).valid);
+    assert!(!validate_flow_with_schemas_opts(&nel_stop, &BTreeMap::new(), legacy_ws_opts).valid);
 }
 
 #[test]

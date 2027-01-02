@@ -90,6 +90,7 @@ test("the legacy replay options are refused at the wasm boundary", () => {
     noop,
   );
   assert.throws(() => kernel.validateFlowWithSchemas(legacyForm, {}, { allowLegacyPatterns: true }), /allowLegacyPatterns|INVALID_INPUT/);
+  assert.throws(() => kernel.validateFlowWithSchemas(invalid, {}, { allowLegacyWhitespace: true }), /allowLegacyWhitespace|INVALID_INPUT/);
   const report = kernel.validateFlow(legacyForm);
   assert.equal(report.valid, false);
   assert.match(report.errors[0].message, /`code`/);

@@ -21,6 +21,7 @@ pub struct ValidateOptions {
     pub allow_legacy_wave4: bool,
     pub allow_legacy_patterns: bool,
     pub allow_legacy_approvals: bool,
+    pub allow_legacy_whitespace: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -327,6 +328,7 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                     profile,
                     options.allow_legacy_patterns,
                     options.allow_legacy_approvals,
+                    options.allow_legacy_whitespace,
                     report,
                 );
             }
@@ -613,21 +615,29 @@ fn valid_agent_model(value: &Value) -> bool {
     })
 }
 
-pub(crate) fn agent_loop_text(value: &Value, max_chars: usize, allow_legacy: bool) -> bool {
+pub(crate) fn agent_loop_text(
+    value: &Value,
+    max_chars: usize,
+    allow_legacy_approvals: bool,
+    allow_legacy_whitespace: bool,
+) -> bool {
+    fn trim_str(text: &str, allow_legacy_whitespace: bool) -> &str {
+        if allow_legacy_whitespace {
+            text.trim()
+        } else {
+            trim_ecma_whitespace(text)
+        }
+    }
     match value {
         Value::String(text) => {
-            let trimmed = if allow_legacy {
-                text.trim()
-            } else {
-                trim_ecma_whitespace(text)
-            };
-            !trimmed.is_empty() && text.chars().count() <= max_chars
+            !trim_str(text, allow_legacy_whitespace).is_empty() && text.chars().count() <= max_chars
         }
-        other if allow_legacy => is_expression(other),
+        other if allow_legacy_approvals => is_expression(other),
         other => match inspect_approval_expr(other) {
             StaticApprovalExpr::Dynamic => true,
             StaticApprovalExpr::Static(Value::String(text)) => {
-                !trim_ecma_whitespace(&text).is_empty() && text.chars().count() <= max_chars
+                !trim_str(&text, allow_legacy_whitespace).is_empty()
+                    && text.chars().count() <= max_chars
             }
             _ => false,
         },
@@ -1744,6 +1754,7 @@ fn check_agent_loop(
             text,
             AGENT_LOOP_MAX_INSTRUCTION_CHARS,
             options.allow_legacy_approvals,
+            options.allow_legacy_whitespace,
         )
     }) {
         reject(
@@ -1931,7 +1942,7 @@ fn check_agent_loop(
     match node.get("stopCondition") {
         None => {}
         Some(Value::String(phrase))
-            if (if options.allow_legacy_approvals {
+            if (if options.allow_legacy_whitespace {
                 phrase.trim()
             } else {
                 trim_ecma_whitespace(phrase)
@@ -4324,7 +4335,7 @@ fn node_config(
         } => {
             if allowed_tools.is_empty()
                 || allowed_tools.iter().any(|s| {
-                    let trimmed = if options.allow_legacy_approvals {
+                    let trimmed = if options.allow_legacy_whitespace {
                         s.trim()
                     } else {
                         trim_ecma_whitespace(s)

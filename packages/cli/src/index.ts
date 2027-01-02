@@ -194,7 +194,8 @@ const COMMANDS: readonly CommandHelp[] = [
     ],
     notes: [
       'Ignores cosmetic key order, node/edge array order, and ui layout x/y coordinate noise unless --include-layout is set.',
-      'Flags new_external_write, removed_approval_gate, tool_schema_pin_changed, error_handling_weakened, trigger_changed, and code_node_modified.',
+      'Flags new_external_write, external_write_activated, external_write_modified, removed_approval_gate, approval_gate_modified, tool_schema_pin_changed, error_handling_weakened, trigger_changed, code_node_modified, subflow_changed, and connector_changed.',
+      'approval_gate_modified flags changes to approval bindings on live approval nodes: top-level ledgerAction, target, expiresInSec, risk, subject, amountCents, currency, approvers/requiredApprovals, governedTool/governedArgs, and approval input payloads (including relocating top-level fields into input).',
     ],
     examples: [
       'archway-flows diff before.flow.json after.flow.json',

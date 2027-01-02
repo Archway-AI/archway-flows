@@ -2839,3 +2839,86 @@ test('a finish reason that contradicts the returned tool calls executes nothing'
     assert.deepEqual(result.uncertainActionIds, [], label);
   }
 });
+
+test('V31-P2-04: runAgentLoop rejects invalid outputSchema before tool discovery or model invocation', async () => {
+  const invalidSchemas: Array<readonly [string, unknown]> = [
+    ['empty object', {}],
+    ['unconstrained object', { type: 'object' }],
+    ['non-object string', { type: 'string' }],
+  ];
+  for (const [label, schema] of invalidSchemas) {
+    let providerCalls = 0;
+    let listToolsCalls = 0;
+    const provider: AgentModelProvider = {
+      system: 'test',
+      defaultModel: 'gpt-4o-mini',
+      async complete() {
+        providerCalls += 1;
+        return finalTurn('{"summary":"should-not-run"}');
+      },
+    };
+    const toolExecutor = {
+      async listTools() {
+        listToolsCalls += 1;
+        return [readDescriptor];
+      },
+      async callTool() {
+        throw new Error('unexpected callTool');
+      },
+    };
+    const result = await runAgentLoop(
+      { ...readOnlyRequest, outputSchema: schema as never },
+      { provider, toolExecutor, shadowMode: false },
+    );
+    assert.equal(result.ok, false, label);
+    if (!result.ok) {
+      assert.equal(result.code, 'AGENT_OUTPUT_SCHEMA_INVALID', label);
+    }
+    assert.equal(providerCalls, 0, `[${label}] must make 0 provider calls`);
+    assert.equal(listToolsCalls, 0, `[${label}] must make 0 listTools calls`);
+  }
+
+  // Positive control 1: omitted outputSchema executes 1 provider call
+  let omittedCalls = 0;
+  const omittedRes = await runAgentLoop(readOnlyRequest, {
+    provider: {
+      system: 'test',
+      defaultModel: 'gpt-4o-mini',
+      async complete() {
+        omittedCalls += 1;
+        return finalTurn('done');
+      },
+    },
+    toolExecutor: fakeExecutor([readDescriptor]).executor,
+    shadowMode: false,
+  });
+  assert.equal(omittedRes.ok, true);
+  assert.equal(omittedCalls, 1);
+
+  // Positive control 2: constrained object outputSchema executes 1 provider call
+  let constrainedCalls = 0;
+  const constrainedRes = await runAgentLoop(
+    {
+      ...readOnlyRequest,
+      outputSchema: {
+        type: 'object',
+        properties: { summary: { type: 'string' } },
+        additionalProperties: false,
+      },
+    },
+    {
+      provider: {
+        system: 'test',
+        defaultModel: 'gpt-4o-mini',
+        async complete() {
+          constrainedCalls += 1;
+          return finalTurn('{"summary":"ok"}');
+        },
+      },
+      toolExecutor: fakeExecutor([readDescriptor]).executor,
+      shadowMode: false,
+    },
+  );
+  assert.equal(constrainedRes.ok, true);
+  assert.equal(constrainedCalls, 1);
+});

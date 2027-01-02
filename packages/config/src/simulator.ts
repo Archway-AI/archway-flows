@@ -9,8 +9,18 @@ import {
 } from './exact-decimal.js';
 import { scanRawSecrets } from './secret-scanner.js';
 import { evaluateFilter } from './filter.js';
-import { AGENT_LOOP_EXECUTION_LIMITS, isNativeLlmBlockedByGovernance } from './agent-limits.js';
+import {
+  AGENT_LOOP_EXECUTION_LIMITS,
+  STANDALONE_LLM_INSTRUCTIONS_MAX_CODE_POINTS,
+  isNativeLlmBlockedByGovernance,
+} from './agent-limits.js';
 import { evaluateKernelExpr, hasResolvedDynamicIdentity, parseKernelExpr } from './kernel-expr.js';
+import {
+  collectFilterStepRefs,
+  collectNodeDataStepRefs,
+  collectValueStepRefs,
+  type StepDependencyCollection,
+} from './step-dependencies.js';
 import { PureTsFlowValidator, type FlowValidationResult, type FlowValidatorPort } from './validator.js';
 import {
   defaultFileTransformOutputMode, isFileTransformOption, isFileTransformSource, isPublicHttpsUrl, resolveRunMode,
@@ -1472,121 +1482,6 @@ export function createDefaultBoundedCodeEvaluator(
   };
 }
 
-interface StepPathRef {
-  readonly stepId: string;
-  readonly subPath: readonly string[];
-}
-
-function collectExprStepRefs(exprSource: string, stepRefs: StepPathRef[], loopFlag: { refLoop: boolean }): void {
-  try {
-    const parsed = parseKernelExpr(exprSource);
-    for (const path of parsed.paths) {
-      if (path[0] === 'steps' && typeof path[1] === 'string' && !forbidden.has(path[1])) {
-        stepRefs.push({ stepId: path[1], subPath: path.slice(2) });
-      } else if (path[0] === 'loop') {
-        loopFlag.refLoop = true;
-      }
-    }
-    return;
-  } catch {
-    // Non-strict expression fallback: scan tokens outside string literals.
-  }
-  const tokens = scanJsTopLevelTokens(exprSource);
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!;
-    if (tok.kind !== 'ident') continue;
-    const prev = i > 0 ? tokens[i - 1] : undefined;
-    if (prev?.kind === 'punct' && prev.value === '.') continue;
-    const dot = tokens[i + 1];
-    const next = tokens[i + 2];
-    if (tok.value === 'steps' && dot?.kind === 'punct' && dot.value === '.' && next?.kind === 'ident') {
-      const subPath: string[] = [];
-      let cursor = i + 3;
-      while (cursor + 1 < tokens.length) {
-        const segDot = tokens[cursor];
-        const segIdent = tokens[cursor + 1];
-        if (segDot?.kind === 'punct' && segDot.value === '.' && segIdent?.kind === 'ident') {
-          subPath.push(segIdent.value);
-          cursor += 2;
-        } else {
-          break;
-        }
-      }
-      if (!forbidden.has(next.value)) {
-        stepRefs.push({ stepId: next.value, subPath });
-      }
-    } else if (tok.value === 'loop' && (dot?.kind === 'punct' && dot.value === '.')) {
-      loopFlag.refLoop = true;
-    }
-  }
-}
-
-function collectPathStepRef(path: string, stepRefs: StepPathRef[], loopFlag: { refLoop: boolean }): void {
-  if (path.startsWith('steps.')) {
-    const parts = path.split('.');
-    const seg = parts[1];
-    if (seg && !forbidden.has(seg)) stepRefs.push({ stepId: seg, subPath: parts.slice(2) });
-  } else if (path === 'loop' || path.startsWith('loop.')) {
-    loopFlag.refLoop = true;
-  }
-}
-
-function collectFilterStepRefs(filter: unknown, stepRefs: StepPathRef[], loopFlag: { refLoop: boolean }, depth = 0): void {
-  if (depth > 12 || !isRecord(filter)) return;
-  if (typeof filter.path === 'string') {
-    collectPathStepRef(filter.path, stepRefs, loopFlag);
-  }
-  if (Array.isArray(filter.children)) {
-    for (const child of filter.children) collectFilterStepRefs(child, stepRefs, loopFlag, depth + 1);
-  }
-  if (filter.child !== undefined) {
-    collectFilterStepRefs(filter.child, stepRefs, loopFlag, depth + 1);
-  }
-  if (filter.where !== undefined) {
-    collectFilterStepRefs(filter.where, stepRefs, loopFlag, depth + 1);
-  }
-}
-
-function collectValueStepRefs(
-  value: unknown,
-  stepRefs: StepPathRef[] = [],
-  loopFlag: { refLoop: boolean } = { refLoop: false },
-  depth = 0,
-): { readonly stepRefs: readonly StepPathRef[]; readonly refLoop: boolean } {
-  if (depth > 24 || value === null || value === undefined) return { stepRefs, refLoop: loopFlag.refLoop };
-  if (typeof value === 'string') {
-    if (value.startsWith('steps.') || value === 'loop' || value.startsWith('loop.')) {
-      collectPathStepRef(value, stepRefs, loopFlag);
-    }
-    if (value.includes('{{')) {
-      const re = /\{\{([\s\S]*?)\}\}/g;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(value)) !== null) {
-        if (m[1]?.trim()) collectExprStepRefs(m[1].trim(), stepRefs, loopFlag);
-      }
-    }
-    return { stepRefs, refLoop: loopFlag.refLoop };
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) collectValueStepRefs(item, stepRefs, loopFlag, depth + 1);
-    return { stepRefs, refLoop: loopFlag.refLoop };
-  }
-  if (isRecord(value)) {
-    if (Object.hasOwn(value, '$expr') && typeof value.$expr === 'string') {
-      collectExprStepRefs(value.$expr, stepRefs, loopFlag);
-      return { stepRefs, refLoop: loopFlag.refLoop };
-    }
-    if (typeof value.op === 'string' && (typeof value.path === 'string' || Array.isArray(value.children) || value.child !== undefined || value.where !== undefined)) {
-      collectFilterStepRefs(value, stepRefs, loopFlag, 0);
-      return { stepRefs, refLoop: loopFlag.refLoop };
-    }
-    for (const child of Object.values(value)) {
-      collectValueStepRefs(child, stepRefs, loopFlag, depth + 1);
-    }
-  }
-  return { stepRefs, refLoop: loopFlag.refLoop };
-}
-
 const SIM_SCHEMA_HASH_RE = /^sha256:[0-9a-f]{64}$/;
 
 export function classifyDryRunStepExecutionKind(
@@ -1894,16 +1789,15 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       subPath.length >= 2 &&
       subPath[0] === 'output' &&
       (subPath[1] === 'count' || subPath[1] === 'batchCount');
-    const collectSyntheticDeps = (
-      value: unknown,
+    const collectSyntheticFromCollection = (
+      collection: StepDependencyCollection,
       opts?: { readonly allowApprovedStepIds?: ReadonlySet<string> },
     ): string[] => {
-      const { stepRefs, refLoop } = collectValueStepRefs(value);
       const found = new Set<string>();
-      if (refLoop) {
+      if (collection.readsLoopAny) {
         for (const src of loopDataTaintedSources) found.add(src);
       }
-      for (const ref of stepRefs) {
+      for (const ref of collection.stepRefs) {
         if (opts?.allowApprovedStepIds?.has(ref.stepId)) {
           const approvalDeps = approvalSyntheticSources.get(ref.stepId);
           if (approvalDeps) {
@@ -1923,21 +1817,16 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
       return [...found].sort(compareStringsByScalar);
     };
-    const collectNodeInputSyntheticDeps = (node: Node): string[] => {
-      const fieldsToCheck: unknown[] = [
-        node.input, node.source, node.items, node.output, node.fields, node.merge,
-        node.mapping, node.template, node.args, node.params, node.query,
-        node.a, node.left, node.datasetA, node.sourceA,
-        node.b, node.right, node.datasetB, node.sourceB,
-        node.groupBy, node.aggregations, node.operations, node.field, node.key, node.by,
-      ];
-      const found = new Set<string>();
-      for (const entry of fieldsToCheck) {
-        if (entry === undefined) continue;
-        for (const src of collectSyntheticDeps(entry)) found.add(src);
-      }
-      return [...found].sort(compareStringsByScalar);
-    };
+    const collectSyntheticDeps = (
+      value: unknown,
+      opts?: { readonly allowApprovedStepIds?: ReadonlySet<string> },
+    ): string[] => collectSyntheticFromCollection(collectValueStepRefs(value), opts);
+    const collectSyntheticFilterDeps = (
+      filter: unknown,
+      opts?: { readonly allowApprovedStepIds?: ReadonlySet<string> },
+    ): string[] => collectSyntheticFromCollection(collectFilterStepRefs(filter), opts);
+    const collectNodeInputSyntheticDeps = (node: Node): string[] =>
+      collectSyntheticFromCollection(collectNodeDataStepRefs(node));
     const getSyntheticIdentityStepIds = (): Set<string> => {
       const ids = new Set<string>(syntheticDryRunStepIds);
       for (const id of syntheticDataSources.keys()) {
@@ -2535,7 +2424,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     };
     const validateExternalWarrant = (
       node: Node,
-      resolvedArgs: unknown,
+      getResolvedArgs: (() => unknown) | undefined,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
       markInconclusive?: (deps: readonly string[]) => void,
@@ -2553,6 +2442,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
           return;
         }
+        const resolvedArgs = getResolvedArgs ? getResolvedArgs() : {};
         consumeSimulatedWarrant(node.warrantRef, approved => {
           let callArgsCanonical: string;
           try {
@@ -2568,6 +2458,13 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             throw new Error('WARRANT_BINDING_MISMATCH');
           }
         }, markInconclusive);
+        const governedArgDeps = collectSyntheticDeps(
+          node.args ?? node.params ?? node.query ?? node.input,
+          { allowApprovedStepIds: new Set(issuedApprovals.keys()) },
+        );
+        if (governedArgDeps.length > 0 && markInconclusive) {
+          markInconclusive(governedArgDeps);
+        }
       } else if (node.type === 'agent') {
         if (node.warrant !== undefined) throw new Error('WARRANT_INVALID');
         if (node.allowGovernedWrites === true) {
@@ -2619,9 +2516,62 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             }, markInconclusive);
           }
         }
-      } else if (node.type === 'cli' && node.warrantRef !== undefined) {
+      } else if (node.warrantRef !== undefined) {
         consumeSimulatedWarrant(node.warrantRef, () => {}, markInconclusive);
       }
+    };
+    const validateStandaloneLlmInstructions = (
+      node: Node,
+      budget?: OutputByteBudget,
+      markInconclusive?: (deps: readonly string[]) => void,
+    ): { readonly resolvedInstructions: unknown; readonly resolvedSystem: unknown } => {
+      const llmObj = isRecord(node.llm) ? node.llm : null;
+      const hasInstructions = Object.hasOwn(node, 'instructions') && node.instructions !== undefined;
+      let resolvedInstructions: unknown = undefined;
+      if (!hasInstructions) {
+        if (strictKernelExpr) throw new Error('INVALID_LLM_CONFIG');
+      } else {
+        const instrSyntheticDeps = collectSyntheticDeps(node.instructions, {
+          allowApprovedStepIds: new Set(issuedApprovals.keys()),
+        });
+        resolvedInstructions = resolveVal(node.instructions, context, budget);
+        if (instrSyntheticDeps.length > 0 && (resolvedInstructions === undefined || resolvedInstructions === null)) {
+          markInconclusive?.(instrSyntheticDeps);
+        } else {
+          if (typeof resolvedInstructions !== 'string') {
+            throw new Error('INVALID_LLM_CONFIG');
+          }
+          const trimmed = resolvedInstructions.trim();
+          if (
+            trimmed.length === 0 ||
+            Array.from(trimmed).length > STANDALONE_LLM_INSTRUCTIONS_MAX_CODE_POINTS
+          ) {
+            throw new Error('INVALID_LLM_CONFIG');
+          }
+          if (instrSyntheticDeps.length > 0) {
+            markInconclusive?.(instrSyntheticDeps);
+          }
+        }
+      }
+      const rawSystem = llmObj?.systemPrompt ?? llmObj?.system ?? node.systemPrompt ?? node.system;
+      let resolvedSystem: unknown = undefined;
+      if (rawSystem !== undefined) {
+        const sysSyntheticDeps = collectSyntheticDeps(rawSystem, {
+          allowApprovedStepIds: new Set(issuedApprovals.keys()),
+        });
+        resolvedSystem = resolveVal(rawSystem, context, budget);
+        if (sysSyntheticDeps.length > 0 && (resolvedSystem === undefined || resolvedSystem === null)) {
+          markInconclusive?.(sysSyntheticDeps);
+        } else {
+          if (strictKernelExpr && resolvedSystem !== undefined && typeof resolvedSystem !== 'string') {
+            throw new Error('INVALID_LLM_CONFIG');
+          }
+          if (sysSyntheticDeps.length > 0) {
+            markInconclusive?.(sysSyntheticDeps);
+          }
+        }
+      }
+      return { resolvedInstructions, resolvedSystem };
     };
     const validateAgentInstructions = (
       node: Node,
@@ -2786,12 +2736,15 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       if (runMode !== 'live') {
         skippedWrite = fileTransform ? isBlobPutSpec(node) : external && !readOnly;
         if (external || isBlobPutSpec(node)) validateExternalIdempotency(node, markInconclusive);
-        if (external && (node.type === 'agent' || node.type === 'agent_loop' || !hasPin)) {
+        if (llmNode) {
+          validateStandaloneLlmInstructions(node, createStepBudget(node.id), markInconclusive);
+        }
+        if (external || fileTransform) {
           const modeBudget = createStepBudget(node.id);
           validateAgentInstructions(node, modeBudget, markInconclusive);
           validateExternalWarrant(
             node,
-            node.type === 'agent' || node.type === 'agent_loop' ? undefined : args(modeBudget),
+            node.type === 'agent' || node.type === 'agent_loop' ? undefined : () => args(modeBudget),
             localNodes,
             localEdges,
             markInconclusive,
@@ -2817,8 +2770,13 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
       if (llmNode) {
         skippedWrite = false;
+        const llmBudget = createStepBudget(node.id);
+        const { resolvedInstructions, resolvedSystem } = validateStandaloneLlmInstructions(
+          node,
+          llmBudget,
+          markInconclusive,
+        );
         if (!hasPin) {
-          const llmBudget = createStepBudget(node.id);
           const llmObj = isRecord(node.llm) ? node.llm : null;
           const provider = typeof (llmObj?.provider ?? node.provider) === 'string'
             ? String(llmObj?.provider ?? node.provider)
@@ -2826,18 +2784,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           const model = typeof (llmObj?.model ?? node.model) === 'string'
             ? String(llmObj?.model ?? node.model)
             : 'unknown';
-          const resolvedInstructions = resolveVal(node.instructions, context, llmBudget);
-          if (strictKernelExpr && (typeof resolvedInstructions !== 'string' || !resolvedInstructions.trim())) {
-            throw new Error('INVALID_ARGS');
-          }
           const instructionsText = typeof resolvedInstructions === 'string'
             ? resolvedInstructions
             : canonicalizeJson(resolvedInstructions ?? '');
-          const rawSystem = llmObj?.systemPrompt ?? llmObj?.system ?? node.systemPrompt ?? node.system;
-          const resolvedSystem = rawSystem !== undefined ? resolveVal(rawSystem, context, llmBudget) : undefined;
-          if (strictKernelExpr && resolvedSystem !== undefined && typeof resolvedSystem !== 'string') {
-            throw new Error('INVALID_ARGS');
-          }
           const resolvedInput = node.input !== undefined ? resolveVal(node.input, context, llmBudget) : undefined;
           const schema = node.outputSchema ?? llmObj?.responseSchema;
           const snippet = instructionsText.replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -2864,6 +2813,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         const operation = node.operation as FileTransformOperation;
         skippedWrite = isBlobPutSpec(node);
         if (skippedWrite) validateExternalIdempotency(node, markInconclusive);
+        validateExternalWarrant(node, undefined, localNodes, localEdges, markInconclusive);
         if (!hasPin) {
           simulateFileTransformInputs(node, operation);
           syntheticDryRunStepIds.add(node.id);
@@ -2878,11 +2828,29 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         const isJsCodeNode = isJsCodeNodeSpec(node);
         const isDefaultJsCodeNode = isDefaultJsCodeNodeSpec(node);
         skippedWrite = !readOnly;
+        let resolvedArgsComputed = false;
+        let resolvedArgsValue: unknown = undefined;
+        const getResolvedArgs = (budget?: OutputByteBudget): unknown => {
+          if (!resolvedArgsComputed) {
+            resolvedArgsValue = args(budget);
+            resolvedArgsComputed = true;
+          }
+          return resolvedArgsValue;
+        };
         validateExternalIdempotency(node, markInconclusive);
         if (node.type === 'agent' || node.type === 'agent_loop') {
           const agentPreflightBudget = createStepBudget(node.id);
           validateAgentInstructions(node, agentPreflightBudget, markInconclusive);
           validateExternalWarrant(node, undefined, localNodes, localEdges, markInconclusive);
+        } else {
+          const warrantPreflightBudget = createStepBudget(node.id);
+          validateExternalWarrant(
+            node,
+            () => getResolvedArgs(warrantPreflightBudget),
+            localNodes,
+            localEdges,
+            markInconclusive,
+          );
         }
         if (!hasPin) {
           const defaultVmMod =
@@ -2895,10 +2863,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             (readOnly && options.onReadOnlyTool) || willRunCode
               ? undefined
               : createStepBudget(node.id);
-          const resolvedArgs = args(externalBudget);
-          if (node.type !== 'agent' && node.type !== 'agent_loop') {
-            validateExternalWarrant(node, resolvedArgs, localNodes, localEdges, markInconclusive);
-          }
+          const resolvedArgs = getResolvedArgs(externalBudget);
           if (readOnly && options.onReadOnlyTool) {
             syntheticDryRunStepIds.delete(node.id);
             executedReadOnlyHooks++;
@@ -3053,11 +3018,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           });
         }
       } else if (node.type === 'branch') {
-        const condDeps = collectSyntheticDeps(node.condition);
+        const branchCond = node.condition ?? node.when;
+        const condDeps = collectSyntheticFilterDeps(branchCond);
         if (condDeps.length > 0) {
           markInconclusive(condDeps);
         }
-        const matched = choose(node.condition);
+        const matched = choose(branchCond);
         output = { result: matched };
         port = matched ? 'true' : 'false';
         usedPin = false;
@@ -3065,10 +3031,16 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       else if (node.type === 'switch') {
         port = 'default';
         let matched = false;
+        if (node.value !== undefined) {
+          const valDeps = collectSyntheticDeps(node.value);
+          if (valDeps.length > 0) {
+            markInconclusive(valDeps);
+          }
+        }
         for (const entry of Array.isArray(node.cases) ? node.cases : []) {
           if (!isRecord(entry)) continue;
           const entryCond = entry.condition ?? entry.when;
-          const entryDeps = collectSyntheticDeps(entryCond);
+          const entryDeps = collectSyntheticFilterDeps(entryCond);
           if (entryDeps.length > 0) {
             markInconclusive(entryDeps);
           }

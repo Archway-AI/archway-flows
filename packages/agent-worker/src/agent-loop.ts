@@ -8,6 +8,7 @@ import {
   isValidAgentModel,
   scanRawSecrets,
   sha256Hex,
+  validFormInputSchema,
   validateKernelFilter,
 } from '@archwayai/flows-config';
 import {
@@ -597,7 +598,10 @@ export async function runAgentLoop(
     }
 
     const outputSchema = request.outputSchema;
-    if (outputSchema !== undefined && !validateJsonSchema(outputSchema)) {
+    if (
+      outputSchema !== undefined &&
+      (!validFormInputSchema(outputSchema) || !validateJsonSchema(outputSchema))
+    ) {
       throw new AgentLoopError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid output schema');
     }
 
