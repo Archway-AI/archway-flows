@@ -10,7 +10,7 @@ export { runSealCli, type SealCliResult } from './seal-cli.js';
 export { registerOpenApiPackTools } from './connectors/openapi-runtime.js';
 export { executeDemoToolFixture } from './demo-fixtures.js';
 export { computeShopifyThrottleWaitMs } from './connectors/shopify.js';
-export { assertReadOnlySelectSql, executeReadOnlySql } from './connectors/postgres.js';
+export { assertReadOnlySelectSql, createPostgresHandlers, executeReadOnlySql } from './connectors/postgres.js';
 export {
   assertSafeOutboundWebhookUrl,
   isBlockedIpAddress,

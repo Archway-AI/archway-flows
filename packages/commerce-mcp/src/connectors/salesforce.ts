@@ -9,7 +9,7 @@ import { CommerceMcpError, type SalesforceProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
 
 const SAFE_SF_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const SAFE_SF_LOCATOR_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SAFE_SF_RECORD_ID_RE = /^[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?$/;
 const SAFE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function nonEmptyStr(value: unknown): string | undefined {
@@ -59,31 +59,62 @@ function parseAmountCents(raw: unknown): number | undefined {
   return undefined;
 }
 
-function extractQueryLocator(nextRecordsUrl: unknown): string | undefined {
-  const raw = nonEmptyStr(nextRecordsUrl);
-  if (!raw) return undefined;
-  const idx = raw.lastIndexOf('/');
-  const token = idx >= 0 ? raw.slice(idx + 1) : raw;
-  return SAFE_SF_LOCATOR_RE.test(token) ? token : undefined;
+function validateSalesforceCursorId(rawCursor: unknown): string | undefined {
+  if (rawCursor === undefined || rawCursor === null) return undefined;
+  if (typeof rawCursor !== 'string') {
+    throw new CommerceMcpError(
+      'INVALID_ARGUMENTS',
+      'salesforce cursor must be a 15- or 18-character alphanumeric Salesforce record ID',
+      { provider: 'salesforce' },
+    );
+  }
+  const trimmed = rawCursor.trim();
+  if (!trimmed) return undefined;
+  if (!SAFE_SF_RECORD_ID_RE.test(trimmed)) {
+    throw new CommerceMcpError(
+      'INVALID_ARGUMENTS',
+      'salesforce cursor must be a 15- or 18-character alphanumeric Salesforce record ID',
+      { provider: 'salesforce' },
+    );
+  }
+  return trimmed;
 }
 
-function resolveQueryUrl(baseUrl: string, apiVersion: string, soql: string, cursor?: string): URL {
-  if (cursor) {
-    const locator = cursor.includes('/') ? cursor.slice(cursor.lastIndexOf('/') + 1) : cursor;
-    if (!SAFE_SF_LOCATOR_RE.test(locator)) {
-      throw new CommerceMcpError('INVALID_ARGUMENTS', 'salesforce cursor must be a valid query locator token', {
-        provider: 'salesforce',
-      });
-    }
-    const encodedLocator = encodeSafePathSegment('salesforce', 'cursor', locator);
-    const url = new URL(`${baseUrl}/services/data/${apiVersion}/query/${encodedLocator}`);
-    assertUrlWithinBase('salesforce', baseUrl, url);
-    return url;
-  }
+function buildSoqlQueryUrl(baseUrl: string, apiVersion: string, soql: string): URL {
   const url = new URL(`${baseUrl}/services/data/${apiVersion}/query`);
   url.searchParams.set('q', soql);
   assertUrlWithinBase('salesforce', baseUrl, url);
   return url;
+}
+
+function resolveKeysetNextCursor(
+  pageRawRecords: readonly Record<string, unknown>[],
+  hasMore: boolean,
+  idFields: readonly string[],
+  status: number,
+): string | undefined {
+  if (!hasMore) return undefined;
+  if (pageRawRecords.length === 0) {
+    throw new CommerceMcpError(
+      'UPSTREAM_ERROR',
+      'salesforce query indicated additional records without returning a cursorable row',
+      { provider: 'salesforce', status },
+    );
+  }
+  const lastRow = pageRawRecords[pageRawRecords.length - 1]!;
+  let lastId: string | undefined;
+  for (const field of idFields) {
+    lastId = nonEmptyStr(lastRow[field]);
+    if (lastId) break;
+  }
+  if (!lastId || !SAFE_SF_RECORD_ID_RE.test(lastId)) {
+    throw new CommerceMcpError(
+      'UPSTREAM_ERROR',
+      'salesforce query returned record missing a valid 15- or 18-character Id for keyset pagination',
+      { provider: 'salesforce', status },
+    );
+  }
+  return lastId;
 }
 
 export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<string, ToolHandler> {
@@ -138,7 +169,7 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
     },
 
     async salesforce_search_contacts(args, ctx) {
-      const cursor = nonEmptyStr(args.cursor);
+      const cursorId = validateSalesforceCursorId(args.cursor);
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
         : 25;
@@ -155,10 +186,13 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
         const q = escapeSoqlLikeLiteral(String(args.query).trim());
         conditions.push(`(Name LIKE '%${q}%' OR Email LIKE '%${q}%')`);
       }
+      if (cursorId) {
+        conditions.push(`Id > '${cursorId}'`);
+      }
       const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
-      const soql = `SELECT Id, AccountId, Email, Name FROM Contact${whereClause} ORDER BY Id ASC LIMIT ${limit}`;
+      const soql = `SELECT Id, AccountId, Email, Name FROM Contact${whereClause} ORDER BY Id ASC LIMIT ${limit + 1}`;
 
-      const url = resolveQueryUrl(cfg.instanceUrl, apiVersion, soql, cursor);
+      const url = buildSoqlQueryUrl(cfg.instanceUrl, apiVersion, soql);
       const response = await boundedHttpFetch(
         'salesforce',
         url.toString(),
@@ -173,9 +207,12 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
         });
       }
 
-      const rawRecords = Array.isArray(response.json.records) ? response.json.records : [];
-      const contacts = rawRecords
-        .filter(isObject)
+      const rawRecords = Array.isArray(response.json.records) ? response.json.records.filter(isObject) : [];
+      const hasMore = rawRecords.length > limit || response.json.done === false;
+      const pageRawRecords = rawRecords.length > limit ? rawRecords.slice(0, limit) : rawRecords;
+      const nextCursor = resolveKeysetNextCursor(pageRawRecords, hasMore, ['Id', 'contact_id'], response.status);
+
+      const contacts = pageRawRecords
         .map(row => {
           const contactId = nonEmptyStr(row.Id) ?? nonEmptyStr(row.contact_id);
           const email = nonEmptyStr(row.Email) ?? nonEmptyStr(row.email);
@@ -189,10 +226,8 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
             ...(name ? { name: name.slice(0, 200) } : {}),
           };
         })
-        .filter((item): item is NonNullable<typeof item> => item !== null)
-        .slice(0, 100);
+        .filter((item): item is NonNullable<typeof item> => item !== null);
 
-      const nextCursor = response.json.done === false ? extractQueryLocator(response.json.nextRecordsUrl) : undefined;
       return {
         contacts,
         ...(nextCursor ? { next_cursor: nextCursor } : {}),
@@ -200,7 +235,7 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
     },
 
     async salesforce_list_opportunities(args, ctx) {
-      const cursor = nonEmptyStr(args.cursor);
+      const cursorId = validateSalesforceCursorId(args.cursor);
       const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
         ? Math.min(Math.max(args.limit, 1), 100)
         : 25;
@@ -216,10 +251,13 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
       if (typeof args.is_closed === 'boolean') {
         conditions.push(`IsClosed = ${args.is_closed ? 'true' : 'false'}`);
       }
+      if (cursorId) {
+        conditions.push(`Id > '${cursorId}'`);
+      }
       const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
-      const soql = `SELECT Id, AccountId, Name, StageName, Amount FROM Opportunity${whereClause} ORDER BY Id ASC LIMIT ${limit}`;
+      const soql = `SELECT Id, AccountId, Name, StageName, Amount FROM Opportunity${whereClause} ORDER BY Id ASC LIMIT ${limit + 1}`;
 
-      const url = resolveQueryUrl(cfg.instanceUrl, apiVersion, soql, cursor);
+      const url = buildSoqlQueryUrl(cfg.instanceUrl, apiVersion, soql);
       const response = await boundedHttpFetch(
         'salesforce',
         url.toString(),
@@ -234,9 +272,12 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
         });
       }
 
-      const rawRecords = Array.isArray(response.json.records) ? response.json.records : [];
-      const opportunities = rawRecords
-        .filter(isObject)
+      const rawRecords = Array.isArray(response.json.records) ? response.json.records.filter(isObject) : [];
+      const hasMore = rawRecords.length > limit || response.json.done === false;
+      const pageRawRecords = rawRecords.length > limit ? rawRecords.slice(0, limit) : rawRecords;
+      const nextCursor = resolveKeysetNextCursor(pageRawRecords, hasMore, ['Id', 'opportunity_id'], response.status);
+
+      const opportunities = pageRawRecords
         .map(row => {
           const opportunityId = nonEmptyStr(row.Id) ?? nonEmptyStr(row.opportunity_id);
           const name = nonEmptyStr(row.Name) ?? nonEmptyStr(row.name);
@@ -254,10 +295,8 @@ export function createSalesforceHandlers(cfg: SalesforceProviderConfig): Record<
             ...(amountCents !== undefined ? { amount_cents: amountCents } : {}),
           };
         })
-        .filter((item): item is NonNullable<typeof item> => item !== null)
-        .slice(0, 100);
+        .filter((item): item is NonNullable<typeof item> => item !== null);
 
-      const nextCursor = response.json.done === false ? extractQueryLocator(response.json.nextRecordsUrl) : undefined;
       return {
         opportunities,
         ...(nextCursor ? { next_cursor: nextCursor } : {}),

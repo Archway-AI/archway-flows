@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
   boundedHttpFetch,
@@ -26,8 +27,8 @@ export function createAirtableHandlers(cfg: AirtableProviderConfig): Record<stri
       const baseId = encodeSafePathSegment('airtable', 'base_id', args.base_id);
       const tableName = encodeSafePathSegment('airtable', 'table_name', args.table_name);
       const url = new URL(`${cfg.baseUrl}/v0/${baseId}/${tableName}`);
-      if (typeof args.offset === 'string' && args.offset.trim()) {
-        url.searchParams.set('offset', args.offset.trim());
+      if (typeof args.offset === 'string' && args.offset.trim().length > 0) {
+        url.searchParams.set('offset', args.offset);
       }
       assertUrlWithinBase('airtable', cfg.baseUrl, url);
 
@@ -65,10 +66,14 @@ export function createAirtableHandlers(cfg: AirtableProviderConfig): Record<stri
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
 
-      const nextOffset = nonEmptyStr(response.json.offset);
+      const rawNextOffset =
+        typeof response.json.offset === 'string' && response.json.offset.trim().length > 0
+          ? response.json.offset
+          : undefined;
+      const nextOffset = assertOpaqueCursorLength('airtable', 'next_offset', rawNextOffset, response.status);
       return {
         records,
-        ...(nextOffset ? { next_offset: nextOffset.slice(0, 128) } : {}),
+        ...(nextOffset ? { next_offset: nextOffset } : {}),
       };
     },
 

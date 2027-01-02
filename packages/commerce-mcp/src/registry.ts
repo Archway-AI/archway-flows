@@ -64,6 +64,134 @@ export const BUILTIN_COMMERCE_PROVIDERS: readonly Exclude<ProviderName, 'openapi
 
 const BUILTIN_SET = new Set<string>(BUILTIN_COMMERCE_PROVIDERS);
 
+const BUILTIN_TOOL_PROVIDER = new Map<string, Exclude<ProviderName, 'openapi'>>();
+for (const connector of TOP25_CONNECTOR_PACK) {
+  if (!BUILTIN_SET.has(connector.slug)) continue;
+  const provider = connector.slug as Exclude<ProviderName, 'openapi'>;
+  for (const tool of connector.tools) {
+    BUILTIN_TOOL_PROVIDER.set(tool.name, provider);
+  }
+}
+
+function hasNonEmptyString(value: string | undefined): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function hasNonEmptyRecord(record: Readonly<Record<string, string>> | undefined): boolean {
+  return Boolean(record && Object.keys(record).length > 0);
+}
+
+/**
+ * Per-tool live readiness predicate across all 25 built-in providers (88 tools)
+ * and configured OpenAPI packs. Ensures live `tools/list` and `/health` only
+ * advertise tools whose required configuration is actually present.
+ */
+export function isToolConfigured(toolName: string, config: CommerceMcpConfig): boolean {
+  const provider = BUILTIN_TOOL_PROVIDER.get(toolName);
+  if (provider) {
+    const p = config.providers;
+    switch (provider) {
+      case 'shopify': {
+        const cfg = p.shopify;
+        return Boolean(
+          cfg &&
+          (hasNonEmptyString(cfg.shopDomain) || hasNonEmptyString(cfg.baseUrl)) &&
+          (hasNonEmptyString(cfg.accessToken) || (hasNonEmptyString(cfg.clientId) && hasNonEmptyString(cfg.clientSecret))),
+        );
+      }
+      case 'slack':
+        return Boolean(p.slack && hasNonEmptyString(p.slack.botToken));
+      case 'stripe':
+        return Boolean(p.stripe && hasNonEmptyString(p.stripe.secretKey));
+      case 'klaviyo':
+        return Boolean(p.klaviyo && hasNonEmptyString(p.klaviyo.apiKey));
+      case 'gorgias': {
+        const cfg = p.gorgias;
+        return Boolean(
+          cfg &&
+          (hasNonEmptyString(cfg.domain) || hasNonEmptyString(cfg.baseUrl)) &&
+          hasNonEmptyString(cfg.email) &&
+          hasNonEmptyString(cfg.apiKey),
+        );
+      }
+      case 'zendesk': {
+        const cfg = p.zendesk;
+        return Boolean(
+          cfg &&
+          (hasNonEmptyString(cfg.subdomain) || hasNonEmptyString(cfg.baseUrl)) &&
+          hasNonEmptyString(cfg.email) &&
+          hasNonEmptyString(cfg.apiToken),
+        );
+      }
+      case 'resend':
+        return Boolean(p.resend && hasNonEmptyString(p.resend.apiKey));
+      case 'postmark':
+        return Boolean(p.postmark && hasNonEmptyString(p.postmark.serverToken));
+      case 'linear':
+        return Boolean(p.linear && hasNonEmptyString(p.linear.apiKey) && hasNonEmptyString(p.linear.authorizationHeader));
+      case 'github':
+        return Boolean(p.github && hasNonEmptyString(p.github.token));
+      case 'hubspot':
+        return Boolean(p.hubspot && hasNonEmptyString(p.hubspot.accessToken));
+      case 'google_sheets':
+        return Boolean(p.google_sheets && hasNonEmptyString(p.google_sheets.accessToken));
+      case 'postgres':
+        return Boolean(p.postgres && hasNonEmptyString(p.postgres.connectionString));
+      case 'airtable':
+        return Boolean(p.airtable && hasNonEmptyString(p.airtable.apiKey));
+      case 'twilio':
+        return Boolean(p.twilio && hasNonEmptyString(p.twilio.accountSid) && hasNonEmptyString(p.twilio.authToken));
+      case 'intercom': {
+        const cfg = p.intercom;
+        if (!cfg || !hasNonEmptyString(cfg.accessToken)) return false;
+        if (toolName === 'intercom_reply_conversation') {
+          return hasNonEmptyString(cfg.adminId);
+        }
+        return true;
+      }
+      case 'notion':
+        return Boolean(p.notion && hasNonEmptyString(p.notion.apiKey));
+      case 'jira':
+        return Boolean(p.jira && hasNonEmptyString(p.jira.baseUrl) && hasNonEmptyString(p.jira.apiToken));
+      case 'salesforce':
+        return Boolean(p.salesforce && hasNonEmptyString(p.salesforce.instanceUrl) && hasNonEmptyString(p.salesforce.accessToken));
+      case 'shipstation':
+        return Boolean(p.shipstation && hasNonEmptyString(p.shipstation.apiKey) && hasNonEmptyString(p.shipstation.apiSecret));
+      case 'recharge':
+        return Boolean(p.recharge && hasNonEmptyString(p.recharge.apiToken));
+      case 'loop_returns':
+        return Boolean(p.loop_returns && hasNonEmptyString(p.loop_returns.apiKey));
+      case 'attentive':
+        return Boolean(p.attentive && hasNonEmptyString(p.attentive.apiKey));
+      case 'segment':
+        return Boolean(p.segment && hasNonEmptyString(p.segment.writeKey));
+      case 'http_webhook': {
+        const cfg = p.http_webhook;
+        if (!cfg) return false;
+        if (toolName === 'http_webhook_fetch_feed') {
+          return hasNonEmptyRecord(cfg.feeds) || hasNonEmptyString(cfg.feedBaseUrl);
+        }
+        if (toolName === 'http_webhook_post_signed') {
+          return (
+            hasNonEmptyString(cfg.signingSecret) &&
+            (hasNonEmptyRecord(cfg.destinations) || hasNonEmptyString(cfg.destinationBaseUrl))
+          );
+        }
+        return false;
+      }
+    }
+  }
+
+  for (const pack of config.openApiPacks) {
+    for (const tool of pack.tools) {
+      if (tool.name === toolName) {
+        return hasNonEmptyString(tool.http.baseUrl ?? pack.baseUrl);
+      }
+    }
+  }
+  return false;
+}
+
 export interface CommerceToolRegistry {
   readonly mode: CommerceMcpMode;
   readonly tools: ReadonlyMap<string, RegisteredTool>;
@@ -76,113 +204,89 @@ export interface CommerceToolRegistry {
 
 export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceToolRegistry {
   const mode: CommerceMcpMode = config.mode ?? (config.demoMode ? 'demo' : 'live');
-  const configuredProviders: ProviderName[] = [];
   const handlers: Record<string, ToolHandler> = {};
 
   if (mode === 'live') {
     if (config.providers.shopify) {
-      configuredProviders.push('shopify');
       Object.assign(handlers, createShopifyHandlers(config.providers.shopify));
     }
     if (config.providers.slack) {
-      configuredProviders.push('slack');
       Object.assign(handlers, createSlackHandlers(config.providers.slack));
     }
     if (config.providers.stripe) {
-      configuredProviders.push('stripe');
       Object.assign(handlers, createStripeHandlers(config.providers.stripe));
     }
     if (config.providers.klaviyo) {
-      configuredProviders.push('klaviyo');
       Object.assign(handlers, createKlaviyoHandlers(config.providers.klaviyo));
     }
     if (config.providers.gorgias) {
-      configuredProviders.push('gorgias');
       Object.assign(handlers, createGorgiasHandlers(config.providers.gorgias));
     }
     if (config.providers.zendesk) {
-      configuredProviders.push('zendesk');
       Object.assign(handlers, createZendeskHandlers(config.providers.zendesk));
     }
     if (config.providers.resend) {
-      configuredProviders.push('resend');
       Object.assign(handlers, createResendHandlers(config.providers.resend));
     }
     if (config.providers.postmark) {
-      configuredProviders.push('postmark');
       Object.assign(handlers, createPostmarkHandlers(config.providers.postmark));
     }
     if (config.providers.linear) {
-      configuredProviders.push('linear');
       Object.assign(handlers, createLinearHandlers(config.providers.linear));
     }
     if (config.providers.github) {
-      configuredProviders.push('github');
       Object.assign(handlers, createGitHubHandlers(config.providers.github));
     }
     if (config.providers.hubspot) {
-      configuredProviders.push('hubspot');
       Object.assign(handlers, createHubSpotHandlers(config.providers.hubspot));
     }
     if (config.providers.google_sheets) {
-      configuredProviders.push('google_sheets');
       Object.assign(handlers, createGoogleSheetsHandlers(config.providers.google_sheets));
     }
     if (config.providers.postgres) {
-      configuredProviders.push('postgres');
       Object.assign(handlers, createPostgresHandlers(config.providers.postgres));
     }
     if (config.providers.airtable) {
-      configuredProviders.push('airtable');
       Object.assign(handlers, createAirtableHandlers(config.providers.airtable));
     }
     if (config.providers.twilio) {
-      configuredProviders.push('twilio');
       Object.assign(handlers, createTwilioHandlers(config.providers.twilio));
     }
     if (config.providers.intercom) {
-      configuredProviders.push('intercom');
       Object.assign(handlers, createIntercomHandlers(config.providers.intercom));
     }
     if (config.providers.notion) {
-      configuredProviders.push('notion');
       Object.assign(handlers, createNotionHandlers(config.providers.notion));
     }
     if (config.providers.jira) {
-      configuredProviders.push('jira');
       Object.assign(handlers, createJiraHandlers(config.providers.jira));
     }
     if (config.providers.salesforce) {
-      configuredProviders.push('salesforce');
       Object.assign(handlers, createSalesforceHandlers(config.providers.salesforce));
     }
     if (config.providers.shipstation) {
-      configuredProviders.push('shipstation');
       Object.assign(handlers, createShipStationHandlers(config.providers.shipstation));
     }
     if (config.providers.recharge) {
-      configuredProviders.push('recharge');
       Object.assign(handlers, createRechargeHandlers(config.providers.recharge));
     }
     if (config.providers.loop_returns) {
-      configuredProviders.push('loop_returns');
       Object.assign(handlers, createLoopReturnsHandlers(config.providers.loop_returns));
     }
     if (config.providers.attentive) {
-      configuredProviders.push('attentive');
       Object.assign(handlers, createAttentiveHandlers(config.providers.attentive));
     }
     if (config.providers.segment) {
-      configuredProviders.push('segment');
       Object.assign(handlers, createSegmentHandlers(config.providers.segment));
     }
     if (config.providers.http_webhook) {
-      configuredProviders.push('http_webhook');
       Object.assign(handlers, createHttpWebhookHandlers(config.providers.http_webhook));
     }
   }
 
   const tools = new Map<string, RegisteredTool>();
+  const readyToolNames = new Set<string>();
+  const readyProviders = new Set<ProviderName>();
 
   for (const connector of TOP25_CONNECTOR_PACK) {
     if (!BUILTIN_SET.has(connector.slug)) continue;
@@ -191,6 +295,11 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
       const liveHandler = handlers[tool.name];
       if (mode === 'live' && config.providers[provider] && !liveHandler) {
         throw new Error(`Missing live handler for configured built-in provider "${provider}" tool "${tool.name}"`);
+      }
+      const ready = mode === 'live' && Boolean(liveHandler) && isToolConfigured(tool.name, config);
+      if (ready) {
+        readyToolNames.add(tool.name);
+        readyProviders.add(provider);
       }
       const descriptor = {
         name: tool.name,
@@ -215,7 +324,7 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
               { provider, status: 503 },
             );
           }
-          if (liveHandler) {
+          if (ready && liveHandler) {
             return liveHandler(args, ctx);
           }
           throw new CommerceMcpError(
@@ -228,9 +337,6 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
     }
   }
 
-  if (mode === 'live' && config.openApiPacks.length > 0) {
-    configuredProviders.push('openapi');
-  }
   for (const pack of config.openApiPacks) {
     const auth = config.openApiAuth[pack.slug];
     for (const openApiTool of registerOpenApiPackTools(pack, auth)) {
@@ -249,16 +355,24 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
           },
         });
       } else {
+        const openApiReady = isToolConfigured(openApiTool.descriptor.name, config);
+        if (openApiReady) {
+          readyToolNames.add(openApiTool.descriptor.name);
+          readyProviders.add('openapi');
+        }
         tools.set(openApiTool.descriptor.name, openApiTool);
       }
     }
   }
 
-  const configuredSet = new Set<ProviderName>(configuredProviders);
-  const unconfiguredProviders = BUILTIN_COMMERCE_PROVIDERS.filter(p => !configuredSet.has(p));
+  const configuredProviders: ProviderName[] = [
+    ...BUILTIN_COMMERCE_PROVIDERS.filter(p => readyProviders.has(p)),
+    ...(readyProviders.has('openapi') ? (['openapi'] as const) : []),
+  ];
+  const unconfiguredProviders = BUILTIN_COMMERCE_PROVIDERS.filter(p => !readyProviders.has(p));
 
   const advertised = [...tools.values()]
-    .filter(item => (mode === 'demo' ? item.provider !== 'openapi' : configuredSet.has(item.provider)))
+    .filter(item => (mode === 'demo' ? item.provider !== 'openapi' : readyToolNames.has(item.descriptor.name)))
     .sort((a, b) =>
       a.descriptor.name < b.descriptor.name ? -1 : a.descriptor.name > b.descriptor.name ? 1 : 0,
     );

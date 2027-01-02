@@ -1,5 +1,6 @@
 import { isObject } from '@archwayai/flows-extensions';
 import {
+  assertOpaqueCursorLength,
   assertUpstreamOk,
   assertUrlWithinBase,
   boundedHttpFetch,
@@ -20,7 +21,11 @@ function extractNotionPageTitle(page: Record<string, unknown>, fallbackId: strin
       if (!isObject(prop) || prop.type !== 'title' || !Array.isArray(prop.title)) continue;
       const text = prop.title
         .filter(isObject)
-        .map(part => nonEmptyStr(part.plain_text) ?? (isObject(part.text) ? nonEmptyStr(part.text.content) : undefined) ?? '')
+        .map(part => {
+          if (typeof part.plain_text === 'string') return part.plain_text;
+          if (isObject(part.text) && typeof part.text.content === 'string') return part.text.content;
+          return '';
+        })
         .join('')
         .trim();
       if (text) return text.slice(0, 256);
@@ -42,7 +47,8 @@ export function createNotionHandlers(cfg: NotionProviderConfig): Record<string, 
   return {
     async notion_query_database(args, ctx) {
       const encodedDbId = encodeSafePathSegment('notion', 'database_id', args.database_id);
-      const startCursor = nonEmptyStr(args.start_cursor);
+      const startCursor =
+        typeof args.start_cursor === 'string' && args.start_cursor.trim().length > 0 ? args.start_cursor : undefined;
       const url = new URL(`${cfg.baseUrl}/v1/databases/${encodedDbId}/query`);
       assertUrlWithinBase('notion', cfg.baseUrl, url);
 
@@ -83,10 +89,16 @@ export function createNotionHandlers(cfg: NotionProviderConfig): Record<string, 
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
 
-      const nextCursor = response.json.has_more === true ? nonEmptyStr(response.json.next_cursor) : undefined;
+      const rawNextCursor =
+        response.json.has_more === true &&
+        typeof response.json.next_cursor === 'string' &&
+        response.json.next_cursor.trim().length > 0
+          ? response.json.next_cursor
+          : undefined;
+      const nextCursor = assertOpaqueCursorLength('notion', 'next_cursor', rawNextCursor, response.status);
       return {
         pages,
-        ...(nextCursor ? { next_cursor: nextCursor.slice(0, 128) } : {}),
+        ...(nextCursor ? { next_cursor: nextCursor } : {}),
       };
     },
 

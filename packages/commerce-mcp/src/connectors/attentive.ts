@@ -17,26 +17,55 @@ function classifySubscriberIdentifier(subscriberId: string): { readonly kind: 'e
   return { kind: 'externalId', value: subscriberId };
 }
 
-function parseAttentiveOptIn(payload: Record<string, unknown>): boolean {
-  if (typeof payload.opted_in === 'boolean') return payload.opted_in;
-  if (typeof payload.optedIn === 'boolean') return payload.optedIn;
-  if (isObject(payload.subscriptionEligibility) && isObject(payload.subscriptionEligibility.sms)) {
-    if (typeof payload.subscriptionEligibility.sms.isSubscribed === 'boolean') {
-      return payload.subscriptionEligibility.sms.isSubscribed;
-    }
-  }
-  if (Array.isArray(payload.subscriptions)) {
-    return payload.subscriptions.some(
-      sub => isObject(sub) && (sub.status === 'SUBSCRIBED' || sub.subscribed === true || sub.optedIn === true),
+function parseAttentiveSmsMarketingOptIn(payload: Record<string, unknown>, status: number): boolean {
+  const eligibilities = payload.subscriptionEligibilities;
+  if (!Array.isArray(eligibilities)) {
+    throw new CommerceMcpError(
+      'UPSTREAM_ERROR',
+      'attentive /v1/subscriptions response missing subscriptionEligibilities array',
+      { provider: 'attentive', status },
     );
   }
-  if (isObject(payload.attributes)) {
-    const attrs = payload.attributes;
-    if (typeof attrs.opted_in === 'boolean') return attrs.opted_in;
-    if (typeof attrs.sms_opted_in === 'boolean') return attrs.sms_opted_in;
-    if (typeof attrs.sms_opted_in === 'string') return attrs.sms_opted_in.toLowerCase() === 'true';
+
+  let smsMarketingEligible: boolean | undefined;
+  for (const entry of eligibilities) {
+    if (!isObject(entry) || !isObject(entry.subscription) || !isObject(entry.eligibility)) {
+      throw new CommerceMcpError(
+        'UPSTREAM_ERROR',
+        'attentive /v1/subscriptions returned malformed subscriptionEligibilities entry',
+        { provider: 'attentive', status },
+      );
+    }
+    const rawType = entry.subscription.type;
+    const rawChannel = entry.subscription.channel;
+    const isEligible = entry.eligibility.isEligible;
+    if (
+      typeof rawType !== 'string' ||
+      !rawType.trim() ||
+      typeof rawChannel !== 'string' ||
+      !rawChannel.trim() ||
+      typeof isEligible !== 'boolean'
+    ) {
+      throw new CommerceMcpError(
+        'UPSTREAM_ERROR',
+        'attentive /v1/subscriptions entry missing subscription type, channel, or boolean eligibility.isEligible',
+        { provider: 'attentive', status },
+      );
+    }
+    const normalizedType = rawType.trim().toUpperCase();
+    const normalizedChannel = rawChannel.trim().toUpperCase();
+    if (normalizedType === 'MARKETING' && normalizedChannel === 'TEXT') {
+      if (smsMarketingEligible !== undefined && smsMarketingEligible !== isEligible) {
+        throw new CommerceMcpError(
+          'UPSTREAM_ERROR',
+          'attentive /v1/subscriptions returned conflicting TEXT MARKETING eligibility entries',
+          { provider: 'attentive', status },
+        );
+      }
+      smsMarketingEligible = isEligible;
+    }
   }
-  return false;
+  return smsMarketingEligible === true;
 }
 
 export function createAttentiveHandlers(cfg: AttentiveProviderConfig): Record<string, ToolHandler> {
@@ -50,9 +79,16 @@ export function createAttentiveHandlers(cfg: AttentiveProviderConfig): Record<st
     async attentive_get_subscriber(args, ctx) {
       const subscriberId = String(args.subscriber_id).trim();
       const ident = classifySubscriberIdentifier(subscriberId);
+      if (ident.kind === 'externalId') {
+        throw new CommerceMcpError(
+          'INVALID_ARGUMENTS',
+          'attentive_get_subscriber requires an email address or phone number for /v1/subscriptions',
+          { provider: 'attentive' },
+        );
+      }
 
-      const url = new URL(`${cfg.baseUrl}/v1/attributes/custom`);
-      url.searchParams.set(ident.kind === 'externalId' ? 'subscriberId' : ident.kind, ident.value);
+      const url = new URL(`${cfg.baseUrl}/v1/subscriptions`);
+      url.searchParams.set(ident.kind, ident.value);
       assertUrlWithinBase('attentive', cfg.baseUrl, url);
 
       const response = await boundedHttpFetch(
@@ -63,14 +99,14 @@ export function createAttentiveHandlers(cfg: AttentiveProviderConfig): Record<st
       );
       assertUpstreamOk('attentive', response, 'attentive_get_subscriber');
       if (!isObject(response.json)) {
-        throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'attentive get subscriber returned non-JSON body', {
+        throw new CommerceMcpError('UPSTREAM_ERROR', 'attentive get subscriber returned non-JSON body', {
           provider: 'attentive',
           status: response.status,
         });
       }
       return {
         subscriber_id: subscriberId.slice(0, 64),
-        opted_in: parseAttentiveOptIn(response.json),
+        opted_in: parseAttentiveSmsMarketingOptIn(response.json, response.status),
       };
     },
 
