@@ -1068,7 +1068,7 @@ fn dec_gt(lhs: &str, rhs: &str) -> bool {
     l.len() > r.len() || (l.len() == r.len() && l > r)
 }
 
-fn check_schema_pattern(
+fn check_schema_pattern_structure(
     pattern: &str,
     allow_legacy_patterns: bool,
 ) -> Result<(), SchemaPatternReason> {
@@ -1331,6 +1331,204 @@ fn check_schema_pattern(
     Ok(())
 }
 
+fn check_schema_pattern(
+    pattern: &str,
+    allow_legacy_patterns: bool,
+) -> Result<(), SchemaPatternReason> {
+    check_schema_pattern_structure(pattern, allow_legacy_patterns)?;
+    if compile_schema_pattern(pattern).is_none() {
+        return Err(SchemaPatternReason::Invalid);
+    }
+    Ok(())
+}
+
+const MAX_STATIC_PATTERN_STRING_CHARS: i64 = 4096;
+const SCHEMA_REGEX_SIZE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Normalizes a safe ECMAScript `'u'`-flag schema regex to equivalent Rust `regex` syntax:
+/// - `\d`/`\D`/`\w`/`\W` stay ASCII (`[0-9]`, `[A-Za-z0-9_]`), matching JS RegExp `'u'` mode
+/// - `\s`/`\S` include U+FEFF (BOM), matching JS WhiteSpace
+/// - `.` excludes `\r`, `\u2028`, and `\u2029` in addition to `\n`
+/// - `\0` (when not followed by a digit) translates to `\x00`
+/// - `\b`/`\B` use ASCII word boundaries
+/// - literal `[`, `&`, `~`, leading `-`, and repeated `--` inside `[...]` are escaped so Rust
+///   character-class set operators never alter JS character class semantics
+/// - Rust-only bare inline flag groups like `(?i)` fail closed like JS `new RegExp(pat, 'u')`
+fn normalize_js_unicode_pattern(pattern: &str) -> Result<String, ()> {
+    let mut out = String::with_capacity(pattern.len().saturating_mul(2));
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut saw_caret = false;
+    let mut prev_hyphen = false;
+
+    while let Some(c) = chars.next() {
+        if in_class {
+            if c == '\\' {
+                let Some(next) = chars.next() else {
+                    return Err(());
+                };
+                match next {
+                    'd' => out.push_str("[0-9]"),
+                    'D' => out.push_str("[^0-9]"),
+                    'w' => out.push_str("[A-Za-z0-9_]"),
+                    'W' => out.push_str("[^A-Za-z0-9_]"),
+                    's' => out.push_str(r"[\s\u{FEFF}]"),
+                    'S' => out.push_str(r"[^\s\u{FEFF}]"),
+                    '0' => {
+                        if chars.peek().is_some_and(char::is_ascii_digit) {
+                            return Err(());
+                        }
+                        out.push_str(r"\x00");
+                    }
+                    _ => {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                }
+                class_start = false;
+                prev_hyphen = false;
+                continue;
+            }
+            if c == ']' {
+                in_class = false;
+                class_start = false;
+                saw_caret = false;
+                prev_hyphen = false;
+                out.push(']');
+                continue;
+            }
+            if c == '^' && class_start && !saw_caret {
+                saw_caret = true;
+                out.push('^');
+                continue;
+            }
+            match c {
+                '[' => out.push_str(r"\["),
+                '&' => out.push_str(r"\&"),
+                '~' => out.push_str(r"\~"),
+                '-' => {
+                    if class_start || prev_hyphen {
+                        out.push_str(r"\-");
+                    } else {
+                        out.push('-');
+                    }
+                    prev_hyphen = !class_start;
+                    class_start = false;
+                    continue;
+                }
+                _ => out.push(c),
+            }
+            class_start = false;
+            prev_hyphen = false;
+            continue;
+        }
+
+        match c {
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err(());
+                };
+                match next {
+                    'd' => out.push_str("[0-9]"),
+                    'D' => out.push_str("[^0-9]"),
+                    'w' => out.push_str("[A-Za-z0-9_]"),
+                    'W' => out.push_str("[^A-Za-z0-9_]"),
+                    's' => out.push_str(r"[\s\u{FEFF}]"),
+                    'S' => out.push_str(r"[^\s\u{FEFF}]"),
+                    '0' => {
+                        if chars.peek().is_some_and(char::is_ascii_digit) {
+                            return Err(());
+                        }
+                        out.push_str(r"\x00");
+                    }
+                    'b' => out.push_str(r"(?-u:\b)"),
+                    'B' => out.push_str(r"(?-u:\B)"),
+                    _ => {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                }
+            }
+            '[' => {
+                in_class = true;
+                class_start = true;
+                saw_caret = false;
+                prev_hyphen = false;
+                out.push('[');
+            }
+            '.' => out.push_str(r"[^\n\r\u{2028}\u{2029}]"),
+            '(' => {
+                out.push('(');
+                if chars.peek() == Some(&'?') {
+                    chars.next();
+                    match chars.peek().copied() {
+                        Some(':' | '<') => out.push('?'),
+                        _ => return Err(()),
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    if in_class {
+        return Err(());
+    }
+    Ok(out)
+}
+
+fn compile_schema_pattern(pattern: &str) -> Option<regex::Regex> {
+    let normalized = normalize_js_unicode_pattern(pattern).ok()?;
+    regex::RegexBuilder::new(&normalized)
+        .size_limit(SCHEMA_REGEX_SIZE_LIMIT_BYTES)
+        .dfa_size_limit(SCHEMA_REGEX_SIZE_LIMIT_BYTES)
+        .build()
+        .ok()
+}
+
+fn matches_static_string_constraints(
+    value: &str,
+    map: &serde_json::Map<String, Value>,
+    non_empty: bool,
+) -> bool {
+    let len = value.chars().count() as i64;
+    if non_empty && len < 1 {
+        return false;
+    }
+    if let Some(lo) = map.get("minLength").and_then(safe_integer_value)
+        && len < lo
+    {
+        return false;
+    }
+    if let Some(hi) = map.get("maxLength").and_then(safe_integer_value)
+        && len > hi
+    {
+        return false;
+    }
+    if let Some(max_bytes) = map.get("x-maxUtf8Bytes").and_then(safe_integer_value)
+        && (max_bytes < 0 || (value.len() as i64) > max_bytes)
+    {
+        return false;
+    }
+    if let Some(pat) = map.get("pattern").and_then(Value::as_str) {
+        if len > MAX_STATIC_PATTERN_STRING_CHARS {
+            return false;
+        }
+        if !pat.is_empty() {
+            if check_schema_pattern_structure(pat, true).is_err() {
+                return false;
+            }
+            let Some(re) = compile_schema_pattern(pat) else {
+                return false;
+            };
+            if !re.is_match(value) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn safe_schema_pattern(pattern: &str, allow_legacy_patterns: bool) -> bool {
     check_schema_pattern(pattern, allow_legacy_patterns).is_ok()
 }
@@ -1466,20 +1664,7 @@ fn value_satisfies_leaf_constraints(value: &Value, map: &serde_json::Map<String,
             }
         }
         Value::String(s) => {
-            let len = s.chars().count() as i64;
-            if let Some(lo) = map.get("minLength").and_then(safe_integer_value)
-                && len < lo
-            {
-                return false;
-            }
-            if let Some(hi) = map.get("maxLength").and_then(safe_integer_value)
-                && len > hi
-            {
-                return false;
-            }
-            if let Some(max_bytes) = map.get("x-maxUtf8Bytes").and_then(safe_integer_value)
-                && (max_bytes < 0 || (s.len() as i64) > max_bytes)
-            {
+            if !matches_static_string_constraints(s, map, false) {
                 return false;
             }
         }
@@ -1875,23 +2060,7 @@ fn schema_allows_type_opts(schema: &Value, target: &str, non_empty_string: bool)
         }
         match v {
             Value::String(s) => {
-                let len = s.chars().count() as i64;
-                if non_empty_string && len < 1 {
-                    return false;
-                }
-                if let Some(lo) = map.get("minLength").and_then(safe_integer_value)
-                    && len < lo
-                {
-                    return false;
-                }
-                if let Some(hi) = map.get("maxLength").and_then(safe_integer_value)
-                    && len > hi
-                {
-                    return false;
-                }
-                if let Some(max_bytes) = map.get("x-maxUtf8Bytes").and_then(safe_integer_value)
-                    && (max_bytes < 0 || (s.len() as i64) > max_bytes)
-                {
+                if !matches_static_string_constraints(s, map, non_empty_string) {
                     return false;
                 }
             }
@@ -3015,25 +3184,7 @@ fn matches_schema_opts(
         return false;
     }
     match value {
-        Value::String(s) => {
-            let len = s.chars().count() as i64;
-            if let Some(min_len) = fields.get("minLength").and_then(safe_integer_value)
-                && len < min_len
-            {
-                return false;
-            }
-            if let Some(max_len) = fields.get("maxLength").and_then(safe_integer_value)
-                && len > max_len
-            {
-                return false;
-            }
-            if let Some(max_bytes) = fields.get("x-maxUtf8Bytes").and_then(safe_integer_value)
-                && (max_bytes < 0 || (s.len() as i64) > max_bytes)
-            {
-                return false;
-            }
-            true
-        }
+        Value::String(s) => matches_static_string_constraints(s, fields, false),
         Value::Number(num) => {
             if let Some(x) = num.as_f64() {
                 if let Some(min) = fields.get("minimum").and_then(Value::as_f64)
@@ -5110,5 +5261,352 @@ mod tests {
                 .any(|e| e.code == "INVALID_ARGUMENTS"),
             "expected INVALID_ARGUMENTS for oversized UTF-8 cursor: {over_report:?}"
         );
+    }
+
+    #[test]
+    fn static_string_pattern_enforced_across_connect_tool_query_poll_leaf_and_type_checks() {
+        let canonical_page_pattern = "^(?:[1-9][0-9]{0,5}|1000000)$";
+        let shipstation_descriptor = json!({
+            "name": "shipstation_list_awaiting_shipments",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "cursor": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096,
+                        "x-maxUtf8Bytes": 4096,
+                        "pattern": canonical_page_pattern
+                    }
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "shipments": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" } } } },
+                    "next_cursor": { "type": "string", "pattern": canonical_page_pattern }
+                }
+            }
+        });
+        let shipstation_hash = canonical::tool_digest(&shipstation_descriptor).unwrap();
+
+        let github_descriptor = json!({
+            "name": "github_list_pull_requests",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["repo"],
+                "properties": {
+                    "repo": { "type": "string", "minLength": 1 },
+                    "cursor": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096,
+                        "x-maxUtf8Bytes": 4096,
+                        "pattern": canonical_page_pattern
+                    }
+                }
+            }
+        });
+        let github_hash = canonical::tool_digest(&github_descriptor).unwrap();
+
+        let unsafe_descriptor = json!({
+            "name": "unsafe_pattern_tool",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "cursor": { "type": "string", "pattern": "^(a+)+$" }
+                }
+            }
+        });
+        let unsafe_hash = canonical::tool_digest(&unsafe_descriptor).unwrap();
+
+        let schemas = BTreeMap::from([
+            (
+                "shipstation_list_awaiting_shipments".to_owned(),
+                shipstation_descriptor,
+            ),
+            ("github_list_pull_requests".to_owned(), github_descriptor),
+            ("unsafe_pattern_tool".to_owned(), unsafe_descriptor),
+        ]);
+
+        let make_connect_tool_flow = |tool: &str, hash: &str, args: Value| {
+            json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "cursor-connect-tool",
+                "title": "Cursor connect tool",
+                "tenant": { "connectProfileSlug": "primary" },
+                "trigger": { "id": "start", "type": "manual" },
+                "nodes": [
+                    {
+                        "id": "fetch",
+                        "type": "connect_tool",
+                        "tool": tool,
+                        "schemaHash": hash,
+                        "sideEffects": "none",
+                        "args": args
+                    }
+                ],
+                "edges": [{ "from": "start", "port": "out", "to": "fetch" }]
+            })
+        };
+        let make_query_flow = |tool: &str, hash: &str, args: Value| {
+            json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "cursor-query",
+                "title": "Cursor query",
+                "tenant": { "connectProfileSlug": "primary" },
+                "trigger": { "id": "start", "type": "manual" },
+                "nodes": [
+                    {
+                        "id": "fetch",
+                        "type": "query",
+                        "tool": tool,
+                        "schemaHash": hash,
+                        "args": args
+                    }
+                ],
+                "edges": [{ "from": "start", "port": "out", "to": "fetch" }]
+            })
+        };
+        let make_poll_flow = |tool: &str, hash: &str, args: Value| {
+            json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "cursor-poll",
+                "title": "Cursor poll",
+                "tenant": { "connectProfileSlug": "primary" },
+                "trigger": {
+                    "id": "start",
+                    "type": "poll",
+                    "intervalSec": 60,
+                    "source": {
+                        "kind": "connect_tool",
+                        "tool": tool,
+                        "schemaHash": hash,
+                        "args": args,
+                        "sideEffects": "none"
+                    },
+                    "itemsPath": "shipments",
+                    "dedupeKeyPath": "id"
+                },
+                "nodes": [{ "id": "done", "type": "noop" }],
+                "edges": [{ "from": "start", "port": "out", "to": "done" }]
+            })
+        };
+
+        // Valid canonical cursors PASS across connect_tool, query, and poll
+        for good in ["1", "42", "999999", "1000000"] {
+            let ct = validate_flow_with_schemas(
+                &make_connect_tool_flow(
+                    "shipstation_list_awaiting_shipments",
+                    &shipstation_hash,
+                    json!({"cursor": good}),
+                ),
+                &schemas,
+            );
+            assert!(ct.valid, "connect_tool good cursor {good:?}: {ct:?}");
+
+            let q = validate_flow_with_schemas(
+                &make_query_flow(
+                    "github_list_pull_requests",
+                    &github_hash,
+                    json!({"repo": "archway/storefront", "cursor": good}),
+                ),
+                &schemas,
+            );
+            assert!(q.valid, "query good cursor {good:?}: {q:?}");
+
+            let p = validate_flow_with_schemas(
+                &make_poll_flow(
+                    "shipstation_list_awaiting_shipments",
+                    &shipstation_hash,
+                    json!({"cursor": good}),
+                ),
+                &schemas,
+            );
+            assert!(p.valid, "poll good cursor {good:?}: {p:?}");
+        }
+
+        // Invalid cursors REJECT with INVALID_ARGUMENTS across connect_tool, query, and poll
+        for bad in [
+            "0",
+            "01",
+            "-1",
+            "1000001",
+            "",
+            "abc",
+            " 1 ",
+            "{{ trigger.cursor }}",
+        ] {
+            let ct = validate_flow_with_schemas(
+                &make_connect_tool_flow(
+                    "shipstation_list_awaiting_shipments",
+                    &shipstation_hash,
+                    json!({"cursor": bad}),
+                ),
+                &schemas,
+            );
+            assert!(
+                !ct.valid && ct.errors.iter().any(|e| e.code == "INVALID_ARGUMENTS"),
+                "connect_tool bad cursor {bad:?} must reject with INVALID_ARGUMENTS: {ct:?}"
+            );
+
+            let q = validate_flow_with_schemas(
+                &make_query_flow(
+                    "github_list_pull_requests",
+                    &github_hash,
+                    json!({"repo": "archway/storefront", "cursor": bad}),
+                ),
+                &schemas,
+            );
+            assert!(
+                !q.valid && q.errors.iter().any(|e| e.code == "INVALID_ARGUMENTS"),
+                "query bad cursor {bad:?} must reject with INVALID_ARGUMENTS: {q:?}"
+            );
+
+            let p = validate_flow_with_schemas(
+                &make_poll_flow(
+                    "shipstation_list_awaiting_shipments",
+                    &shipstation_hash,
+                    json!({"cursor": bad}),
+                ),
+                &schemas,
+            );
+            assert!(
+                !p.valid && p.errors.iter().any(|e| e.code == "INVALID_ARGUMENTS"),
+                "poll bad cursor {bad:?} must reject with INVALID_ARGUMENTS: {p:?}"
+            );
+        }
+
+        // Runtime template expressions (`{ "$expr": ... }`) still pass when templates are allowed
+        let dyn_ct = validate_flow_with_schemas(
+            &make_connect_tool_flow(
+                "shipstation_list_awaiting_shipments",
+                &shipstation_hash,
+                json!({"cursor": {"$expr": "trigger.cursor"}}),
+            ),
+            &schemas,
+        );
+        assert!(
+            dyn_ct.valid,
+            "dynamic $expr cursor must pass connect_tool: {dyn_ct:?}"
+        );
+
+        let dyn_q = validate_flow_with_schemas(
+            &make_query_flow(
+                "github_list_pull_requests",
+                &github_hash,
+                json!({"repo": "archway/storefront", "cursor": {"$expr": "trigger.cursor"}}),
+            ),
+            &schemas,
+        );
+        assert!(
+            dyn_q.valid,
+            "dynamic $expr cursor must pass query: {dyn_q:?}"
+        );
+
+        // Poll arguments disallow runtime templates (allow_runtime_templates = false)
+        let dyn_poll = validate_flow_with_schemas(
+            &make_poll_flow(
+                "shipstation_list_awaiting_shipments",
+                &shipstation_hash,
+                json!({"cursor": {"$expr": "trigger.cursor"}}),
+            ),
+            &schemas,
+        );
+        assert!(
+            !dyn_poll.valid
+                && dyn_poll
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_ARGUMENTS"),
+            "poll trigger must still reject dynamic $expr in static args: {dyn_poll:?}"
+        );
+
+        // Unsafe catastrophic regex patterns fail closed
+        let unsafe_res = validate_flow_with_schemas(
+            &make_query_flow(
+                "unsafe_pattern_tool",
+                &unsafe_hash,
+                json!({"cursor": "aaa"}),
+            ),
+            &schemas,
+        );
+        assert!(
+            !unsafe_res.valid
+                && unsafe_res
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_ARGUMENTS"),
+            "unsafe regex pattern in tool schema must fail closed: {unsafe_res:?}"
+        );
+
+        // Leaf constraints (`valid_json_schema_subset` const / enum) enforce `pattern`
+        assert!(valid_json_schema_subset(
+            &json!({"type": "string", "pattern": canonical_page_pattern, "const": "1000000"}),
+            0,
+            false,
+            false
+        ));
+        assert!(!valid_json_schema_subset(
+            &json!({"type": "string", "pattern": canonical_page_pattern, "const": "01"}),
+            0,
+            false,
+            false
+        ));
+        assert!(!valid_json_schema_subset(
+            &json!({"type": "string", "pattern": canonical_page_pattern, "enum": ["1", "1000001"]}),
+            0,
+            false,
+            false
+        ));
+
+        // `schema_allows_type_opts` enforces `pattern` on const / enum values
+        assert!(schema_allows_type_opts(
+            &json!({"type": "string", "pattern": canonical_page_pattern, "const": "1"}),
+            "string",
+            true
+        ));
+        assert!(!schema_allows_type_opts(
+            &json!({"type": "string", "pattern": canonical_page_pattern, "const": "01"}),
+            "string",
+            true
+        ));
+        assert!(!schema_allows_type_opts(
+            &json!({"type": "string", "pattern": canonical_page_pattern, "enum": ["01", "1000001"]}),
+            "string",
+            true
+        ));
+        assert!(schema_allows_type_opts(
+            &json!({"type": "string", "pattern": canonical_page_pattern, "enum": ["01", "1000000"]}),
+            "string",
+            true
+        ));
+
+        // JS RegExp `'u'` semantics parity: `\d` is ASCII [0-9], `.` excludes \r/\u2028/\u2029,
+        // `^[a-z]{1,4096}$` compiles cleanly, strings > 4096 chars fail pattern check, and
+        // invalid / bare inline flag patterns fail closed.
+        let ascii_digits = json!({"type": "string", "pattern": r"^\d+$"});
+        assert!(matches_schema(&json!("12345"), &ascii_digits, 0));
+        assert!(!matches_schema(&json!("١٢٣"), &ascii_digits, 0));
+
+        let dot_schema = json!({"type": "string", "pattern": "^.$"});
+        assert!(matches_schema(&json!("🚀"), &dot_schema, 0));
+        assert!(!matches_schema(&json!("\n"), &dot_schema, 0));
+        assert!(!matches_schema(&json!("\r"), &dot_schema, 0));
+        assert!(!matches_schema(&json!("\u{2028}"), &dot_schema, 0));
+        assert!(!matches_schema(&json!("\u{2029}"), &dot_schema, 0));
+
+        let long_pat = json!({"type": "string", "pattern": "^[a-z]{1,4096}$"});
+        assert!(matches_schema(&json!("a".repeat(4096)), &long_pat, 0));
+        assert!(!matches_schema(&json!("a".repeat(4097)), &long_pat, 0));
+
+        assert!(check_schema_pattern("(?i)abc", true).is_err());
+        assert!(check_schema_pattern("[unclosed", true).is_err());
     }
 }

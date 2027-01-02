@@ -13,6 +13,10 @@ use temporalio_sdk::activities::ActivityError;
 
 use super::{data_error, failure, failure_with_message, hydrate};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HttpInput {
     pub org_id: String,
@@ -43,6 +47,8 @@ pub struct HttpInput {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shadow_provenance_envelope: bool,
 }
 
 pub(super) fn http_error(error: HttpError) -> ActivityError {
@@ -270,6 +276,7 @@ mod tests {
             flow_slug: None,
             run_id: None,
             step_id: None,
+            shadow_provenance_envelope: false,
         };
         assert!(make(Some("primary")).validate_connect_profiles().is_ok());
         for bad in [None, Some("other")] {
@@ -391,6 +398,7 @@ mod tests {
             flow_slug: None,
             run_id: None,
             step_id: None,
+            shadow_provenance_envelope: false,
         };
         let blobs = InMemoryBlobStore::new();
         let output = input.execute(&client, &blobs).await.unwrap();

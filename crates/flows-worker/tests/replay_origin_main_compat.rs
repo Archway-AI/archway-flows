@@ -36,6 +36,7 @@ const NEW_PATCH_IDS: &[&str] = &[
     "step_live_attested_v1",
     "flows-http-shadow-simulated-v1",
     "flows-http-shadow-blob-provenance-v1",
+    "flows-http-shadow-blob-activity-contract-v2",
 ];
 
 static DRAIN_MODE_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
