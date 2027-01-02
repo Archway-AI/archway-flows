@@ -3632,3 +3632,79 @@ test('doctor command reports local readiness cleanly in human and JSON modes', a
   assert.equal(await runCli(['doctor', 'extra'], badArg.io), 1);
   assert.match(JSON.parse(badArg.err()).error, /Unexpected positional argument/);
 });
+
+test('diff command inspects archway.flows.config.v1 envelopes by slug and enforces --fail-on-risk', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-diff-envelope-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  const pinHash = `sha256:${'1'.repeat(64)}`;
+  const baseFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'order-hold',
+    title: 'Order hold',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'approve_hold', type: 'approval', ui: { x: 100, y: 100 } },
+      {
+        id: 'apply_hold',
+        type: 'connect_tool',
+        tool: 'shopify.fulfillment_orders.hold',
+        sideEffects: 'non_idempotent',
+        runMode: 'draft',
+        schemaHash: pinHash,
+        args: { orderId: { $expr: 'trigger.id' } },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'approve_hold' },
+      { from: 'approve_hold', port: 'approved', to: 'apply_hold' },
+    ],
+  };
+
+  const beforePath = join(workDir, 'before.config.json');
+  const cosmeticPath = join(workDir, 'cosmetic.config.json');
+  const riskyPath = join(workDir, 'risky.config.json');
+
+  await writeFile(beforePath, JSON.stringify({
+    schema: 'archway.flows.config.v1',
+    schema_version: '1',
+    content_sha256: 'a'.repeat(64),
+    resources: { flows: [baseFlow] },
+  }, null, 2));
+  await writeFile(cosmeticPath, JSON.stringify({
+    schema: 'archway.flows.config.v1',
+    schema_version: '1',
+    content_sha256: 'b'.repeat(64),
+    resources: {
+      flows: [{ ...baseFlow, nodes: [{ ...baseFlow.nodes[0], ui: { x: 400, y: 300 } }, baseFlow.nodes[1]] }],
+    },
+  }, null, 2));
+  await writeFile(riskyPath, JSON.stringify({
+    schema: 'archway.flows.config.v1',
+    schema_version: '1',
+    content_sha256: 'c'.repeat(64),
+    resources: {
+      flows: [{ ...baseFlow, nodes: [baseFlow.nodes[0], { ...baseFlow.nodes[1], runMode: 'live' }] }],
+    },
+  }, null, 2));
+
+  const cosmeticCap = capture();
+  assert.equal(await runCli(['diff', beforePath, cosmeticPath, '--fail-on-risk', '--json'], cosmeticCap.io), 0);
+  const cosmeticJson = JSON.parse(cosmeticCap.out()) as { ok: boolean; summary: { hasChanges: boolean; riskCount: number } };
+  assert.equal(cosmeticJson.ok, true);
+  assert.equal(cosmeticJson.summary.hasChanges, false);
+  assert.equal(cosmeticJson.summary.riskCount, 0);
+
+  const riskyCap = capture();
+  assert.equal(await runCli(['diff', beforePath, riskyPath, '--fail-on-risk', '--json'], riskyCap.io), 2);
+  const riskyJson = JSON.parse(riskyCap.out()) as {
+    ok: boolean;
+    riskGateFailed: boolean;
+    riskFlags: Array<{ kind: string; target: string }>;
+  };
+  assert.equal(riskyJson.ok, false);
+  assert.equal(riskyJson.riskGateFailed, true);
+  assert.ok(riskyJson.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'flow:order-hold > apply_hold'));
+});

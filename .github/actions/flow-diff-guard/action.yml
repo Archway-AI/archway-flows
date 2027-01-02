@@ -1,5 +1,5 @@
 name: Archway Flows Diff Guard
-description: Semantic diff and commerce governance risk gate for Archway Flows (*.flow.json) pull requests.
+description: Semantic diff and commerce governance risk gate for Archway Flows (*.flow.json and archway.flows.config.json) pull requests.
 author: Archway AI
 
 branding:
@@ -15,10 +15,14 @@ inputs:
     description: Git ref or commit SHA for the head revision (defaults to PR head SHA, github.sha, or HEAD).
     required: false
     default: ${{ github.event.pull_request.head.sha || github.sha || 'HEAD' }}
-  paths:
-    description: Newline- or comma-separated glob patterns of flow definition files to inspect (supports !negation).
+  diff-mode:
+    description: "Git comparison mode: 'merge-base' (default, compares git merge-base(base-ref, head-ref)..head-ref to ignore unrelated commits on base) or 'direct' (compares base-ref..head-ref directly)."
     required: false
-    default: '**/*.flow.json'
+    default: 'merge-base'
+  paths:
+    description: Newline- or comma-separated glob patterns of flow definition or config envelope files to inspect (supports !negation).
+    required: false
+    default: '**/*.flow.json,**/archway.flows.config.json'
   fail-on-risk:
     description: Exit with status 2 when one or more governance risk flags are detected.
     required: false
@@ -46,10 +50,10 @@ inputs:
 
 outputs:
   changed-count:
-    description: Number of matched flow definition files changed between base-ref and head-ref.
+    description: Number of matched flow definition or config envelope files changed between base-ref and head-ref.
     value: ${{ steps.guard.outputs.changed-count }}
   risk-count:
-    description: Total governance risk flags detected across all changed flow definitions.
+    description: Total governance risk flags detected across all changed flow definitions and config envelopes.
     value: ${{ steps.guard.outputs.risk-count }}
   has-risk-flags:
     description: "'true' when one or more governance risk flags were detected, otherwise 'false'."
@@ -66,7 +70,8 @@ runs:
       with:
         node-version: ${{ inputs.node-version }}
 
-    - name: Ensure @archwayai/flows-config is available
+    - name: Detect @archwayai/flows-config availability
+      id: detect
       shell: bash
       env:
         ACTION_ROOT: ${{ github.action_path }}
@@ -74,25 +79,85 @@ runs:
         INPUT_CONFIG_PACKAGE: ${{ inputs.config-package }}
       run: |
         set -euo pipefail
+        emit() {
+          echo "needs-bootstrap=$1" >> "${GITHUB_OUTPUT}"
+          echo "needs-pnpm=$2" >> "${GITHUB_OUTPUT}"
+          echo "consumer-has-pnpm-pkgmgr=$3" >> "${GITHUB_OUTPUT}"
+        }
+        can_import() {
+          CANDIDATE="$1" node --input-type=module -e '
+            import { pathToFileURL } from "node:url";
+            const mod = await import(pathToFileURL(process.env.CANDIDATE).href);
+            if (typeof mod.diffFlowDocuments !== "function" && typeof mod.diffFlowDefinitions !== "function") {
+              process.exit(1);
+            }
+          ' >/dev/null 2>&1
+        }
         if [[ -n "${INPUT_CONFIG_PACKAGE}" ]]; then
+          emit false false false
           exit 0
         fi
         REPO_FROM_ACTION="$(cd "${ACTION_ROOT}/../../.." 2>/dev/null && pwd || true)"
-        if [[ -n "${REPO_FROM_ACTION}" && -f "${REPO_FROM_ACTION}/packages/config/dist/index.js" ]]; then
+        if [[ -n "${REPO_FROM_ACTION}" && -f "${REPO_FROM_ACTION}/packages/config/dist/index.js" ]] && can_import "${REPO_FROM_ACTION}/packages/config/dist/index.js"; then
+          emit false false false
           exit 0
         fi
-        if [[ -f "${INPUT_WORKING_DIRECTORY}/packages/config/dist/index.js" ]]; then
+        if [[ -f "${INPUT_WORKING_DIRECTORY}/packages/config/dist/index.js" ]] && can_import "${INPUT_WORKING_DIRECTORY}/packages/config/dist/index.js"; then
+          emit false false false
           exit 0
         fi
-        if node -e 'import { createRequire } from "node:module"; import path from "node:path"; const req = createRequire(path.resolve(process.env.INPUT_WORKING_DIRECTORY || ".", "package.json")); req.resolve("@archwayai/flows-config");' >/dev/null 2>&1; then
+        if node --input-type=module -e '
+          import { createRequire } from "node:module";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+          const req = createRequire(path.resolve(process.env.INPUT_WORKING_DIRECTORY || ".", "package.json"));
+          const resolved = req.resolve("@archwayai/flows-config");
+          const mod = await import(pathToFileURL(resolved).href);
+          if (typeof mod.diffFlowDocuments !== "function" && typeof mod.diffFlowDefinitions !== "function") {
+            process.exit(1);
+          }
+        ' >/dev/null 2>&1; then
+          emit false false false
           exit 0
         fi
-        if [[ -n "${REPO_FROM_ACTION}" && -f "${REPO_FROM_ACTION}/packages/config/package.json" ]] && command -v pnpm >/dev/null 2>&1; then
+        NEEDS_PNPM="true"
+        if command -v pnpm >/dev/null 2>&1; then
+          NEEDS_PNPM="false"
+        fi
+        CONSUMER_PNPM_PKGMGR="false"
+        if [[ -f "${GITHUB_WORKSPACE:-.}/package.json" ]] && PKG_PATH="${GITHUB_WORKSPACE:-.}/package.json" node --input-type=module -e '
+          import { readFileSync } from "node:fs";
+          const pkg = JSON.parse(readFileSync(process.env.PKG_PATH, "utf8"));
+          process.exit(typeof pkg.packageManager === "string" && pkg.packageManager.startsWith("pnpm@") ? 0 : 1);
+        ' >/dev/null 2>&1; then
+          CONSUMER_PNPM_PKGMGR="true"
+        fi
+        emit true "${NEEDS_PNPM}" "${CONSUMER_PNPM_PKGMGR}"
+
+    - name: Set up pnpm
+      if: steps.detect.outputs.needs-pnpm == 'true' && steps.detect.outputs.consumer-has-pnpm-pkgmgr != 'true'
+      uses: pnpm/action-setup@v4
+      with:
+        version: '10'
+
+    - name: Set up pnpm (workspace packageManager)
+      if: steps.detect.outputs.needs-pnpm == 'true' && steps.detect.outputs.consumer-has-pnpm-pkgmgr == 'true'
+      uses: pnpm/action-setup@v4
+
+    - name: Bootstrap @archwayai/flows-config
+      if: steps.detect.outputs.needs-bootstrap == 'true'
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        REPO_FROM_ACTION="$(cd "${ACTION_ROOT}/../../.." 2>/dev/null && pwd || true)"
+        if [[ -n "${REPO_FROM_ACTION}" && -f "${REPO_FROM_ACTION}/packages/config/package.json" ]]; then
           pnpm --dir "${REPO_FROM_ACTION}" install --frozen-lockfile --filter @archwayai/flows-config...
           pnpm --dir "${REPO_FROM_ACTION}" --filter @archwayai/flows-config build
           exit 0
         fi
-        echo "Error: @archwayai/flows-config not found. Install @archwayai/flows-config or build packages/config before running flow-diff-guard." >&2
+        echo "Error: @archwayai/flows-config not found. Install @archwayai/flows-config or pass config-package." >&2
         exit 1
 
     - name: Run Archway Flows semantic diff guard
@@ -102,6 +167,7 @@ runs:
         ACTION_ROOT: ${{ github.action_path }}
         INPUT_BASE_REF: ${{ inputs.base-ref }}
         INPUT_HEAD_REF: ${{ inputs.head-ref }}
+        INPUT_DIFF_MODE: ${{ inputs.diff-mode }}
         INPUT_PATHS: ${{ inputs.paths }}
         INPUT_FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
         INPUT_INCLUDE_LAYOUT: ${{ inputs.include-layout }}
