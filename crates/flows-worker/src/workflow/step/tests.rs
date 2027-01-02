@@ -1123,7 +1123,14 @@ async fn ungoverned_connect_tool_propagates_simulated_meta_into_step_record_with
     let mut demo_step = Step::new(&input, "lookup_order", WorkflowCancellationToken::new());
     demo_step.set_simulated(demo_out.simulated);
     let demo_body = demo_step
-        .build_record_body("succeeded", "running", &demo_out.value, None, || true)
+        .build_record_body(
+            "succeeded",
+            "running",
+            &demo_out.value,
+            None,
+            || true,
+            || true,
+        )
         .unwrap();
     assert_eq!(demo_body["simulated"], json!(true));
     assert_eq!(demo_body["output_json"], expected);
@@ -1162,8 +1169,143 @@ async fn ungoverned_connect_tool_propagates_simulated_meta_into_step_record_with
     );
     live_step.set_simulated(live_out.simulated);
     let live_body = live_step
-        .build_record_body("succeeded", "running", &live_out.value, None, || true)
+        .build_record_body(
+            "succeeded",
+            "running",
+            &live_out.value,
+            None,
+            || true,
+            || true,
+        )
         .unwrap();
     assert!(live_body.get("simulated").is_none());
+    assert_eq!(live_body["live_attested"], json!(true));
     assert_eq!(live_body["output_json"], expected);
+}
+
+#[test]
+fn step_live_attested_patch_preserves_192kib_three_record_batch_boundary() {
+    assert_eq!(STEP_LIVE_ATTESTED_V1_PATCH, "step_live_attested_v1");
+    assert_eq!(MAX_STEP_BATCH_BYTES, 196_608);
+
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org_01", "flow_slug": "batch-boundary", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+
+    // Calibrate a single step record so its pre-patch serialized size is EXACTLY 65,526 bytes:
+    // 3 * 65,526 = 196,578 <= 196,608 (1 local activity batch: [3]).
+    // Adding `"live_attested":true` (+21 bytes/record) pushes each record to 65,547 bytes:
+    // 3 * 65,547 = 196,641 > 196,608 (2 local activity batches: [2, 1]).
+    let probe_step = Step::new(&input, "s1", WorkflowCancellationToken::new());
+    let probe_body = probe_step
+        .build_record_body(
+            "succeeded",
+            "running",
+            &json!({"pad": ""}),
+            None,
+            || false,
+            || false,
+        )
+        .unwrap();
+    let probe_bytes = crate::workflow::data::json_size(&probe_body, MAX_STEP_BATCH_BYTES)
+        .unwrap()
+        .unwrap();
+    let pad_len = 65_526usize
+        .checked_sub(probe_bytes)
+        .expect("probe step record must fit under 65,526 bytes");
+    let padded_output = json!({"pad": "x".repeat(pad_len)});
+
+    let plan_batches = |emit_live_attested: bool| -> (Vec<usize>, usize, Vec<Value>) {
+        let mut batches = Vec::new();
+        let mut buf_bytes = 0usize;
+        let mut buf_count = 0usize;
+        let mut total_bytes = 0usize;
+        let mut bodies = Vec::new();
+        for (idx, node_id) in ["s1", "s2", "s3"].into_iter().enumerate() {
+            let run_status = if idx == 2 { "succeeded" } else { "running" };
+            let step = Step::new(&input, node_id, WorkflowCancellationToken::new());
+            let mut body = step
+                .build_record_body(
+                    "succeeded",
+                    run_status,
+                    &padded_output,
+                    None,
+                    || false,
+                    || emit_live_attested,
+                )
+                .unwrap();
+            // Keep run_status byte length identical across all 3 records ("running" = 7 bytes)
+            // when measuring the exact 3 * 65,526 = 196,578 vs 196,641 byte boundary.
+            if idx == 2 {
+                body["run_status"] = json!("running");
+            }
+            let bytes = crate::workflow::data::json_size(&body, MAX_STEP_BATCH_BYTES)
+                .unwrap()
+                .unwrap_or(MAX_STEP_BATCH_BYTES);
+            total_bytes += bytes;
+            if buf_bytes + bytes > MAX_STEP_BATCH_BYTES {
+                batches.push(buf_count);
+                buf_bytes = 0;
+                buf_count = 0;
+            }
+            buf_bytes += bytes;
+            buf_count += 1;
+            bodies.push(body);
+        }
+        if buf_count > 0 {
+            batches.push(buf_count);
+        }
+        (batches, total_bytes, bodies)
+    };
+
+    let (pre_batches, pre_total, pre_bodies) = plan_batches(false);
+    assert_eq!(
+        pre_total, 196_578,
+        "pre-patch 3 records must be exactly 196,578 bytes"
+    );
+    assert_eq!(
+        pre_batches,
+        vec![3],
+        "pre-patch replay must stay in 1 batch [3]"
+    );
+    for body in &pre_bodies {
+        assert!(body.get("live_attested").is_none());
+    }
+
+    let (post_batches, post_total, post_bodies) = plan_batches(true);
+    assert_eq!(
+        post_total, 196_641,
+        "post-patch 3 records with live_attested (+21B each) must be exactly 196,641 bytes"
+    );
+    assert_eq!(
+        post_batches,
+        vec![2, 1],
+        "post-patch records cross 196,608 and flush as [2, 1]"
+    );
+    for body in &post_bodies {
+        assert_eq!(body["live_attested"], json!(true));
+    }
+
+    // Simulated steps must not invoke the live_attested patch gate and must never emit live_attested.
+    let mut sim_step = Step::new(&input, "s_sim", WorkflowCancellationToken::new());
+    sim_step.set_simulated(true);
+    let mut live_patch_called = false;
+    let sim_body = sim_step
+        .build_record_body(
+            "succeeded",
+            "succeeded",
+            &json!({"ok": true}),
+            None,
+            || false,
+            || {
+                live_patch_called = true;
+                true
+            },
+        )
+        .unwrap();
+    assert!(!live_patch_called);
+    assert_eq!(sim_body["simulated"], json!(true));
+    assert!(sim_body.get("live_attested").is_none());
 }

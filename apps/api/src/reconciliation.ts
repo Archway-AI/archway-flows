@@ -106,39 +106,56 @@ export function isLiveStepOutput(value: unknown): boolean {
   return false;
 }
 
+function runtimeModeFieldChecksSql(column: string, predicateSql: string): string {
+  const fields: ReadonlyArray<{ readonly objCheck: string | null; readonly jsonExpr: string; readonly textExpr: string }> = [
+    { objCheck: null, jsonExpr: `${column}->'runtimeMode'`, textExpr: `${column}->>'runtimeMode'` },
+    { objCheck: null, jsonExpr: `${column}->'runtime_mode'`, textExpr: `${column}->>'runtime_mode'` },
+    {
+      objCheck: `jsonb_typeof(${column}->'_meta') = 'object'`,
+      jsonExpr: `${column}->'_meta'->'runtimeMode'`,
+      textExpr: `${column}->'_meta'->>'runtimeMode'`,
+    },
+    {
+      objCheck: `jsonb_typeof(${column}->'_meta') = 'object'`,
+      jsonExpr: `${column}->'_meta'->'runtime_mode'`,
+      textExpr: `${column}->'_meta'->>'runtime_mode'`,
+    },
+    {
+      objCheck: `jsonb_typeof(${column}->'meta') = 'object'`,
+      jsonExpr: `${column}->'meta'->'runtimeMode'`,
+      textExpr: `${column}->'meta'->>'runtimeMode'`,
+    },
+    {
+      objCheck: `jsonb_typeof(${column}->'meta') = 'object'`,
+      jsonExpr: `${column}->'meta'->'runtime_mode'`,
+      textExpr: `${column}->'meta'->>'runtime_mode'`,
+    },
+  ];
+  return fields
+    .map(
+      ({ objCheck, jsonExpr, textExpr }) =>
+        `(${objCheck ? `${objCheck} AND ` : ''}jsonb_typeof(${jsonExpr}) = 'string' AND lower(btrim(${textExpr}, E' \\t\\r\\n\\f')) ${predicateSql})`,
+    )
+    .join('\n    OR ');
+}
+
 export function simulatedStepOutputSql(column = 'output_json'): string {
   return `(jsonb_typeof(${column}) = 'object' AND (
     ${column}->'simulated' = 'true'::jsonb
     OR ${column}->'shadow' = 'true'::jsonb
     OR ${column}->'dryRun' = 'true'::jsonb
-    OR ${column}->'_meta'->'simulated' = 'true'::jsonb
-    OR ${column}->'meta'->'simulated' = 'true'::jsonb
-    OR lower(COALESCE(
-      ${column}->'_meta'->>'runtimeMode',
-      ${column}->'_meta'->>'runtime_mode',
-      ${column}->'meta'->>'runtimeMode',
-      ${column}->'meta'->>'runtime_mode',
-      ${column}->>'runtimeMode',
-      ${column}->>'runtime_mode',
-      ''
-    )) IN ('demo', 'simulated', 'dry_run', 'shadow')
+    OR (jsonb_typeof(${column}->'_meta') = 'object' AND ${column}->'_meta'->'simulated' = 'true'::jsonb)
+    OR (jsonb_typeof(${column}->'meta') = 'object' AND ${column}->'meta'->'simulated' = 'true'::jsonb)
+    OR ${runtimeModeFieldChecksSql(column, "IN ('demo', 'simulated', 'dry_run', 'shadow')")}
   ))`;
 }
 
 export function liveStepOutputSql(column = 'output_json'): string {
   return `(jsonb_typeof(${column}) = 'object' AND (
     ${column}->'simulated' = 'false'::jsonb
-    OR ${column}->'_meta'->'simulated' = 'false'::jsonb
-    OR ${column}->'meta'->'simulated' = 'false'::jsonb
-    OR lower(COALESCE(
-      ${column}->'_meta'->>'runtimeMode',
-      ${column}->'_meta'->>'runtime_mode',
-      ${column}->'meta'->>'runtimeMode',
-      ${column}->'meta'->>'runtime_mode',
-      ${column}->>'runtimeMode',
-      ${column}->>'runtime_mode',
-      ''
-    )) = 'live'
+    OR (jsonb_typeof(${column}->'_meta') = 'object' AND ${column}->'_meta'->'simulated' = 'false'::jsonb)
+    OR (jsonb_typeof(${column}->'meta') = 'object' AND ${column}->'meta'->'simulated' = 'false'::jsonb)
+    OR ${runtimeModeFieldChecksSql(column, "= 'live'")}
   ))`;
 }
 
@@ -192,25 +209,24 @@ export function classifyPersistedStepProvenance(
     return 'unattested';
   }
   if (input.isInternalOnly) return 'internal';
-  const isNonExecuted = NON_EXECUTED_EXTERNAL_STEP_STATUSES.has(input.status);
-  // HARD INVARIANT #1 (V21-P1-04 + V21-P1-05): Affirmative worker live attestation (`_live_steps`)
-  // or an affirmative action ledger receipt ALWAYS establishes 'live' for executed external steps —
-  // overriding business-output keys and surviving NULL `output_json` / `outputCleared`.
-  if (!isNonExecuted) {
-    if (input.isAttestedLive === true) return 'live';
-    if (input.hasLedgerReceiptId) return 'live';
-    if (
-      (input.status === 'succeeded' || input.status === 'completed') &&
-      input.hasLedgerActionId
-    ) {
-      return 'live';
-    }
-  }
-  // Authoritative worker-attested simulation (`_simulated_steps` / explicit worker `simulated: true`,
-  // NEVER ordinary business-output keys). Checked before `isNonExecuted` so in-flight `running`
-  // simulated steps preserve `simulated: true`.
+  // Precedence 1 (V22-P1-02): Authoritative worker-attested simulation (`_simulated_steps` / explicit
+  // worker `simulated: true`, NEVER ordinary business-output keys) takes precedence over ledger receipts
+  // (`local_rcpt_*` / `actionId`) because governed demo actions legitimately record a local receipt while
+  // being simulated. Checked before `isNonExecuted` so in-flight `running` simulated steps preserve `simulated: true`.
   if (input.isSimulated) return 'simulated';
+  const isNonExecuted = NON_EXECUTED_EXTERNAL_STEP_STATUSES.has(input.status);
   if (isNonExecuted) return 'internal';
+  // Precedence 2 & 3 (V21-P1-04 + V21-P1-05): Affirmative worker live attestation (`_live_steps`)
+  // or an affirmative action ledger receipt (when NOT in worker `_simulated_steps`) ALWAYS establishes 'live'
+  // for executed external steps — overriding business-output keys and surviving NULL `output_json` / `outputCleared`.
+  if (input.isAttestedLive === true) return 'live';
+  if (input.hasLedgerReceiptId) return 'live';
+  if (
+    (input.status === 'succeeded' || input.status === 'completed') &&
+    input.hasLedgerActionId
+  ) {
+    return 'live';
+  }
   if (input.outputCleared === true) return 'unattested';
   // HARD INVARIANT #2 (V21-P1-04): Unattested legacy steps whose ordinary business output carries
   // simulation-like keys (`simulated`, `shadow`, `dryRun`, `runtimeMode`, `_meta.simulated`) without
@@ -248,6 +264,71 @@ export function stepHasSimulatedEvidence(step: ObjectValue): boolean {
   if (step.provenance === 'simulated' || step.simulated === true) return true;
   const childProv = parseStepChildProvenance(step.child_provenance ?? step.childProvenance);
   return childProv !== null && childProv.simulatedCount > 0;
+}
+
+/**
+ * Single authoritative run-level simulated-evidence reducer shared identically across
+ * REST run summaries, SSE snapshots/updates, MCP `getRun(includeSteps: true)`, and
+ * MCP `getRun(includeSteps: false)` (V22-P2-02).
+ */
+export function computeRunHasSimulatedSteps(params: {
+  readonly steps: readonly ObjectValue[];
+  readonly simulatedStepIds?: ReadonlySet<string>;
+  readonly childProvenanceByStepId?: ReadonlyMap<string, StepChildProvenance>;
+}): boolean {
+  const simulatedStepIds = params.simulatedStepIds;
+  const childProvenanceByStepId = params.childProvenanceByStepId;
+  const recordedStepIds = new Set<string>();
+  for (const step of params.steps) {
+    const stepId = typeof step.id === 'string' && step.id.length > 0 ? step.id : '';
+    if (stepId) recordedStepIds.add(stepId);
+    if (stepHasSimulatedEvidence(step)) return true;
+  }
+  let anySimMatchedByRowId = false;
+  if (simulatedStepIds && simulatedStepIds.size > 0) {
+    for (const stepId of recordedStepIds) {
+      if (simulatedStepIds.has(stepId)) {
+        anySimMatchedByRowId = true;
+        break;
+      }
+    }
+  }
+  let anyChildMatchedByRowId = false;
+  if (childProvenanceByStepId && childProvenanceByStepId.size > 0) {
+    for (const stepId of recordedStepIds) {
+      if (childProvenanceByStepId.has(stepId)) {
+        anyChildMatchedByRowId = true;
+        break;
+      }
+    }
+  }
+  const matchedSimKeys = new Set<string>();
+  const matchedChildKeys = new Set<string>();
+  for (const step of params.steps) {
+    const stepId = typeof step.id === 'string' && step.id.length > 0 ? step.id : '';
+    const nodeId = typeof step.node_id === 'string' && step.node_id.length > 0 ? step.node_id : '';
+    if (simulatedStepIds && simulatedStepIds.size > 0) {
+      if (stepId && simulatedStepIds.has(stepId)) matchedSimKeys.add(stepId);
+      else if (!anySimMatchedByRowId && nodeId && simulatedStepIds.has(nodeId)) matchedSimKeys.add(nodeId);
+    }
+    if (childProvenanceByStepId && childProvenanceByStepId.size > 0) {
+      if (stepId && childProvenanceByStepId.has(stepId)) matchedChildKeys.add(stepId);
+      else if (!anyChildMatchedByRowId && nodeId && childProvenanceByStepId.has(nodeId)) matchedChildKeys.add(nodeId);
+    }
+  }
+  if (simulatedStepIds) {
+    for (const simKey of simulatedStepIds) {
+      if (!matchedSimKeys.has(simKey) && !recordedStepIds.has(simKey)) return true;
+    }
+  }
+  if (childProvenanceByStepId) {
+    for (const [childKey, cp] of childProvenanceByStepId.entries()) {
+      if (cp.simulatedCount > 0 && !matchedChildKeys.has(childKey) && !recordedStepIds.has(childKey)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function normalizeStepRow(
@@ -1357,6 +1438,8 @@ export function summarizeRunReconciliation(
   let liveStepCount = 0;
   let unattestedExternalStepCount = 0;
   const matchedAnySimKeys = new Set<string>();
+  const matchedAnyChildKeys = new Set<string>();
+  const stepEvidenceRows: ObjectValue[] = [];
   const stepProvenanceByIndex: PersistedStepProvenance[] = [];
   const simulatedEvidenceSteps: Array<Record<string, unknown>> = [];
   const liveEvidenceSteps: Array<Record<string, unknown>> = [];
@@ -1390,10 +1473,16 @@ export function summarizeRunReconciliation(
       nodeId,
       graphFacts,
     );
-    const childProvenance =
-      (stepRowId.length > 0 ? stepChildProvenanceMap.get(stepRowId) : undefined) ??
-      (!anyChildProvMatchedByRowId && nodeId.length > 0 ? stepChildProvenanceMap.get(nodeId) : undefined) ??
-      null;
+    const matchedChildByRowId = stepRowId.length > 0 && stepChildProvenanceMap.has(stepRowId);
+    const matchedChildByNodeFallback =
+      !matchedChildByRowId && !anyChildProvMatchedByRowId && nodeId.length > 0 && stepChildProvenanceMap.has(nodeId);
+    if (matchedChildByRowId) matchedAnyChildKeys.add(stepRowId);
+    else if (matchedChildByNodeFallback) matchedAnyChildKeys.add(nodeId);
+    const childProvenance = matchedChildByRowId
+      ? stepChildProvenanceMap.get(stepRowId) ?? null
+      : matchedChildByNodeFallback
+        ? stepChildProvenanceMap.get(nodeId) ?? null
+        : null;
 
     const provenance = classifyPersistedStepProvenance({
       status,
@@ -1410,6 +1499,21 @@ export function summarizeRunReconciliation(
       hasLedgerActionId: nonEmptyTrimmed(step.ledger_action_id) !== null,
     });
     stepProvenanceByIndex.push(provenance);
+    stepEvidenceRows.push({
+      id: stepRowId,
+      node_id: nodeId,
+      provenance,
+      ...(provenance === 'simulated' ? { simulated: true } : {}),
+      ...(childProvenance
+        ? {
+            child_provenance: {
+              simulated_count: childProvenance.simulatedCount,
+              live_count: childProvenance.liveCount,
+              unattested_count: childProvenance.unattestedCount,
+            },
+          }
+        : {}),
+    });
 
     if (
       isExternalCapableComposite &&
@@ -1473,6 +1577,13 @@ export function summarizeRunReconciliation(
   for (const simKey of simulatedStepIds) {
     if (matchedAnySimKeys.has(simKey)) continue;
     if (!recordedStepIds.has(simKey)) {
+      hasUnmatchedSimulatedKey = true;
+    }
+  }
+  for (const [childKey, cp] of stepChildProvenanceMap.entries()) {
+    if (cp.simulatedCount <= 0) continue;
+    if (matchedAnyChildKeys.has(childKey)) continue;
+    if (!recordedStepIds.has(childKey)) {
       hasUnmatchedSimulatedKey = true;
     }
   }
@@ -2093,7 +2204,11 @@ export function summarizeRunReconciliation(
     }
     return maxRaw;
   })();
-  const hasSimulatedSteps = simulatedStepCount > 0 || hasUnmatchedSimulatedKey;
+  const hasSimulatedSteps = computeRunHasSimulatedSteps({
+    steps: stepEvidenceRows,
+    simulatedStepIds,
+    childProvenanceByStepId: stepChildProvenanceMap,
+  });
   const hasSimulatedSignal = hasSimulatedSteps;
   const hasNonSupersededUnattested = unattestedEvidenceSteps.some(entry => {
     if (entry.status !== 'failed' && entry.status !== 'timed_out') return true;

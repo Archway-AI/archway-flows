@@ -2387,7 +2387,7 @@ mod child_provenance_tests {
         });
         let loop_output = json!([{"ok": true}, {"ok": true}]);
         let body = step
-            .build_record_body("succeeded", "running", &loop_output, None, || true)
+            .build_record_body("succeeded", "running", &loop_output, None, || true, || true)
             .expect("record body");
         assert_eq!(body["output_json"], loop_output);
         assert_eq!(
@@ -2402,7 +2402,7 @@ mod child_provenance_tests {
         // Unpatched step (child_provenance: None) omits the field entirely.
         let unpatched = Step::new(&run, "each_item", WorkflowCancellationToken::new());
         let unpatched_body = unpatched
-            .build_record_body("succeeded", "running", &loop_output, None, || true)
+            .build_record_body("succeeded", "running", &loop_output, None, || true, || true)
             .expect("unpatched record body");
         assert!(unpatched_body.get("child_provenance").is_none());
         assert_eq!(unpatched_body["output_json"], loop_output);
@@ -2439,7 +2439,7 @@ mod child_provenance_tests {
         let mut empty_loop_step = Step::new(&run, "each_item", WorkflowCancellationToken::new());
         empty_loop_step.child_provenance = attested;
         let body = empty_loop_step
-            .build_record_body("succeeded", "succeeded", &json!([]), None, || true)
+            .build_record_body("succeeded", "succeeded", &json!([]), None, || true, || true)
             .expect("empty loop record body");
         assert_eq!(body["output_json"], json!([]));
         assert_eq!(
@@ -2497,7 +2497,14 @@ mod child_provenance_tests {
             "runtimeMode": "demo"
         });
         let live_body = live_step
-            .build_record_body("succeeded", "succeeded", &spoofed_output, None, || true)
+            .build_record_body(
+                "succeeded",
+                "succeeded",
+                &spoofed_output,
+                None,
+                || true,
+                || true,
+            )
             .expect("live record body");
         assert!(live_body.get("simulated").is_none());
         assert_eq!(live_body["live_attested"], json!(true));
@@ -2507,9 +2514,14 @@ mod child_provenance_tests {
         let mut sim_step = Step::new(&run, "demo_write", WorkflowCancellationToken::new());
         sim_step.set_simulated(true);
         let sim_body = sim_step
-            .build_record_body("succeeded", "succeeded", &json!({"ok": true}), None, || {
-                true
-            })
+            .build_record_body(
+                "succeeded",
+                "succeeded",
+                &json!({"ok": true}),
+                None,
+                || true,
+                || true,
+            )
             .expect("sim record body");
         assert_eq!(sim_body["simulated"], json!(true));
         assert!(sim_body.get("live_attested").is_none());

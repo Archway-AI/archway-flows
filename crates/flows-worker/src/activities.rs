@@ -1174,7 +1174,7 @@ impl FlowActivities {
             .await
     }
 
-    async fn run_http_request_with_context(
+    pub(crate) async fn run_http_request_with_context(
         &self,
         input: HttpInput,
         shadow_ctx: ShadowContext,

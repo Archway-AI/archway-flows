@@ -220,14 +220,16 @@ export function isStepSimulated(
     return false;
   }
   if (step.simulated === false) return false;
-  // HARD INVARIANT #1 (V21-P1-04): An affirmative action ledger receipt ALWAYS overrides
-  // business-output keys (`simulated`, `shadow`, `dryRun`, `runtimeMode`).
-  if (hasConfirmedStepLedgerReceipt(step)) return false;
+  // Precedence 1 (V22-P1-02): Authoritative worker-attested simulation (`provenance: 'simulated'`
+  // or explicit `simulated: true`) takes precedence over ledger receipts (`local_rcpt_*` / `actionId`)
+  // because governed demo actions legitimately record a local receipt while being simulated.
   if (step.provenance === 'simulated' || step.simulated === true) {
     return true;
   }
-  // HARD INVARIANT #2 (V21-P1-04): Ordinary top-level business output keys (`simulated`,
-  // `shadow`, `dryRun`, `runtimeMode`) MUST NEVER establish simulated execution.
+  // Precedence 3 (V21-P1-04): When NOT worker-attested as simulated, an affirmative action ledger
+  // receipt ALWAYS overrides untrusted business-output keys (`simulated`, `shadow`, `dryRun`, `runtimeMode`).
+  if (hasConfirmedStepLedgerReceipt(step)) return false;
+  // Legacy fallback: only connector `_meta.simulated` / `_meta.runtimeMode` (never ordinary business keys).
   return hasConnectorMetaSimulatedMarker(step.output);
 }
 
@@ -719,7 +721,6 @@ export function classifyRunProvenance(
       effectiveSteps.some(step => {
         const childProv = extractStepChildProvenance(step);
         if (childProv !== null && childProv.simulatedCount > 0) return true;
-        if (hasConfirmedStepLedgerReceipt(step)) return false;
         return step.provenance === 'simulated' || (step.provenance === undefined && step.simulated === true);
       });
 
@@ -796,23 +797,27 @@ export function classifyRunProvenance(
           step.usedPinData !== true
         ) {
           // Never allow a stale/misclassified `'internal'` tag to hide a top-level external node.
+        } else if (step.provenance === 'simulated') {
+          // Precedence 1 (V22-P1-02): Authoritative worker simulation takes precedence over
+          // `local_rcpt_*` / `actionId` receipts on governed demo writes.
+          simulatedStepCount += 1;
+          continue;
+        } else if (step.provenance === 'live') {
+          liveStepCount += 1;
+          affirmativeLiveExternalCount += 1;
+          continue;
         } else if (
-          step.provenance !== 'internal' &&
+          step.provenance === 'unattested' &&
           !isNonExecutedStatus &&
           step.usedPinData !== true &&
           hasConfirmedLedgerReceipt
         ) {
-          // HARD INVARIANT #1 (V21-P1-04): An affirmative action ledger receipt ALWAYS classifies as live.
+          // Precedence 3 (V21-P1-04): Affirmative ledger receipt upgrades an unattested step to live.
           liveStepCount += 1;
           affirmativeLiveExternalCount += 1;
           continue;
         } else {
-          if (step.provenance === 'simulated') {
-            simulatedStepCount += 1;
-          } else if (step.provenance === 'live') {
-            liveStepCount += 1;
-            affirmativeLiveExternalCount += 1;
-          } else if (step.provenance === 'unattested') {
+          if (step.provenance === 'unattested') {
             unattestedExternalStepCount += 1;
           }
           continue;
@@ -845,18 +850,24 @@ export function classifyRunProvenance(
       if (isNonExecutedStatus) {
         continue;
       }
-      // HARD INVARIANT #1 (V21-P1-04 + V21-P1-05): Affirmative action ledger receipt ALWAYS
-      // establishes live execution — never simulated and never unattested, even with spoofed
-      // business output or NULL/cleared output.
+      // Precedence 1 (V22-P1-02): Authoritative worker simulation (`step.simulated === true`)
+      // takes precedence over `local_rcpt_*` / `actionId` receipts on governed demo writes.
+      if (step.simulated === true) {
+        simulatedStepCount += 1;
+        continue;
+      }
+      // Precedence 3 (V21-P1-04 + V21-P1-05): When NOT worker-attested as simulated, an affirmative
+      // action ledger receipt ALWAYS establishes live execution — overriding untrusted business-output
+      // keys and surviving NULL/cleared output.
       if (hasConfirmedLedgerReceipt) {
         liveStepCount += 1;
         affirmativeLiveExternalCount += 1;
         continue;
       }
-      // Authoritative simulated attestation: explicit `step.simulated === true`, or legacy `_meta.simulated`
-      // ONLY when corroborated by run-level `has_simulated_steps: true`. Ordinary business output keys
-      // (`output.simulated`, `output.shadow`, `output.dryRun`, `output.runtimeMode`) NEVER establish simulation.
-      if (step.simulated === true || (hasSimFlag && hasConnectorMetaSimulatedMarker(step.output))) {
+      // Legacy corroborated `_meta.simulated` fallback (ONLY when no receipt and corroborated by run-level flag).
+      // Ordinary business output keys (`output.simulated`, `output.shadow`, `output.dryRun`, `output.runtimeMode`)
+      // NEVER establish simulation.
+      if (step.simulated !== false && hasSimFlag && hasConnectorMetaSimulatedMarker(step.output)) {
         simulatedStepCount += 1;
         continue;
       }

@@ -3468,6 +3468,252 @@ test('V21-P1-04 + V21-P1-05 + V21-P2-01 + V21-P2-02: authoritative direct-step p
         `MCP getRun(includeSteps=${includeSteps}) must report has_simulated_steps === true for mixed-child loop`,
       );
     }
+
+    // === V22-P1-02 / V22-P1-03 / V22-P2-01 / V22-P2-02 live Postgres 18 E2E ===
+    const v22RunIds = [
+      'run_v22_governed_demo',
+      'run_v22_shadow_http',
+      'run_v22_sql_trim_demo',
+      'run_v22_sql_multi_mode',
+      'run_v22_sql_trunc_trim',
+      'run_v22_unmatched_child_sim',
+      'run_v22_unmatched_child_live',
+    ];
+    await withOrgTx(pool, orgA, async client => {
+      for (let i = 0; i < v22RunIds.length; i += 1) {
+        const id = v22RunIds[i]!;
+        await client.query(
+          `INSERT INTO fl_runs (id, org_id, flow_id, flow_version_id, workflow_id, run_id, status, started_at, finished_at)
+           VALUES ($1, $2, $3, $4, $5, $6, 'running', now() - ($7::int * interval '1 second'), NULL)`,
+          [id, orgA, flowId, verId, `wf_${id}`, `tr_${id}`, 10 - i],
+        );
+      }
+    });
+
+    // V22-P1-02: Governed demo write with worker `simulated: true` AND `local_rcpt_*` + `actionId`
+    // MUST classify as simulated / fully_simulated across callback, REST, SSE, and MCP!
+    const govDemoCb = await postStep('run_v22_governed_demo', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      simulated: true,
+      ledger_action_id: 'act_demo_hold_v22',
+      ledger_receipt_id: 'local_rcpt_demo_hold_v22',
+      output_json: { hold_id: 'demo_hold_v22', status: 'held' },
+    });
+    assert.equal(govDemoCb.provenance, 'simulated');
+    assert.equal(govDemoCb.simulated, true);
+
+    const govDemoRun = (await (await app.request('/v1/runs/run_v22_governed_demo', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(govDemoRun.provenance_mode, 'fully_simulated');
+    assert.equal(govDemoRun.has_simulated_steps, true);
+    assert.equal((govDemoRun.reconciliation_summary as Json).simulated_step_count, 1);
+    assert.equal((govDemoRun.reconciliation_summary as Json).live_step_count, 0);
+
+    const govDemoSteps = ((await (await app.request('/v1/runs/run_v22_governed_demo/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    assert.equal(govDemoSteps[0]?.provenance, 'simulated');
+    assert.equal(govDemoSteps[0]?.simulated, true);
+    assert.equal(govDemoSteps[0]?.ledger_receipt_id, 'local_rcpt_demo_hold_v22');
+
+    const govDemoSse = parseSseEvents(
+      await (await app.request('/v1/runs/run_v22_governed_demo/stream', {
+        headers: { authorization: 'Bearer orgA' },
+      })).text(),
+    );
+    const govDemoSnap = govDemoSse.find(ev => ev.event === 'snapshot')!.data;
+    assert.equal((govDemoSnap.run as Json).has_simulated_steps, true);
+    assert.equal(((govDemoSnap.steps as Json[])[0])?.provenance, 'simulated');
+    assert.equal(((govDemoSnap.steps as Json[])[0])?.simulated, true);
+
+    for (const includeSteps of [true, false]) {
+      const mcpGovDemo = await callMcpGetRun('run_v22_governed_demo', includeSteps);
+      assert.equal((mcpGovDemo.run as Json).has_simulated_steps, true, `V22-P1-02 MCP includeSteps=${includeSteps}`);
+      if (includeSteps) {
+        const mcpStep = ((mcpGovDemo.steps as Json[])[0])!;
+        assert.equal(mcpStep.provenance, 'simulated');
+        assert.equal(mcpStep.simulated, true);
+      }
+    }
+
+    // V22-P1-03: Shadow HTTP POST recorded with worker `simulated: true` classifies as simulated / fully_simulated.
+    const shadowHttpCb = await postStep('run_v22_shadow_http', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      simulated: true,
+      output_json: {
+        status: 200,
+        headers: { 'x-archway-shadow-sink': '1' },
+        body: { shadow: true, simulated: true, receiptId: 'shdw_v22_http' },
+        shadow: true,
+        simulated: true,
+        receiptId: 'shdw_v22_http',
+        trace: { shadow: true, simulated: true, sinkUrl: null },
+      },
+    });
+    assert.equal(shadowHttpCb.provenance, 'simulated');
+    assert.equal(shadowHttpCb.simulated, true);
+
+    const shadowHttpRun = (await (await app.request('/v1/runs/run_v22_shadow_http', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(shadowHttpRun.provenance_mode, 'fully_simulated');
+    assert.equal(shadowHttpRun.has_simulated_steps, true);
+    assert.equal((shadowHttpRun.reconciliation_summary as Json).simulated_step_count, 1);
+    assert.equal((shadowHttpRun.reconciliation_summary as Json).live_step_count, 0);
+
+    // V22-P2-01: SQL and JS legacy provenance marker normalization agree 100% on trimmed whitespace
+    // and multi-field mode objects (`{ runtimeMode: " demo " }`, `{ runtime_mode: "live", runtimeMode: " demo " }`).
+    await postStep('run_v22_sql_trim_demo', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { runtimeMode: ' demo ' },
+    });
+    await postStep('run_v22_sql_multi_mode', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { runtime_mode: 'live', runtimeMode: ' demo ' },
+    });
+    // Oversized payload (> 64 KiB) forces SQL truncation so REST/SSE step normalization relies purely on SQL projection!
+    await postStep('run_v22_sql_trunc_trim', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { runtime_mode: 'live', runtimeMode: ' \tdemo\n ', pad: 'x'.repeat(70_000) },
+    });
+
+    for (const parityRunId of ['run_v22_sql_trim_demo', 'run_v22_sql_multi_mode', 'run_v22_sql_trunc_trim']) {
+      const summaryRun = (await (await app.request(`/v1/runs/${parityRunId}`, {
+        headers: { authorization: 'Bearer orgA' },
+      })).json()) as Json;
+      assert.equal(
+        summaryRun.provenance_mode,
+        'unknown',
+        `V22-P2-01 SQL summary must classify ${parityRunId} as unknown (never live)`,
+      );
+      assert.equal((summaryRun.reconciliation_summary as Json).unattested_external_step_count, 1);
+      assert.equal((summaryRun.reconciliation_summary as Json).live_step_count, 0);
+
+      const restSteps = ((await (await app.request(`/v1/runs/${parityRunId}/steps`, {
+        headers: { authorization: 'Bearer orgA' },
+      })).json()) as { steps: Json[] }).steps;
+      assert.equal(
+        restSteps[0]?.provenance,
+        'unattested',
+        `V22-P2-01 REST step normalization must agree with SQL summary for ${parityRunId}`,
+      );
+      assert.equal(restSteps[0]?.simulated, undefined);
+
+      const sseEvents = parseSseEvents(
+        await (await app.request(`/v1/runs/${parityRunId}/stream`, {
+          headers: { authorization: 'Bearer orgA' },
+        })).text(),
+      );
+      const sseStep = ((sseEvents.find(ev => ev.event === 'snapshot')!.data as { steps: Json[] }).steps)[0]!;
+      assert.equal(
+        sseStep.provenance,
+        'unattested',
+        `V22-P2-01 SSE step normalization must agree with REST/SQL for ${parityRunId}`,
+      );
+    }
+
+    // V22-P2-02: Unmatched simulated `_step_child_provenance` sidecar MUST report identical
+    // `has_simulated_steps === true` across REST summary, SSE, MCP `includeSteps: true`, and MCP `includeSteps: false`!
+    await postStep('run_v22_unmatched_child_sim', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      live_attested: true,
+      output_json: { ok: true },
+    });
+    await postStep('run_v22_unmatched_child_live', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      live_attested: true,
+      output_json: { ok: true },
+    });
+    await withOrgTx(pool, orgA, async client => {
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json, expires_at)
+         VALUES ($1, $2, $3, $4::jsonb, NULL)`,
+        [
+          orgA,
+          '_step_child_provenance',
+          'run_v22_unmatched_child_sim',
+          JSON.stringify({
+            steps: {
+              step_orphan_sim_v22: { simulated_count: 1, live_count: 0, unattested_count: 0 },
+            },
+          }),
+        ],
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json, expires_at)
+         VALUES ($1, $2, $3, $4::jsonb, NULL)`,
+        [
+          orgA,
+          '_step_child_provenance',
+          'run_v22_unmatched_child_live',
+          JSON.stringify({
+            steps: {
+              step_orphan_live_v22: { simulated_count: 0, live_count: 2, unattested_count: 0 },
+            },
+          }),
+        ],
+      );
+    });
+
+    const unmatchedSimRest = (await (await app.request('/v1/runs/run_v22_unmatched_child_sim', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(unmatchedSimRest.has_simulated_steps, true, 'V22-P2-02 REST summary must detect unmatched simulated child provenance');
+    assert.equal(unmatchedSimRest.provenance_mode, 'mixed');
+
+    const unmatchedSimSse = parseSseEvents(
+      await (await app.request('/v1/runs/run_v22_unmatched_child_sim/stream', {
+        headers: { authorization: 'Bearer orgA' },
+      })).text(),
+    );
+    assert.equal(
+      ((unmatchedSimSse.find(ev => ev.event === 'snapshot')!.data as { run: Json }).run).has_simulated_steps,
+      true,
+      'V22-P2-02 SSE snapshot must detect unmatched simulated child provenance',
+    );
+
+    for (const includeSteps of [true, false]) {
+      const mcpUnmatchedSim = await callMcpGetRun('run_v22_unmatched_child_sim', includeSteps);
+      assert.equal(
+        (mcpUnmatchedSim.run as Json).has_simulated_steps,
+        true,
+        `V22-P2-02 MCP getRun(includeSteps=${includeSteps}) must match REST & SSE on unmatched simulated child provenance`,
+      );
+    }
+
+    // Control: unmatched child provenance with simulated_count === 0 reports has_simulated_steps === false everywhere.
+    const unmatchedLiveRest = (await (await app.request('/v1/runs/run_v22_unmatched_child_live', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(unmatchedLiveRest.has_simulated_steps, false);
+    const unmatchedLiveSse = parseSseEvents(
+      await (await app.request('/v1/runs/run_v22_unmatched_child_live/stream', {
+        headers: { authorization: 'Bearer orgA' },
+      })).text(),
+    );
+    assert.equal(
+      ((unmatchedLiveSse.find(ev => ev.event === 'snapshot')!.data as { run: Json }).run).has_simulated_steps,
+      false,
+    );
+    for (const includeSteps of [true, false]) {
+      const mcpUnmatchedLive = await callMcpGetRun('run_v22_unmatched_child_live', includeSteps);
+      assert.equal((mcpUnmatchedLive.run as Json).has_simulated_steps, false);
+    }
   } finally {
     await close();
   }

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   LIVE_STEPS_NAMESPACE as indexLiveStepsNamespace,
   classifyPersistedStepProvenance as indexClassifyPersistedStepProvenance,
+  computeRunHasSimulatedSteps as indexComputeRunHasSimulatedSteps,
   runHasActiveFinancialIssue as indexRunHasActiveFinancialIssue,
   runHasReconciliationAttention as indexRunHasReconciliationAttention,
   stepHasSimulatedEvidence as indexStepHasSimulatedEvidence,
@@ -16,6 +17,7 @@ import {
   STEP_CHILD_PROVENANCE_NAMESPACE,
   classifyPersistedStepProvenance,
   collectDefinitionGraphFacts,
+  computeRunHasSimulatedSteps,
   resolveDefinitionStepScope,
   decodeReconciliationCursor,
   encodeReconciliationCursor,
@@ -41,6 +43,7 @@ import {
 
 test('index.ts re-exports reconciliation runtime functions identically', () => {
   assert.equal(indexClassifyPersistedStepProvenance, classifyPersistedStepProvenance);
+  assert.equal(indexComputeRunHasSimulatedSteps, computeRunHasSimulatedSteps);
   assert.equal(indexSummarizeRunReconciliation, summarizeRunReconciliation);
   assert.equal(indexRunHasActiveFinancialIssue, runHasActiveFinancialIssue);
   assert.equal(indexRunHasReconciliationAttention, runHasReconciliationAttention);
@@ -876,4 +879,138 @@ test('V21-P1-04 + V21-P1-05 + V21-P2-01 + V21-P2-02: authoritative direct-step p
     }),
     false,
   );
+});
+
+test('V22-P1-02 / V22-P1-03 / V22-P2-01 / V22-P2-02: governed demo receipts, shadow HTTP, SQL parity, and unified run reducer', () => {
+  const directDef = {
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'hold_fulfillment', type: 'connect_tool', tool: 'shopify.hold_fulfillment' },
+      { id: 'shadow_post', type: 'http_request', method: 'POST', url: 'https://api.example.test/orders' },
+      { id: 'each_item', type: 'for_each', body: [{ id: 'sync_ext', type: 'http_request', method: 'POST', url: 'https://erp.example.test/sync' }] },
+    ],
+    edges: [],
+  };
+
+  // V22-P1-02: Governed demo write with BOTH worker `_simulated_steps` AND `local_rcpt_*` / `actionId`
+  // MUST classify as simulated / fully_simulated (authoritative worker simulation beats local receipt).
+  const governedDemoRow = normalizeStepRow(
+    {
+      id: 'step_demo_hold',
+      node_id: 'hold_fulfillment',
+      status: 'succeeded',
+      ledger_action_id: 'act_demo_1',
+      ledger_receipt_id: 'local_rcpt_demo_1',
+      output_json: { hold_id: 'demo_hold_1', status: 'held' },
+      has_output_json: true,
+    },
+    true,
+  );
+  assert.equal(governedDemoRow.provenance, 'simulated');
+  assert.equal(governedDemoRow.simulated, true);
+
+  const governedDemoSummary = summarizeRunReconciliation({
+    flow_definition_json: directDef,
+    simulated_step_ids: { step_demo_hold: true },
+    step_facts: [
+      {
+        id: 'step_demo_hold',
+        node_id: 'hold_fulfillment',
+        attempt: 1,
+        status: 'succeeded',
+        ledger_action_id: 'act_demo_1',
+        ledger_receipt_id: 'local_rcpt_demo_1',
+        has_output_json: true,
+      },
+    ],
+  });
+  assert.equal(governedDemoSummary.summary.provenance_mode, 'fully_simulated');
+  assert.equal(governedDemoSummary.summary.simulated_step_count, 1);
+  assert.equal(governedDemoSummary.summary.live_step_count, 0);
+  assert.equal(governedDemoSummary.hasSimulatedSteps, true);
+
+  // V21-P1-04 control: UNATTESTED receipt-backed step + spoofed business output STILL classifies as live!
+  const unattestedReceiptRow = normalizeStepRow(
+    {
+      id: 'step_live_spoof',
+      node_id: 'hold_fulfillment',
+      status: 'succeeded',
+      ledger_action_id: 'act_live_1',
+      ledger_receipt_id: 'rcpt_live_1',
+      output_json: { simulated: true, runtimeMode: 'demo' },
+      output_simulated: true,
+      has_output_json: true,
+    },
+    false,
+  );
+  assert.equal(unattestedReceiptRow.provenance, 'live');
+  assert.equal(unattestedReceiptRow.simulated, false);
+
+  // V22-P1-03: Shadow HTTP POST with worker-attested `_simulated_steps` classifies as simulated / fully_simulated.
+  const shadowHttpSummary = summarizeRunReconciliation({
+    flow_definition_json: directDef,
+    simulated_step_ids: { step_shadow_post: true },
+    step_facts: [
+      {
+        id: 'step_shadow_post',
+        node_id: 'shadow_post',
+        attempt: 1,
+        status: 'succeeded',
+        out_simulated_marker: true,
+        has_output_json: true,
+      },
+    ],
+  });
+  assert.equal(shadowHttpSummary.summary.provenance_mode, 'fully_simulated');
+  assert.equal(shadowHttpSummary.summary.simulated_step_count, 1);
+  assert.equal(shadowHttpSummary.hasSimulatedSteps, true);
+
+  // V22-P2-01: SQL builders trim whitespace with btrim() and check every mode field independently (no COALESCE short-circuit).
+  const simSql = simulatedStepOutputSql('s.output_json');
+  const liveSql = liveStepOutputSql('s.output_json');
+  assert.ok(simSql.includes('btrim('), 'simulatedStepOutputSql must trim whitespace with btrim()');
+  assert.ok(liveSql.includes('btrim('), 'liveStepOutputSql must trim whitespace with btrim()');
+  assert.equal(simSql.includes('COALESCE('), false, 'simulatedStepOutputSql must evaluate each mode field independently');
+  assert.equal(liveSql.includes('COALESCE('), false, 'liveStepOutputSql must evaluate each mode field independently');
+  assert.equal(isSimulatedStepOutput({ runtimeMode: ' demo ' }), true);
+  assert.equal(isSimulatedStepOutput({ runtime_mode: 'live', runtimeMode: ' demo ' }), true);
+  assert.equal(isLiveStepOutput({ runtime_mode: 'live', runtimeMode: ' demo ' }), true);
+
+  // V22-P2-02: Single run-level evidence reducer handles unmatched simulated _step_child_provenance consistently.
+  assert.equal(
+    computeRunHasSimulatedSteps({
+      steps: [{ id: 'step_other', node_id: 'shadow_post', provenance: 'live', simulated: false }],
+      childProvenanceByStepId: new Map([
+        ['step_orphan_child', { simulatedCount: 1, liveCount: 0, unattestedCount: 0 }],
+      ]),
+    }),
+    true,
+  );
+  assert.equal(
+    computeRunHasSimulatedSteps({
+      steps: [{ id: 'step_other', node_id: 'shadow_post', provenance: 'live', simulated: false }],
+      childProvenanceByStepId: new Map([
+        ['step_orphan_live', { simulatedCount: 0, liveCount: 2, unattestedCount: 0 }],
+      ]),
+    }),
+    false,
+  );
+
+  const orphanChildSummary = summarizeRunReconciliation({
+    flow_definition_json: directDef,
+    step_child_provenance: {
+      step_orphan_child: { simulated_count: 1, live_count: 0, unattested_count: 0 },
+    },
+    step_facts: [
+      {
+        id: 'step_live_1',
+        node_id: 'shadow_post',
+        attempt: 1,
+        status: 'succeeded',
+        has_output_json: true,
+      },
+    ],
+  });
+  assert.equal(orphanChildSummary.hasSimulatedSteps, true);
+  assert.equal(orphanChildSummary.summary.provenance_mode, 'mixed');
 });
