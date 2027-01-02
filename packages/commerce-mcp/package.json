@@ -1,6 +1,7 @@
 {
   "name": "@archwayai/flows-commerce-mcp",
   "version": "0.1.0",
+  "description": "Standalone Model Context Protocol (MCP) connector sidecar with 88 executable commerce tools across 25 providers and AES-256-GCM credential vaulting.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -15,6 +16,38 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo",
+    "!dist/.tsbuildinfo",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Archway-AI/archway-flows.git",
+    "directory": "packages/commerce-mcp"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-flows#readme",
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-flows/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "archway",
+    "archway-flows",
+    "mcp",
+    "model-context-protocol",
+    "shopify",
+    "commerce",
+    "stripe",
+    "klaviyo",
+    "connectors"
+  ],
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b && tsc -p tsconfig.test.json --noEmit",

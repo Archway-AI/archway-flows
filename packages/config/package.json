@@ -1,11 +1,48 @@
 {
   "name": "@archwayai/flows-config",
   "version": "0.1.0",
+  "description": "Schema validation, canonical JSON, lossless parsing, dry-run simulation, and semantic risk diffing for Archway Flows definitions.",
   "type": "module",
   "license": "Apache-2.0",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo",
+    "!dist/.tsbuildinfo"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Archway-AI/archway-flows.git",
+    "directory": "packages/config"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-flows#readme",
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-flows/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "archway",
+    "archway-flows",
+    "workflows",
+    "automation",
+    "schema",
+    "validation",
+    "diff",
+    "shopify-flow",
+    "n8n"
+  ],
   "scripts": { "build": "tsc -b", "typecheck": "tsc -b", "test": "tsc -b && node --test test/*.test.mjs" },
   "dependencies": { "zod": "^3.24.4" },
   "devDependencies": { "typescript": "^5.8.0", "@types/node": "^22.15.0" }

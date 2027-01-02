@@ -1,0 +1,379 @@
+# Fast-pull prebuilt GHCR quickstart for Archway Flows.
+#
+# Pulls multi-arch (linux/amd64, linux/arm64) images published by
+# .github/workflows/publish-images.yml instead of building locally from source.
+#
+# Recommended entrypoint (generates .env and auto-selects prebuilt vs local build):
+#   ./deploy/single-host/up.sh --prebuilt
+#
+# Manual usage (copy .env.example to .env and populate required secrets first):
+#   docker compose -f compose.ghcr.yml pull
+#   docker compose -f compose.ghcr.yml up -d --wait
+#
+# Pin a release or commit tag with ARCHWAY_FLOWS_IMAGE_TAG (defaults to latest):
+#   ARCHWAY_FLOWS_IMAGE_TAG=v0.1.0 docker compose -f compose.ghcr.yml up -d --wait
+#
+# To build from local source instead, use compose.quickstart.yml (or ./deploy/single-host/up.sh --build).
+#
+# All host ports bind to 127.0.0.1 only. Place a reverse proxy or private network
+# (such as Tailscale) in front of flows-api and flows-studio for remote access.
+#
+# Note: The temporal service below runs Temporal's embedded SQLite dev server persisted on
+# the quickstart-temporal-data volume. For multi-node production deployments, point
+# TEMPORAL_ADDRESS at Temporal Cloud or a clustered self-hosted Temporal server.
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: flows_admin
+      POSTGRES_PASSWORD: "${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}"
+      POSTGRES_DB: archway_flows
+    ports:
+      - "127.0.0.1:${FLOWS_PG_PORT:-5439}:5432"
+    volumes:
+      - quickstart-pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U flows_admin -d archway_flows"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  db-init:
+    image: postgres:18-alpine
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./sql:/sql:ro
+    environment:
+      PGHOST: postgres
+      PGUSER: flows_admin
+      PGPASSWORD: "${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}"
+      PGDATABASE: archway_flows
+      FLOWS_APP_PASSWORD: "${FLOWS_APP_PASSWORD:?Set FLOWS_APP_PASSWORD (at least 16 hex characters) in .env}"
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        MANIFEST_JSON="$$(cat /sql/migrations.json)"
+        TX_SQL="$$(psql -tAq -v ON_ERROR_STOP=1 -v manifest="$$MANIFEST_JSON" <<'SQL'
+        WITH doc AS (
+          SELECT (:'manifest'::jsonb) AS j
+        ),
+        tx_rows AS (
+          SELECT ord, elem->>'file' AS file
+          FROM doc, jsonb_array_elements(j->'migrations') WITH ORDINALITY AS m(elem, ord)
+          WHERE elem->>'phase' = 'transactional'
+        ),
+        validated AS (
+          SELECT
+            1 / CASE WHEN COUNT(*) > 0
+              AND bool_and(file ~ '^[0-9]{4}_[a-z0-9_]+\.sql$$')
+              AND bool_and((doc.j->>'roleSetup') ~ '^[a-z0-9_-]+\.sql$$')
+            THEN 1 ELSE 0 END AS files_ok,
+            string_agg(format('\i /sql/%s', file), E'\n' ORDER BY ord) AS include_lines
+          FROM doc, tx_rows
+        )
+        SELECT E'BEGIN;\n'
+          || format('SELECT pg_advisory_xact_lock(hashtextextended(%L, 0));', doc.j->'advisoryLocks'->>'transactional') || E'\n'
+          || validated.include_lines || E'\n'
+          || E'\\getenv app_password FLOWS_APP_PASSWORD\n'
+          || E'SELECT set_config(''flows.app_role'', ''flows_app'', true) IS NOT NULL AS role_set,\n'
+          || E'       set_config(''flows.app_password'', :''app_password'', true) IS NOT NULL AS password_set;\n'
+          || format('\i /sql/%s', doc.j->>'roleSetup') || E'\n'
+          || 'COMMIT;'
+        FROM doc, validated
+        WHERE validated.files_ok = 1;
+        SQL
+        )"
+        printf '%s\n' "$$TX_SQL" | psql -q -v ON_ERROR_STOP=1
+        CONCURRENT_SQL="$$(psql -tAq -v ON_ERROR_STOP=1 -v manifest="$$MANIFEST_JSON" <<'SQL'
+        WITH doc AS (
+          SELECT (:'manifest'::jsonb) AS j
+        ),
+        conc_rows AS (
+          SELECT ord, elem->>'file' AS file, COALESCE(elem->'indexes', '[]'::jsonb) AS indexes
+          FROM doc, jsonb_array_elements(j->'migrations') WITH ORDINALITY AS m(elem, ord)
+          WHERE elem->>'phase' = 'concurrent'
+        ),
+        idx_rows AS (
+          SELECT idx
+          FROM conc_rows, jsonb_array_elements_text(indexes) AS idx
+        ),
+        validated_files AS (
+          SELECT
+            1 / CASE WHEN COUNT(*) > 0 AND bool_and(file ~ '^[0-9]{4}_[a-z0-9_]+\.sql$$') THEN 1 ELSE 0 END AS files_ok,
+            string_agg(format('\i /sql/%s', file), E'\n' ORDER BY ord) AS include_lines
+          FROM conc_rows
+        ),
+        validated_idx AS (
+          SELECT
+            1 / CASE WHEN COUNT(*) > 0 AND bool_and(idx ~ '^[a-z_][a-z0-9_]*$$') THEN 1 ELSE 0 END AS idx_ok,
+            string_agg(quote_literal(idx), ', ') AS literals,
+            COUNT(*) AS total
+          FROM idx_rows
+        )
+        SELECT format('SELECT pg_advisory_lock(hashtextextended(%L, 0));', doc.j->'advisoryLocks'->>'concurrent') || E'\n'
+          || 'SELECT format(''DROP INDEX CONCURRENTLY IF EXISTS public.%I;'', c.relname) '
+          || 'FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid '
+          || 'WHERE n.nspname = ''public'' AND c.relname IN (' || validated_idx.literals || ') AND (NOT i.indisvalid OR NOT i.indisready)' || E'\n'
+          || E'\\gexec\n'
+          || validated_files.include_lines || E'\n'
+          || 'SELECT 1 / CASE WHEN COUNT(*) = ' || validated_idx.total || ' THEN 1 ELSE 0 END AS all_concurrent_indexes_valid '
+          || 'FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid '
+          || 'WHERE n.nspname = ''public'' AND c.relname IN (' || validated_idx.literals || ') AND i.indisvalid AND i.indisready;' || E'\n'
+          || format('SELECT pg_advisory_unlock(hashtextextended(%L, 0));', doc.j->'advisoryLocks'->>'concurrent')
+        FROM doc, validated_files, validated_idx
+        WHERE validated_files.files_ok = 1 AND validated_idx.idx_ok = 1;
+        SQL
+        )"
+        printf '%s\n' "$$CONCURRENT_SQL" | psql -q -v ON_ERROR_STOP=1
+
+  temporal-init:
+    image: postgres:18-alpine
+    restart: "no"
+    user: "0:0"
+    volumes:
+      - quickstart-temporal-data:/data
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - "mkdir -p /data && chown 1000:1000 /data && chmod 0755 /data"
+
+  temporal:
+    image: temporalio/temporal:1.10.2
+    depends_on:
+      temporal-init:
+        condition: service_completed_successfully
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--ui-port", "8233", "--db-filename", "/data/temporal.db"]
+    ports:
+      - "127.0.0.1:${TEMPORAL_PORT:-7233}:7233"
+      - "127.0.0.1:${TEMPORAL_UI_PORT:-8233}:8233"
+    volumes:
+      - quickstart-temporal-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  blobs-init:
+    image: postgres:18-alpine
+    restart: "no"
+    user: "0:0"
+    volumes:
+      - quickstart-blobs:/blobs
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - "mkdir -p /blobs && chown 1000:1050 /blobs && chmod 2770 /blobs && find /blobs -mindepth 1 -maxdepth 1 -type d ! -type l -exec chgrp 1050 {} + -exec chmod 2770 {} + && find /blobs -mindepth 2 -maxdepth 2 -type f -name '*.blob' ! -type l -exec chgrp 1050 {} + -exec chmod 0640 {} +"
+
+  flows-api:
+    image: "ghcr.io/archway-ai/flows-api:${ARCHWAY_FLOWS_IMAGE_TAG:-latest}"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      blobs-init:
+        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${FLOWS_API_PORT:-4101}:3000"
+    volumes:
+      - quickstart-blobs:/var/lib/archway-flows/blobs
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3000"
+      DATABASE_URL: "postgresql://flows_app:${FLOWS_APP_PASSWORD:?Set FLOWS_APP_PASSWORD in .env}@postgres:5432/archway_flows"
+      ARCHWAY_FLOWS_BLOB_DIR: "/var/lib/archway-flows/blobs"
+      ARCHWAY_FLOWS_ORG_ID: "${ARCHWAY_FLOWS_ORG_ID:-org_demo}"
+      ARCHWAY_FLOWS_INGRESS_ORG_SLUG: "${ARCHWAY_FLOWS_INGRESS_ORG_SLUG:-demo}"
+      ARCHWAY_FLOWS_INGRESS_TARGETS_JSON:
+      ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:?Set ARCHWAY_FLOWS_TOKEN in .env}"
+      ARCHWAY_FLOWS_WEBHOOK_SECRET: "${ARCHWAY_FLOWS_WEBHOOK_SECRET:-}"
+      ARCHWAY_FLOWS_WH_SHOPIFY: "${ARCHWAY_FLOWS_WH_SHOPIFY:-}"
+      ARCHWAY_FLOWS_WH_LOOP_RETURNS: "${ARCHWAY_FLOWS_WH_LOOP_RETURNS:-}"
+      ARCHWAY_FLOWS_WH_RECHARGE: "${ARCHWAY_FLOWS_WH_RECHARGE:-}"
+      ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET: "${ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET:-}"
+      ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
+      ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: "${ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER:-}"
+      ARCHWAY_FLOWS_FORWARDED_IP_SECRET: "${ARCHWAY_FLOWS_FORWARDED_IP_SECRET:-}"
+      ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS: "${ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS:-}"
+      ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS: "${ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS:-}"
+      ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEY_ID: "${ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEY_ID:-}"
+      ARCHWAY_FLOWS_SHOPIFY_BRIDGE_SECRET: "${ARCHWAY_FLOWS_SHOPIFY_BRIDGE_SECRET:-}"
+      ARCHWAY_FLOWS_HUMAN_INPUT_TOKEN_SECRET: "${ARCHWAY_FLOWS_HUMAN_INPUT_TOKEN_SECRET:-}"
+      ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY: "${ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY:-}"
+      ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY_ID: "${ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY_ID:-}"
+      ARCHWAY_FLOWS_BRIDGE_URL: "http://flows-worker:7234"
+      ARCHWAY_FLOWS_BRIDGE_SECRET: "${ARCHWAY_FLOWS_BRIDGE_SECRET:?Set ARCHWAY_FLOWS_BRIDGE_SECRET in .env}"
+      ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY: "${ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY:-120}"
+      ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC: "${ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC:-20}"
+      ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION: "${ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION:-on}"
+      ARCHWAY_FLOWS_STRICT_HTTP_CUTOVER_ISO: "${ARCHWAY_FLOWS_STRICT_HTTP_CUTOVER_ISO:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_DAY: "${ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_DAY:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_MONTH: "${ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_MONTH:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_STEPS_PER_MONTH: "${ARCHWAY_FLOWS_CEILING_MAX_STEPS_PER_MONTH:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_CONCURRENT_RUNS: "${ARCHWAY_FLOWS_CEILING_MAX_CONCURRENT_RUNS:-}"
+      ARCHWAY_CONSOLE_ISSUER: "${ARCHWAY_CONSOLE_ISSUER:-}"
+      ARCHWAY_CONSOLE_JWKS_URL: "${ARCHWAY_CONSOLE_JWKS_URL:-}"
+      ARCHWAY_CONSOLE_RESOURCE_URI: "${ARCHWAY_CONSOLE_RESOURCE_URI:-}"
+      ARCHWAY_CONSOLE_ALLOWED_CLIENT_IDS: "${ARCHWAY_CONSOLE_ALLOWED_CLIENT_IDS:-}"
+      ARCHWAY_CONSOLE_FIRST_PARTY_CLIENT_IDS: "${ARCHWAY_CONSOLE_FIRST_PARTY_CLIENT_IDS:-}"
+      ARCHWAY_CONSOLE_ALLOW_LOOPBACK_HTTP: "${ARCHWAY_CONSOLE_ALLOW_LOOPBACK_HTTP:-0}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  commerce-mcp:
+    image: "ghcr.io/archway-ai/flows-commerce-mcp:${ARCHWAY_FLOWS_IMAGE_TAG:-latest}"
+    networks:
+      default:
+        aliases:
+          - flows-worker
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${COMMERCE_MCP_PORT:-4105}:4105"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "4105"
+      COMMERCE_MCP_TOKEN: "${COMMERCE_MCP_TOKEN:?Set COMMERCE_MCP_TOKEN in .env}"
+      COMMERCE_MCP_MODE: "${COMMERCE_MCP_MODE:-}"
+      COMMERCE_MCP_DEMO_MODE: "${COMMERCE_MCP_DEMO_MODE:-1}"
+      SHOPIFY_SHOP_DOMAIN: "${SHOPIFY_SHOP_DOMAIN:-}"
+      SHOPIFY_ACCESS_TOKEN: "${SHOPIFY_ACCESS_TOKEN:-}"
+      SHOPIFY_CLIENT_ID: "${SHOPIFY_CLIENT_ID:-}"
+      SHOPIFY_CLIENT_SECRET: "${SHOPIFY_CLIENT_SECRET:-}"
+      SHOPIFY_API_VERSION: "${SHOPIFY_API_VERSION:-2026-10}"
+      SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN:-}"
+      STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY:-}"
+      KLAVIYO_API_KEY: "${KLAVIYO_API_KEY:-}"
+      GORGIAS_DOMAIN: "${GORGIAS_DOMAIN:-}"
+      GORGIAS_EMAIL: "${GORGIAS_EMAIL:-}"
+      GORGIAS_API_KEY: "${GORGIAS_API_KEY:-}"
+      ZENDESK_SUBDOMAIN: "${ZENDESK_SUBDOMAIN:-}"
+      ZENDESK_EMAIL: "${ZENDESK_EMAIL:-}"
+      ZENDESK_API_TOKEN: "${ZENDESK_API_TOKEN:-}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      HUBSPOT_ACCESS_TOKEN: "${HUBSPOT_ACCESS_TOKEN:-}"
+      GOOGLE_SHEETS_ACCESS_TOKEN: "${GOOGLE_SHEETS_ACCESS_TOKEN:-}"
+      SHIPSTATION_API_KEY: "${SHIPSTATION_API_KEY:-}"
+      SHIPSTATION_API_SECRET: "${SHIPSTATION_API_SECRET:-}"
+      RECHARGE_API_TOKEN: "${RECHARGE_API_TOKEN:-}"
+      RECHARGE_API_VERSION: "${RECHARGE_API_VERSION:-2021-11}"
+      LOOP_RETURNS_API_KEY: "${LOOP_RETURNS_API_KEY:-}"
+      COMMERCE_MCP_OPENAPI_PACKS: "${COMMERCE_MCP_OPENAPI_PACKS:-}"
+      COMMERCE_MCP_OPENAPI_AUTH_JSON: "${COMMERCE_MCP_OPENAPI_AUTH_JSON:-}"
+      COMMERCE_MCP_CREDENTIALS_JSON: "${COMMERCE_MCP_CREDENTIALS_JSON:-}"
+      COMMERCE_MCP_CREDENTIALS_FILE: "${COMMERCE_MCP_CREDENTIALS_FILE:-}"
+      COMMERCE_MCP_MASTER_KEY: "${COMMERCE_MCP_MASTER_KEY:-}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4105/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  flows-worker:
+    image: "ghcr.io/archway-ai/flows-worker:${ARCHWAY_FLOWS_IMAGE_TAG:-latest}"
+    network_mode: "service:commerce-mcp"
+    depends_on:
+      commerce-mcp:
+        condition: service_healthy
+      blobs-init:
+        condition: service_completed_successfully
+      flows-api:
+        condition: service_healthy
+      temporal:
+        condition: service_healthy
+    volumes:
+      - quickstart-blobs:/var/lib/archway-flows/blobs
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      TEMPORAL_ADDRESS: "temporal:7233"
+      TEMPORAL_NAMESPACE: "${TEMPORAL_NAMESPACE:-default}"
+      TEMPORAL_TASK_QUEUE: "${TEMPORAL_TASK_QUEUE:-archway-flows}"
+      ARCHWAY_FLOWS_API_URL: "http://flows-api:3000"
+      ARCHWAY_FLOWS_BRIDGE_BIND: "0.0.0.0:7234"
+      ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
+      ARCHWAY_FLOWS_BRIDGE_SECRET: "${ARCHWAY_FLOWS_BRIDGE_SECRET:?Set ARCHWAY_FLOWS_BRIDGE_SECRET in .env}"
+      ARCHWAY_FLOWS_BLOB_DIR: "/var/lib/archway-flows/blobs"
+      ARCHWAY_FLOWS_SINGLE_TENANT_DEV: "${ARCHWAY_FLOWS_SINGLE_TENANT_DEV:-1}"
+      ARCHWAY_FLOWS_STANDALONE_APPROVALS: "${ARCHWAY_FLOWS_STANDALONE_APPROVALS:-1}"
+      ARCHWAY_FLOWS_CONNECT_BINDINGS: "${ARCHWAY_FLOWS_CONNECT_BINDINGS:-}"
+      ARCHWAY_CONNECT_URL: "${ARCHWAY_CONNECT_URL:-http://127.0.0.1:4105/api/mcp}"
+      ARCHWAY_CONNECT_TOKEN: "${ARCHWAY_CONNECT_TOKEN:-${COMMERCE_MCP_TOKEN:?Set COMMERCE_MCP_TOKEN in .env}}"
+      ACTION_LEDGER_URL: "${ACTION_LEDGER_URL:-}"
+      ACTION_LEDGER_API_KEY: "${ACTION_LEDGER_API_KEY:-}"
+      ARCHWAY_FLOWS_AGENT_WORKER_URL:
+      ARCHWAY_FLOWS_WORKER_THREADS: "${ARCHWAY_FLOWS_WORKER_THREADS:-4}"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/7234 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"ok.:true\" <&3'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  agent-worker:
+    profiles: ["agents"]
+    image: "ghcr.io/archway-ai/flows-agent-worker:${ARCHWAY_FLOWS_IMAGE_TAG:-latest}"
+    network_mode: "service:commerce-mcp"
+    depends_on:
+      commerce-mcp:
+        condition: service_healthy
+    environment:
+      HOST: "127.0.0.1"
+      PORT: "4106"
+      ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
+      ARCHWAY_AGENT_LLM_BASE_URL: "${ARCHWAY_AGENT_LLM_BASE_URL:-}"
+      ARCHWAY_AGENT_LLM_API_KEY: "${ARCHWAY_AGENT_LLM_API_KEY:-}"
+      ARCHWAY_AGENT_LLM_MODEL: "${ARCHWAY_AGENT_LLM_MODEL:-gpt-4o-mini}"
+      ARCHWAY_CONNECT_URL: "${ARCHWAY_CONNECT_URL:-http://127.0.0.1:4105/api/mcp}"
+      ARCHWAY_CONNECT_TOKEN: "${ARCHWAY_CONNECT_TOKEN:-${COMMERCE_MCP_TOKEN:?Set COMMERCE_MCP_TOKEN in .env}}"
+      ARCHWAY_AGENT_ALLOW_LOOPBACK_HTTP: "${ARCHWAY_AGENT_ALLOW_LOOPBACK_HTTP:-1}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4106/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  flows-studio:
+    image: "ghcr.io/archway-ai/flows-studio:${ARCHWAY_FLOWS_IMAGE_TAG:-latest}"
+    depends_on:
+      flows-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${FLOWS_STUDIO_PORT:-4102}:4102"
+    environment:
+      ARCHWAY_FLOWS_API_URL: "http://flows-api:3000"
+      ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY: "${ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY:-1}"
+      ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS: "${ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS:-}"
+      ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: "${ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER:-}"
+      ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: "${ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS:-}"
+      ARCHWAY_FLOWS_FORWARDED_IP_SECRET: "${ARCHWAY_FLOWS_FORWARDED_IP_SECRET:-}"
+      ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:?Set ARCHWAY_FLOWS_TOKEN in .env}"
+      ACTION_LEDGER_PUBLIC_URL: "${ACTION_LEDGER_PUBLIC_URL:-}"
+      CONNECT_CONSOLE_PUBLIC_URL: "${CONNECT_CONSOLE_PUBLIC_URL:-}"
+      ARCHWAY_CONSOLE_URL: "${ARCHWAY_CONSOLE_URL:-}"
+      ARCHWAY_CONSOLE_JWKS_URL: "${ARCHWAY_CONSOLE_JWKS_URL:-}"
+      ARCHWAY_CONSOLE_CLIENT_ID: "${ARCHWAY_CONSOLE_CLIENT_ID:-}"
+      ARCHWAY_CONSOLE_RESOURCE_URI: "${ARCHWAY_CONSOLE_RESOURCE_URI:-}"
+      ARCHWAY_CONSOLE_REDIRECT_URI: "${ARCHWAY_CONSOLE_REDIRECT_URI:-}"
+      ARCHWAY_CONSOLE_COOKIE_KEYS: "${ARCHWAY_CONSOLE_COOKIE_KEYS:-}"
+      ARCHWAY_CONSOLE_ALLOW_LOOPBACK_HTTP: "${ARCHWAY_CONSOLE_ALLOW_LOOPBACK_HTTP:-0}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4102/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  quickstart-pg-data:
+  quickstart-temporal-data:
+  quickstart-blobs:

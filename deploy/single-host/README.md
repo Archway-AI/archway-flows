@@ -1,8 +1,28 @@
 # Single-Host Deployment for Archway Flows
 
-This directory ships hardened systemd unit files and an atomic nightly backup script for running Archway Flows on a single Linux host (Ubuntu 24.04 or Debian 12+) alongside Postgres 18 and Temporal.
+This directory ships a turnkey Docker Compose launcher (`up.sh`), hardened systemd unit files, and an atomic nightly backup script for running Archway Flows on a single host alongside Postgres 18 and Temporal.
 
-## Prerequisites
+## Docker Compose Quickstart (`up.sh`)
+
+Run the full standalone stack (Postgres 18 with FORCE RLS, Temporal, `commerce-mcp`, `flows-api`, `flows-worker`, and `flows-studio`) on loopback with generated mode-600 secrets:
+
+```sh
+# Auto-detects pullable prebuilt GHCR images (compose.ghcr.yml) and falls back to local build (compose.quickstart.yml)
+./deploy/single-host/up.sh
+
+# Explicitly pull prebuilt multi-arch GHCR images (fast startup once GHCR packages are public)
+./deploy/single-host/up.sh --prebuilt
+
+# Pin a specific release or commit tag from GHCR
+./deploy/single-host/up.sh --prebuilt --tag v0.1.0
+
+# Explicitly build all containers locally from source
+./deploy/single-host/up.sh --build
+```
+
+`compose.ghcr.yml` shares the same service names, volumes (`quickstart-pg-data`, `quickstart-temporal-data`, `quickstart-blobs`), environment variables, and `/sql/migrations.json` bootstrap as `compose.quickstart.yml`, so you can switch between `--prebuilt` and `--build` without losing state. For managed cloud PaaS templates (Fly.io, Render, Railway, DigitalOcean App Platform), see [`../cloud/README.md`](../cloud/README.md).
+
+## Bare-Metal Systemd Prerequisites
 
 - Postgres 18 with the control plane migrations applied according to the unified manifest `sql/migrations.json` (transactional `sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/0005_agent_ops_quota_reap_ids.sql`, `sql/0009_enc_kv_webhook_secret_ref.sql`, `sql/0010_harden_definer_search_path_and_temp.sql`, `sql/0011_table_comments.sql`, `sql/0012_rls_org_helper.sql`, `sql/setup-app-role.sql`, `sql/setup-backup-role.sql`, and concurrent `sql/0006_agent_callback_indexes.sql`, `sql/0007_replay_audit_index.sql`, `sql/0008_run_list_indexes.sql`, and `sql/0013_callback_provenance_audit_index.sql`).
 - A Temporal namespace (Temporal Cloud or a local Temporal server).

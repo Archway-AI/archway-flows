@@ -1,0 +1,191 @@
+# DigitalOcean App Platform App Spec for Archway Flows.
+#
+# Deploy with:
+#   doctl apps create --spec deploy/cloud/digitalocean-app.yaml
+#
+# Post-provision checklist:
+#   1. Apply sql/migrations.json and sql/setup-app-role.sql to create the non-privileged
+#      flows_app role (NOSUPERUSER NOBYPASSRLS) and set DATABASE_URL on flows-api accordingly.
+#   2. Point TEMPORAL_ADDRESS on flows-worker at Temporal Cloud or a self-hosted Temporal cluster.
+#   3. Keep commerce-mcp (4105) and flows-worker (7234) on internal_ports only (never public ingress).
+#   4. Configure ARCHWAY_CONSOLE_* on flows-api and flows-studio for public Studio authentication.
+
+name: archway-flows
+region: nyc
+
+databases:
+  - name: archway-flows-pg
+    engine: PG
+    version: "18"
+    production: false
+
+services:
+  - name: flows-api
+    image:
+      registry_type: GHCR
+      registry: archway-ai
+      repository: flows-api
+      tag: latest
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    http_port: 4101
+    health_check:
+      http_path: /readyz
+      initial_delay_seconds: 15
+      period_seconds: 15
+      timeout_seconds: 5
+    envs:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "4101"
+      - key: DATABASE_URL
+        type: SECRET
+        value: ""
+      - key: ARCHWAY_FLOWS_ORG_ID
+        value: org_demo
+      - key: ARCHWAY_FLOWS_INGRESS_ORG_SLUG
+        value: demo
+      - key: ARCHWAY_FLOWS_TOKEN
+        type: SECRET
+        value: ""
+      - key: ARCHWAY_FLOWS_INTERNAL_SECRET
+        type: SECRET
+        value: ""
+      - key: ARCHWAY_FLOWS_BRIDGE_SECRET
+        type: SECRET
+        value: ""
+      - key: ARCHWAY_FLOWS_FORWARDED_IP_SECRET
+        type: SECRET
+        value: ""
+      - key: ARCHWAY_FLOWS_BRIDGE_URL
+        value: http://flows-worker:7234
+      # DigitalOcean App Platform sets do-connecting-ip from the edge connection address.
+      - key: ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER
+        value: do-connecting-ip
+      - key: ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION
+        value: "on"
+      - key: ARCHWAY_CONSOLE_ISSUER
+        value: ""
+      - key: ARCHWAY_CONSOLE_JWKS_URL
+        value: ""
+      - key: ARCHWAY_CONSOLE_RESOURCE_URI
+        value: ""
+      - key: ARCHWAY_CONSOLE_FIRST_PARTY_CLIENT_IDS
+        value: ""
+
+  - name: flows-studio
+    image:
+      registry_type: GHCR
+      registry: archway-ai
+      repository: flows-studio
+      tag: latest
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    http_port: 4102
+    health_check:
+      http_path: /api/health
+      initial_delay_seconds: 15
+      period_seconds: 15
+      timeout_seconds: 5
+    envs:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4102"
+      - key: ARCHWAY_FLOWS_API_URL
+        value: http://flows-api:4101
+      - key: ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY
+        value: "0"
+      - key: ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS
+        value: ""
+      - key: ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER
+        value: do-connecting-ip
+      - key: ARCHWAY_FLOWS_FORWARDED_IP_SECRET
+        type: SECRET
+        value: ""
+      - key: ARCHWAY_CONSOLE_URL
+        value: ""
+      - key: ARCHWAY_CONSOLE_JWKS_URL
+        value: ""
+      - key: ARCHWAY_CONSOLE_CLIENT_ID
+        value: ""
+      - key: ARCHWAY_CONSOLE_RESOURCE_URI
+        value: ""
+      - key: ARCHWAY_CONSOLE_REDIRECT_URI
+        value: ""
+      - key: ARCHWAY_CONSOLE_COOKIE_KEYS
+        type: SECRET
+        value: ""
+
+  - name: commerce-mcp
+    image:
+      registry_type: GHCR
+      registry: archway-ai
+      repository: flows-commerce-mcp
+      tag: latest
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-0.5gb
+    internal_ports:
+      - 4105
+    envs:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "4105"
+      - key: COMMERCE_MCP_TOKEN
+        type: SECRET
+        value: ""
+      - key: COMMERCE_MCP_DEMO_MODE
+        value: "1"
+      - key: COMMERCE_MCP_CREDENTIALS_FILE
+        value: ""
+      - key: COMMERCE_MCP_MASTER_KEY
+        type: SECRET
+        value: ""
+
+  - name: flows-worker
+    image:
+      registry_type: GHCR
+      registry: archway-ai
+      repository: flows-worker
+      tag: latest
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    internal_ports:
+      - 7234
+    envs:
+      - key: RUST_LOG
+        value: info
+      - key: ARCHWAY_FLOWS_BRIDGE_BIND
+        value: 0.0.0.0:7234
+      - key: TEMPORAL_ADDRESS
+        value: ""
+      - key: TEMPORAL_NAMESPACE
+        value: default
+      - key: TEMPORAL_TASK_QUEUE
+        value: archway-flows
+      - key: ARCHWAY_FLOWS_API_URL
+        value: http://flows-api:4101
+      - key: ARCHWAY_FLOWS_INTERNAL_SECRET
+        type: SECRET
+        value: ""
+      - key: ARCHWAY_FLOWS_BRIDGE_SECRET
+        type: SECRET
+        value: ""
+      - key: ARCHWAY_FLOWS_STANDALONE_APPROVALS
+        value: "1"
+      - key: ARCHWAY_CONNECT_URL
+        value: http://commerce-mcp:4105/api/mcp
+      - key: ARCHWAY_CONNECT_TOKEN
+        type: SECRET
+        value: ""
+      - key: ACTION_LEDGER_URL
+        value: ""
+      - key: ACTION_LEDGER_API_KEY
+        type: SECRET
+        value: ""

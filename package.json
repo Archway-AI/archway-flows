@@ -11,6 +11,8 @@
   "scripts": {
     "bench": "node scripts/bench-core.mjs",
     "build": "pnpm -r build",
+    "build:js": "pnpm -r --filter '!@archwayai/flows-kernel-wasm' build",
+    "check:npm-pack": "node scripts/check-npm-publish-readiness.mjs",
     "demo": "node scripts/demo-commerce.mjs",
     "demo:durable-recovery": "node scripts/demo-durable-recovery.mjs",
     "flows": "node packages/cli/dist/index.js",

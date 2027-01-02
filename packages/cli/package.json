@@ -7,14 +7,15 @@
   "bin": { "archway-flows": "./dist/index.js" },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "files": ["dist", "!dist/.tsbuildinfo", "README.md"],
-  "engines": { "node": ">=24.0.0" },
+  "files": ["dist", "!dist/**/*.tsbuildinfo", "!dist/.tsbuildinfo", "README.md"],
+  "engines": { "node": ">=22.0.0" },
   "repository": {
     "type": "git",
     "url": "https://github.com/Archway-AI/archway-flows.git",
     "directory": "packages/cli"
   },
   "homepage": "https://github.com/Archway-AI/archway-flows#readme",
+  "bugs": { "url": "https://github.com/Archway-AI/archway-flows/issues" },
   "publishConfig": { "access": "public" },
   "keywords": [
     "archway",

@@ -1,6 +1,7 @@
 {
   "name": "@archwayai/flows-extensions",
   "version": "0.1.0",
+  "description": "Connector pack generation, OpenAPI import, Console OAuth helpers, provenance verification, and agent coordination contracts for Archway Flows.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -24,6 +25,36 @@
       "import": "./dist/agent-coordination.js"
     }
   },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo",
+    "!dist/.tsbuildinfo"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Archway-AI/archway-flows.git",
+    "directory": "packages/extensions"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-flows#readme",
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-flows/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "archway",
+    "archway-flows",
+    "workflows",
+    "mcp",
+    "openapi",
+    "connectors",
+    "provenance",
+    "agents"
+  ],
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b && tsc -p tsconfig.test.json --noEmit",

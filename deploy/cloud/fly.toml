@@ -1,0 +1,78 @@
+# Fly.io Machines template for Archway Flows API (`flows-api`).
+#
+# Full multi-service topology on Fly.io private 6PN networking (*.internal):
+#   1. Provision Postgres 18 (Fly Managed Postgres or Neon/Supabase PG18), apply
+#      sql/migrations.json, and create the non-privileged flows_app role (NOSUPERUSER NOBYPASSRLS).
+#   2. Deploy private sibling apps on the same Fly organization (no public services):
+#      - archway-flows-commerce-mcp (ghcr.io/archway-ai/flows-commerce-mcp:latest, port 4105, /healthz)
+#      - archway-flows-worker       (ghcr.io/archway-ai/flows-worker:latest, bridge port 7234, /healthz)
+#   3. Deploy public flows-studio (ghcr.io/archway-ai/flows-studio:latest, port 4102, /api/health)
+#      with ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY=0 and Archway Console OAuth (ARCHWAY_CONSOLE_*).
+#   4. Set secrets via `fly secrets set` (never commit secrets in TOML):
+#        fly secrets set \
+#          DATABASE_URL="postgresql://flows_app:<password>@<pg-host>:5432/archway_flows" \
+#          ARCHWAY_FLOWS_INTERNAL_SECRET="$(openssl rand -hex 32)" \
+#          ARCHWAY_FLOWS_BRIDGE_SECRET="$(openssl rand -hex 32)" \
+#          ARCHWAY_FLOWS_FORWARDED_IP_SECRET="$(openssl rand -hex 32)" \
+#          ARCHWAY_FLOWS_TOKEN="$(openssl rand -hex 32)"
+#
+# Credential boundary: Third-party OAuth/API keys belong ONLY in the private
+# archway-flows-commerce-mcp app (or paired Archway Connect / Console), never here.
+#
+# Launch:
+#   fly launch --config deploy/cloud/fly.toml --no-deploy
+#   fly volumes create flows_blobs --size 10 --region iad
+#   fly deploy --config deploy/cloud/fly.toml
+
+app = "archway-flows-api"
+primary_region = "iad"
+
+[build]
+  image = "ghcr.io/archway-ai/flows-api:latest"
+  # To build from local source instead of pulling GHCR, replace `image` with:
+  # dockerfile = "../../Dockerfile"
+  # build-target = "api"
+
+[env]
+  NODE_ENV = "production"
+  HOST = "0.0.0.0"
+  PORT = "4101"
+  ARCHWAY_FLOWS_BLOB_DIR = "/var/lib/archway-flows/blobs"
+  ARCHWAY_FLOWS_ORG_ID = "org_demo"
+  ARCHWAY_FLOWS_INGRESS_ORG_SLUG = "demo"
+  # Point at the private Fly 6PN worker bridge app (internal only; never expose publicly).
+  ARCHWAY_FLOWS_BRIDGE_URL = "http://archway-flows-worker.internal:7234"
+  # Fly edge appends one trusted hop to X-Forwarded-For (use cf-connecting-ip if fronted strictly by Cloudflare).
+  ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS = "1"
+  ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION = "on"
+  ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY = "120"
+  ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC = "20"
+
+[mounts]
+  source = "flows_blobs"
+  destination = "/var/lib/archway-flows/blobs"
+
+[http_service]
+  internal_port = 4101
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    hard_limit = 250
+    soft_limit = 200
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "20s"
+    method = "GET"
+    path = "/readyz"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 1024
