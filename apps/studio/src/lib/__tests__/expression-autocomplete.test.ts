@@ -1732,4 +1732,48 @@ describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root en
     expect(unpinnedPaths).toContain('trigger.triggeredAt');
     expect(unpinnedPaths).not.toContain('trigger.headers');
   });
+
+  it('V25-P2-04: preserves business fields on ambiguous raw HubSpot and Shopify samples containing both payload and overlapping keys', () => {
+    const ambiguousHubspotFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v25-ambiguous-raw-hubspot',
+      title: 'Ambiguous raw HubSpot sample with payload',
+      trigger: { id: 'start', type: 'webhook', provider: 'hubspot', eventTypes: ['contact.propertyChange'] },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: { eventType: 'change', objectId: 42, payload: { x: 1 } },
+      },
+    };
+    const hsSuggestions = collectExpressionSuggestions(ambiguousHubspotFlow, 'next').filter(s => s.source === 'trigger');
+    expect(hsSuggestions.find(s => s.path === 'trigger.payload.objectId')?.fromPinData).toBe(true);
+    expect(hsSuggestions.find(s => s.path === 'trigger.payload.objectId')?.preview).toBe('42');
+    expect(hsSuggestions.find(s => s.path === 'trigger.payload.eventType')?.fromPinData).toBe(true);
+    expect(hsSuggestions.find(s => s.path === 'trigger.payload.eventType')?.preview).toBe('"change"');
+    expect(hsSuggestions.find(s => s.path === 'trigger.payload.payload.x')?.fromPinData).toBe(true);
+    expect(hsSuggestions.find(s => s.path === 'trigger.payload.payload.x')?.preview).toBe('1');
+    expect(hsSuggestions.find(s => s.path === 'trigger.eventType')?.fromPinData).toBeUndefined();
+    expect(hsSuggestions.some(s => s.path === 'trigger.objectId')).toBe(false);
+
+    const ambiguousShopifyFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v25-ambiguous-raw-shopify',
+      title: 'Ambiguous raw Shopify sample with payload',
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventTypes: ['orders/paid'] },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: { verified: true, id: 123, payload: { x: 1 } },
+      },
+    };
+    const shopifySuggestions = collectExpressionSuggestions(ambiguousShopifyFlow, 'next').filter(s => s.source === 'trigger');
+    expect(shopifySuggestions.find(s => s.path === 'trigger.payload.id')?.fromPinData).toBe(true);
+    expect(shopifySuggestions.find(s => s.path === 'trigger.payload.id')?.preview).toBe('123');
+    expect(shopifySuggestions.find(s => s.path === 'trigger.payload.verified')?.fromPinData).toBe(true);
+    expect(shopifySuggestions.find(s => s.path === 'trigger.payload.verified')?.preview).toBe('true');
+    expect(shopifySuggestions.find(s => s.path === 'trigger.payload.payload.x')?.fromPinData).toBe(true);
+    expect(shopifySuggestions.find(s => s.path === 'trigger.payload.payload.x')?.preview).toBe('1');
+    expect(shopifySuggestions.find(s => s.path === 'trigger.verified')?.fromPinData).toBeUndefined();
+    expect(shopifySuggestions.some(s => s.path === 'trigger.id')).toBe(false);
+  });
 });
