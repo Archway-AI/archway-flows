@@ -4192,3 +4192,201 @@ test('V29-P2-03: CLI test --dry-run verification flags match shared computeSimul
   assert.equal(shadowedBody.liveProviderVerified, false);
   assert.equal(shadowedBody.simulatedDecisionPathVerified, false);
 });
+
+test('V30-P1-02 / V30-P2-03: CLI test --dry-run --strict propagates for_each output.results taint, keeps output.count clean, and honors simulator step.inconclusive', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-v30-loop-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const top25 = exportTop25ConnectTools();
+  const shopifyGetOrder = top25.find(tool => tool.name === 'shopify_get_order');
+  assert.ok(shopifyGetOrder, 'shopify_get_order descriptor must exist');
+
+  const directLoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'cli-v30-loop-direct',
+    title: 'Direct lookup inside for_each',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'orders',
+        type: 'for_each',
+        items: { $expr: 'trigger.orders' },
+        body: [
+          {
+            id: 'lookup',
+            type: 'connect_tool',
+            tool: 'shopify_get_order',
+            schemaHash: shopifyGetOrder.schemaHash,
+            sideEffects: 'none',
+            args: { order_id: { $expr: 'loop.item.id' } },
+          },
+        ],
+      },
+      {
+        id: 'check_paid',
+        type: 'branch',
+        condition: {
+          op: 'any',
+          path: 'steps.orders.output.results',
+          where: { op: 'eq', path: 'financial_status', value: 'paid' },
+        },
+      },
+      { id: 'paid_done', type: 'noop' },
+      { id: 'unpaid_done', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'orders' },
+      { from: 'orders', port: 'after_loop', to: 'check_paid' },
+      { from: 'check_paid', port: 'true', to: 'paid_done' },
+      { from: 'check_paid', port: 'false', to: 'unpaid_done' },
+    ],
+  };
+
+  const transformLoopFlow = {
+    ...directLoopFlow,
+    slug: 'cli-v30-loop-transform',
+    title: 'Lookup + transform inside for_each',
+    nodes: [
+      {
+        id: 'orders',
+        type: 'for_each',
+        items: { $expr: 'trigger.orders' },
+        body: [
+          {
+            id: 'lookup',
+            type: 'connect_tool',
+            tool: 'shopify_get_order',
+            schemaHash: shopifyGetOrder.schemaHash,
+            sideEffects: 'none',
+            args: { order_id: { $expr: 'loop.item.id' } },
+          },
+          {
+            id: 'extract',
+            type: 'transform',
+            output: { financial_status: { $expr: 'steps.lookup.output.financial_status' } },
+          },
+        ],
+      },
+      ...directLoopFlow.nodes.slice(1),
+    ],
+  };
+
+  const countOnlyLoopFlow = {
+    ...directLoopFlow,
+    slug: 'cli-v30-loop-count-only',
+    title: 'Branch only on output.count over non-synthetic trigger items',
+    nodes: [
+      directLoopFlow.nodes[0],
+      {
+        id: 'check_count',
+        type: 'branch',
+        condition: { op: 'gt', path: 'steps.orders.output.count', value: 0 },
+      },
+      { id: 'has_items', type: 'noop' },
+      { id: 'no_items', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'orders' },
+      { from: 'orders', port: 'after_loop', to: 'check_count' },
+      { from: 'check_count', port: 'true', to: 'has_items' },
+      { from: 'check_count', port: 'false', to: 'no_items' },
+    ],
+  };
+
+  const inputArg = '{"orders":[{"id":"ord_1"}]}';
+
+  // 1 & 2: Direct lookup AND lookup+transform unpinned -> strict fails (exit 1), inconclusive=['check_paid'], requiredFixtures=['lookup']
+  for (const [name, flow] of [['direct', directLoopFlow], ['transform', transformLoopFlow]] as const) {
+    const unpinnedFile = join(workDir, `${name}-unpinned.flow.json`);
+    await writeFile(unpinnedFile, JSON.stringify(flow));
+    const cap = capture();
+    assert.equal(await runCli(['test', unpinnedFile, '--input', inputArg, '--dry-run', '--strict'], cap.io), 1, name);
+    const body = JSON.parse(cap.out()) as {
+      ok: boolean;
+      liveProviderVerified: boolean;
+      simulatedDecisionPathVerified: boolean;
+      requiredFixtures: string[];
+      provenance: DryRunProvenanceSummary;
+    };
+    assert.equal(body.ok, true, name);
+    assert.equal(body.liveProviderVerified, false, name);
+    assert.equal(body.simulatedDecisionPathVerified, false, name);
+    assert.deepEqual(body.provenance.inconclusive, ['check_paid'], name);
+    assert.deepEqual(body.requiredFixtures, ['lookup'], name);
+
+    // 3: Pinning paid order fixture clears taint -> strict passes (exit 0), simulatedDecisionPathVerified=true
+    const pinnedFile = join(workDir, `${name}-pinned.flow.json`);
+    await writeFile(
+      pinnedFile,
+      JSON.stringify({
+        ...flow,
+        pinData: {
+          start: { orders: [{ id: 'ord_1' }] },
+          lookup: { id: 'ord_1', financial_status: 'paid' },
+        },
+      }),
+    );
+    const pinCap = capture();
+    assert.equal(await runCli(['test', pinnedFile, '--dry-run', '--strict'], pinCap.io), 0, `${name} pinned`);
+    const pinBody = JSON.parse(pinCap.out()) as {
+      ok: boolean;
+      liveProviderVerified: boolean;
+      simulatedDecisionPathVerified: boolean;
+      requiredFixtures: string[];
+      provenance: DryRunProvenanceSummary;
+      steps: Array<{ nodeId: string }>;
+    };
+    assert.equal(pinBody.ok, true, `${name} pinned`);
+    assert.equal(pinBody.liveProviderVerified, false, `${name} pinned`);
+    assert.equal(pinBody.simulatedDecisionPathVerified, true, `${name} pinned`);
+    assert.deepEqual(pinBody.provenance.inconclusive, [], `${name} pinned`);
+    assert.deepEqual(pinBody.requiredFixtures, [], `${name} pinned`);
+    assert.ok(pinBody.steps.some(s => s.nodeId === 'paid_done'), `${name} pinned route`);
+  }
+
+  // 4: Branching only on steps.orders.output.count over non-synthetic trigger items -> strict passes (exit 0)
+  const countFile = join(workDir, 'count-only.flow.json');
+  await writeFile(countFile, JSON.stringify(countOnlyLoopFlow));
+  const countCap = capture();
+  assert.equal(await runCli(['test', countFile, '--input', inputArg, '--dry-run', '--strict'], countCap.io), 0);
+  const countBody = JSON.parse(countCap.out()) as {
+    ok: boolean;
+    liveProviderVerified: boolean;
+    simulatedDecisionPathVerified: boolean;
+    requiredFixtures: string[];
+    provenance: DryRunProvenanceSummary;
+    steps: Array<{ nodeId: string }>;
+  };
+  assert.equal(countBody.ok, true);
+  assert.equal(countBody.liveProviderVerified, false);
+  assert.equal(countBody.simulatedDecisionPathVerified, true);
+  assert.deepEqual(countBody.provenance.inconclusive, []);
+  assert.deepEqual(countBody.requiredFixtures, []);
+  assert.ok(countBody.steps.some(s => s.nodeId === 'has_items'));
+
+  // 5: buildDryRunProvenance honors simulator-emitted step.inconclusive + missingFixtures authoritatively
+  const simEmittedProv = buildDryRunProvenance(
+    { nodes: [{ id: 'write_order', type: 'connect_tool' }] },
+    {
+      ok: true,
+      dryRun: true,
+      executedExternalWrites: 0,
+      executedReadOnlyHooks: 0,
+      finalStatus: 'succeeded',
+      steps: [
+        {
+          nodeId: 'write_order',
+          type: 'connect_tool',
+          status: 'succeeded',
+          usedPinData: false,
+          skippedWrite: true,
+          inconclusive: true,
+          missingFixtures: ['lookup'],
+        },
+      ],
+    },
+  );
+  assert.deepEqual(simEmittedProv.inconclusive, ['write_order']);
+  assert.equal(simEmittedProv.steps[0]?.inconclusive, true);
+  assert.deepEqual(simEmittedProv.steps[0]?.dependsOnSyntheticSteps, ['lookup']);
+});

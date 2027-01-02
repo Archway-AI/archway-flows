@@ -9,7 +9,7 @@ import {
   exportFlowsConfig, findSchemaPatternIssue, formatSchemaPatternIssue, importN8nWorkflow, planApply, scanRawSecrets, simulateSingleStep, SECRET_REF_RE, validateFlowDefinition,
   WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
-import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import type { FlowDefinition, FlowValidationResult, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import * as flowsExtensions from '@archwayai/flows-extensions';
 import {
   AgentCoordinationError,
@@ -216,6 +216,7 @@ export {
   type SimulationCodeEvaluator,
 };
 import {
+  SIMULATION_FORBIDDEN_KEYS,
   classifySimulationStepExecutionKind,
   enrichSimulationResponse,
   runSimulationWithCodeEvaluator,
@@ -507,6 +508,19 @@ export type N8nWorkflowImporter = (
   options?: N8nImportOptionsWithTools,
 ) => ReturnType<typeof importN8nWorkflow>;
 
+export type DiscoveredToolValidationDescriptor = ToolSchemaPinDescriptor & {
+  readonly description?: string;
+  readonly annotations?: DiscoveredConnectTool['annotations'];
+};
+
+export interface SchemaAwareFlowValidatorPort extends FlowValidatorPort {
+  validateFlowWithSchemas?(
+    definition: unknown,
+    schemas: Readonly<Record<string, DiscoveredToolValidationDescriptor>>,
+    options?: { readonly strictTools?: boolean },
+  ): FlowValidationResult;
+}
+
 export interface ApiDependencies {
   readonly pool: Pool;
   readonly extensionRegistry?: ExtensionRegistry;
@@ -531,7 +545,7 @@ export interface ApiDependencies {
   readonly shopifyOrgResolver?: (shop: { shopDomain: string; shopId: string }) => string | null | Promise<string | null>;
   readonly humanInputTokenSecret?: string;
   readonly workflowStarter: WorkflowStarter;
-  readonly validator?: FlowValidatorPort;
+  readonly validator?: SchemaAwareFlowValidatorPort;
   readonly codeEvaluator?: SimulationCodeEvaluator;
   readonly nowSec?: () => number;
   readonly webhookSecretResolver?: (ref: string, orgId: string) => string | null | Promise<string | null>;
@@ -3345,6 +3359,45 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const slug = def.tenant.connectProfileSlug.trim();
     return /^[a-z][a-z0-9_-]{1,62}$/.test(slug) ? slug : null;
   };
+  const nodeUsesConnectTools = (raw: ObjectValue): boolean => {
+    if (raw.type === 'connect_tool' || raw.type === 'query' || raw.type === 'refresh_entity') {
+      return true;
+    }
+    if (raw.type === 'agent' || raw.type === 'agent_loop') {
+      if (Array.isArray(raw.allowedTools) && raw.allowedTools.length > 0) return true;
+      if (object(raw.schemaHashes) && Object.keys(raw.schemaHashes).length > 0) return true;
+      if (raw.approvalId !== undefined && raw.approvalId !== null) return true;
+      if (raw.warrant !== undefined && raw.warrant !== null) return true;
+      if (raw.warrantRef !== undefined && raw.warrantRef !== null) return true;
+      if (object(raw.warrants) && Object.keys(raw.warrants).length > 0) return true;
+      if (raw.allowGovernedWrites === true) return true;
+      if (raw.mutationPolicy === 'warrant_required' || raw.writePolicy === 'warrant_required') return true;
+      return false;
+    }
+    if (raw.type === 'approval') {
+      const hasGovernedBinding = (source: ObjectValue): boolean => {
+        for (const key of [
+          'governedTool',
+          'tool',
+          '_governed_tool',
+          'governedSchemaHash',
+          'schemaHash',
+          '_governed_schema_hash',
+        ]) {
+          const val = source[key];
+          if (val !== undefined && val !== null && (typeof val !== 'string' || val.trim().length > 0)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (hasGovernedBinding(raw)) return true;
+      if (object(raw.input) && hasGovernedBinding(raw.input)) return true;
+      if (object(raw.args) && hasGovernedBinding(raw.args)) return true;
+      return false;
+    }
+    return false;
+  };
   const collectToolProfiles = (
     def: unknown,
     out: Set<string>,
@@ -3372,7 +3425,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           break;
         }
         if (!object(raw)) continue;
-        if (raw.type === 'connect_tool' || raw.type === 'query' || raw.type === 'refresh_entity') {
+        if (nodeUsesConnectTools(raw)) {
           usesConnectTools = true;
         }
         if (raw.type === 'for_each') {
@@ -3479,6 +3532,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     const profileList = [...profiles];
     const toolSchemasByProfile = new Map<string, Map<string, ToolSchemaPinDescriptor>>();
+    const discoveredToolsByProfile = new Map<string, Map<string, DiscoveredConnectTool>>();
     const incompleteDiscoveryProfiles = new Set<string>();
     const capturedGenerations = new Map<string, CapturedDiscoveryGen>();
     const staticDraftProfiles = new Set<string>();
@@ -3505,6 +3559,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         capturedGenerations.set(`${orgId}\0${profile}`, { gen: res.gen, expiresAtMs: res.expiresAtMs });
         toolSchemasByProfile.set(profile, res.snapshot.schemas);
+        const byName = new Map<string, DiscoveredConnectTool>();
+        for (const tool of res.snapshot.tools) {
+          if (tool && typeof tool.name === 'string' && tool.name.length > 0) {
+            byName.set(tool.name, tool);
+          }
+        }
+        discoveredToolsByProfile.set(profile, byName);
         if (res.snapshot.truncated || res.snapshot.skippedCount > 0) {
           incompleteDiscoveryProfiles.add(profile);
         }
@@ -3526,7 +3587,36 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         validateFlow: definition =>
           (staticDraftProfiles.has(extractConnectProfileSlug(definition) ?? '') ? staticDraftValidator : liveValidator).validateFlow(definition),
       };
-      return deps.validator ? composeValidators(deps.validator, routedValidator) : routedValidator;
+      if (!deps.validator) return routedValidator;
+      const primaryValidator = deps.validator;
+      if (typeof primaryValidator.validateFlowWithSchemas === 'function') {
+        const schemaAwarePrimary: FlowValidatorPort = {
+          validateFlow: definition => {
+            const profile = extractConnectProfileSlug(definition);
+            const profileSchemas = profile ? toolSchemasByProfile.get(profile) : undefined;
+            if (!profileSchemas) {
+              return primaryValidator.validateFlow(definition);
+            }
+            const rawTools = profile ? discoveredToolsByProfile.get(profile) : undefined;
+            const schemasRecord: Record<string, DiscoveredToolValidationDescriptor> = {};
+            for (const [toolName, descriptor] of profileSchemas) {
+              if (!SIMULATION_FORBIDDEN_KEYS.has(toolName)) {
+                const rawTool = rawTools?.get(toolName);
+                schemasRecord[toolName] = {
+                  ...descriptor,
+                  ...(typeof rawTool?.description === 'string' ? { description: rawTool.description } : {}),
+                  ...(rawTool?.annotations ? { annotations: rawTool.annotations } : {}),
+                };
+              }
+            }
+            return primaryValidator.validateFlowWithSchemas!(definition, schemasRecord, {
+              strictTools: profile !== null && !staticDraftProfiles.has(profile),
+            });
+          },
+        };
+        return composeValidators(schemaAwarePrimary, routedValidator);
+      }
+      return composeValidators(primaryValidator, routedValidator);
     };
     const resolvedValidator = buildRoutedValidator(options?.allowLegacyPatterns === true);
     const resolvedLegacyPatterns = options?.allowLegacyPatterns === true

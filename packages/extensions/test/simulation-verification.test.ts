@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { simulateFlowDryRun } from '@archwayai/flows-config';
 import {
+  analyzeSimulationInconclusiveProvenance,
   attachSimulationVerificationSummary,
   computeSimulationVerificationSummary,
   exportTop25ConnectTools,
@@ -387,4 +388,261 @@ test('MCP archway_flows_simulate preserves canonical verification contract on go
   assert.equal(failedRes.result.structuredContent.ok, false);
   assert.equal(failedRes.result.structuredContent.liveProviderVerified, false);
   assert.equal(failedRes.result.structuredContent.simulatedDecisionPathVerified, false);
+});
+
+test('V30-P1-02 / V30-P2-03: authoritative provenance propagates for_each output.results taint, keeps output.count clean, and honors simulator inconclusive markers', () => {
+  const top25 = exportTop25ConnectTools();
+  const shopifyGetOrder = top25.find(t => t.name === 'shopify_get_order');
+  assert.ok(shopifyGetOrder, 'shopify_get_order descriptor must exist');
+
+  // Simulator-emitted missingFixtures / inconclusiveReasons / step.inconclusive force simulatedDecisionPathVerified: false
+  assert.deepEqual(
+    computeSimulationVerificationSummary({
+      ok: true,
+      executedExternalWrites: 0,
+      missingFixtures: ['lookup'],
+    }),
+    { liveProviderVerified: false, simulatedDecisionPathVerified: false },
+  );
+  assert.deepEqual(
+    computeSimulationVerificationSummary({
+      ok: true,
+      executedExternalWrites: 0,
+      inconclusiveReasons: ['SYNTHETIC_IDEMPOTENCY_KEY'],
+    }),
+    { liveProviderVerified: false, simulatedDecisionPathVerified: false },
+  );
+  assert.deepEqual(
+    computeSimulationVerificationSummary({
+      ok: true,
+      executedExternalWrites: 0,
+      provenance_summary: { inconclusive: [], missingFixtures: ['lookup'], executed_external_writes: 0 },
+    }),
+    { liveProviderVerified: false, simulatedDecisionPathVerified: false },
+  );
+  assert.deepEqual(
+    computeSimulationVerificationSummary({
+      ok: true,
+      executedExternalWrites: 0,
+      steps: [{ nodeId: 'write_order', type: 'connect_tool', status: 'succeeded', inconclusiveReasons: ['SYNTHETIC_IDEMPOTENCY_KEY'] }],
+    }),
+    { liveProviderVerified: false, simulatedDecisionPathVerified: false },
+  );
+
+  // Case A: Direct unpinned connect_tool inside for_each -> branch reading steps.orders.output.results
+  const directLoopDef = {
+    nodes: [
+      {
+        id: 'orders',
+        type: 'for_each',
+        items: { $expr: 'trigger.orders' },
+        body: [
+          {
+            id: 'lookup',
+            type: 'connect_tool',
+            tool: 'shopify_get_order',
+            schemaHash: shopifyGetOrder.schemaHash,
+            sideEffects: 'none',
+            args: { order_id: { $expr: 'loop.item.id' } },
+          },
+        ],
+      },
+      {
+        id: 'check_paid',
+        type: 'branch',
+        condition: {
+          op: 'any',
+          path: 'steps.orders.output.results',
+          where: { op: 'eq', path: 'financial_status', value: 'paid' },
+        },
+      },
+    ],
+    edges: [{ from: 'orders', port: 'after_loop', to: 'check_paid' }],
+  };
+  const directAnalysis = analyzeSimulationInconclusiveProvenance({
+    definition: directLoopDef,
+    steps: [
+      { nodeId: 'lookup', type: 'connect_tool', executionKind: 'simulated' },
+      { nodeId: 'orders', type: 'for_each', executionKind: 'executed' },
+      { nodeId: 'check_paid', type: 'branch', executionKind: 'executed' },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(directAnalysis.inconclusive, ['check_paid']);
+  assert.deepEqual(directAnalysis.inconclusiveByStep.get('check_paid'), ['lookup']);
+  assert.deepEqual(directAnalysis.requiredFixtures, ['lookup']);
+
+  // Case B: Unpinned connect_tool + transform inside for_each -> branch reading steps.orders.output.results
+  const transformLoopDef = {
+    nodes: [
+      {
+        id: 'orders',
+        type: 'for_each',
+        items: { $expr: 'trigger.orders' },
+        body: [
+          {
+            id: 'lookup',
+            type: 'connect_tool',
+            tool: 'shopify_get_order',
+            schemaHash: shopifyGetOrder.schemaHash,
+            sideEffects: 'none',
+            args: { order_id: { $expr: 'loop.item.id' } },
+          },
+          {
+            id: 'extract',
+            type: 'transform',
+            output: { financial_status: { $expr: 'steps.lookup.output.financial_status' } },
+          },
+        ],
+      },
+      {
+        id: 'check_paid',
+        type: 'branch',
+        condition: {
+          op: 'any',
+          path: 'steps.orders.output.results',
+          where: { op: 'eq', path: 'financial_status', value: 'paid' },
+        },
+      },
+    ],
+    edges: [{ from: 'orders', port: 'after_loop', to: 'check_paid' }],
+  };
+  const transformAnalysis = analyzeSimulationInconclusiveProvenance({
+    definition: transformLoopDef,
+    steps: [
+      { nodeId: 'lookup', type: 'connect_tool', executionKind: 'simulated' },
+      { nodeId: 'extract', type: 'transform', executionKind: 'executed' },
+      { nodeId: 'orders', type: 'for_each', executionKind: 'executed' },
+      { nodeId: 'check_paid', type: 'branch', executionKind: 'executed' },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(transformAnalysis.inconclusive, ['check_paid']);
+  assert.deepEqual(transformAnalysis.inconclusiveByStep.get('check_paid'), ['lookup']);
+  assert.deepEqual(transformAnalysis.requiredFixtures, ['lookup']);
+
+  // Case C: Pinning lookup clears synthetic taint completely
+  const pinnedAnalysis = analyzeSimulationInconclusiveProvenance({
+    definition: transformLoopDef,
+    steps: [
+      { nodeId: 'lookup', type: 'connect_tool', executionKind: 'pinned' },
+      { nodeId: 'extract', type: 'transform', executionKind: 'executed' },
+      { nodeId: 'orders', type: 'for_each', executionKind: 'executed' },
+      { nodeId: 'check_paid', type: 'branch', executionKind: 'executed' },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(pinnedAnalysis.inconclusive, []);
+  assert.deepEqual(pinnedAnalysis.requiredFixtures, []);
+
+  // Case D: Branching ONLY on steps.orders.output.count / batchCount over non-synthetic trigger items stays clean
+  const countOnlyDef = {
+    nodes: [
+      directLoopDef.nodes[0],
+      {
+        id: 'check_count',
+        type: 'branch',
+        condition: {
+          op: 'and',
+          children: [
+            { op: 'gt', path: 'steps.orders.output.count', value: 0 },
+            { op: 'gte', path: 'steps.orders.output.batchCount', value: 1 },
+          ],
+        },
+      },
+    ],
+    edges: [{ from: 'orders', port: 'after_loop', to: 'check_count' }],
+  };
+  const countOnlyAnalysis = analyzeSimulationInconclusiveProvenance({
+    definition: countOnlyDef,
+    steps: [
+      { nodeId: 'lookup', type: 'connect_tool', executionKind: 'simulated' },
+      { nodeId: 'orders', type: 'for_each', executionKind: 'executed' },
+      { nodeId: 'check_count', type: 'branch', executionKind: 'executed' },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(countOnlyAnalysis.inconclusive, []);
+  assert.deepEqual(countOnlyAnalysis.requiredFixtures, []);
+
+  // Synthetic items taint even steps.orders.output.count
+  const syntheticItemsDef = {
+    nodes: [
+      { id: 'fetch_orders', type: 'connect_tool', sideEffects: 'none' },
+      {
+        id: 'orders',
+        type: 'for_each',
+        items: { $expr: 'steps.fetch_orders.output.orders' },
+        body: [{ id: 'shape', type: 'transform', output: { id: { $expr: 'loop.item.id' } } }],
+      },
+      {
+        id: 'check_count',
+        type: 'branch',
+        condition: { op: 'gt', path: 'steps.orders.output.count', value: 0 },
+      },
+    ],
+    edges: [
+      { from: 'fetch_orders', port: 'out', to: 'orders' },
+      { from: 'orders', port: 'after_loop', to: 'check_count' },
+    ],
+  };
+  const syntheticItemsAnalysis = analyzeSimulationInconclusiveProvenance({
+    definition: syntheticItemsDef,
+    steps: [
+      { nodeId: 'fetch_orders', type: 'connect_tool', executionKind: 'simulated' },
+      { nodeId: 'shape', type: 'transform', executionKind: 'executed' },
+      { nodeId: 'orders', type: 'for_each', executionKind: 'executed' },
+      { nodeId: 'check_count', type: 'branch', executionKind: 'executed' },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(syntheticItemsAnalysis.inconclusive, ['check_count']);
+  assert.deepEqual(syntheticItemsAnalysis.requiredFixtures, ['fetch_orders']);
+
+  // Downstream synthetic idempotencyKey, approval, and agent reading synthetic step data are marked inconclusive,
+  // while clean approval warrant bindings (steps.approve.output.warrant / actionId) remain verified.
+  const downstreamDef = {
+    nodes: [
+      { id: 'lookup', type: 'connect_tool', sideEffects: 'none' },
+      {
+        id: 'write_bad_key',
+        type: 'connect_tool',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('order:', steps.lookup.output.id)" },
+      },
+      {
+        id: 'approve_tainted',
+        type: 'approval',
+        target: { $expr: 'steps.lookup.output.id' },
+      },
+      {
+        id: 'agent_tainted',
+        type: 'agent',
+        input: { order: { $expr: 'steps.lookup.output' } },
+      },
+    ],
+    edges: [],
+  };
+  const downstreamAnalysis = analyzeSimulationInconclusiveProvenance({
+    definition: downstreamDef,
+    steps: [
+      { nodeId: 'lookup', type: 'connect_tool', executionKind: 'simulated' },
+      { nodeId: 'write_bad_key', type: 'connect_tool', executionKind: 'suppressed' },
+      { nodeId: 'approve_tainted', type: 'approval', executionKind: 'suppressed' },
+      { nodeId: 'agent_tainted', type: 'agent', executionKind: 'simulated' },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(downstreamAnalysis.inconclusive, ['write_bad_key', 'approve_tainted', 'agent_tainted']);
+  assert.deepEqual(downstreamAnalysis.requiredFixtures, ['lookup']);
+
+  // Authoritative simulator-emitted step.inconclusive + missingFixtures preserved without definition
+  const simEmittedAnalysis = analyzeSimulationInconclusiveProvenance({
+    steps: [
+      { nodeId: 'write_order', type: 'connect_tool', executionKind: 'suppressed', inconclusive: true, missingFixtures: ['lookup'] },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(simEmittedAnalysis.inconclusive, ['write_order']);
+  assert.deepEqual(simEmittedAnalysis.requiredFixtures, ['lookup']);
 });
